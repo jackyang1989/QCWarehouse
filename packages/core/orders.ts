@@ -670,6 +670,29 @@ export function summarizeExpectedLines(
   };
 }
 
+// The pointer on reports describes the legacy full-order report. Modern
+// deliveries are per business report. Use its latest customer release, never
+// draft facts; the order timestamp alone cannot prove a release.
+export const orderBusinessReportStateSql=`case when exists (
+    select 1 from report_business_reports br
+    join lateral (
+      select rel.id from report_publish_releases rel
+      where rel.business_report_id=br.id and rel.org_id=br.org_id and rel.order_id=br.order_id
+      order by rel.published_at desc,rel.created_at desc limit 1
+    ) latest on true
+    where br.org_id=o.org_id and br.order_id=o.id
+      and not exists(select 1 from report_release_status_overrides ov where ov.release_id=latest.id and ov.status='revoked')
+  ) then case when o.report_published_at is null then 'partial' else 'published' end end`;
+
+// Both callers supply active inbound records already scoped by order/org.
+// Never infer a physical association from a display code or declared waybill.
+export function uniqueInboundByPackage<T extends {package_id?:string|null}>(parcels:T[]) {
+  const byPackage=new Map<string,T|null>();
+  for(const parcel of parcels) if(parcel.package_id)
+    byPackage.set(parcel.package_id,byPackage.has(parcel.package_id)?null:parcel);
+  return byPackage;
+}
+
 export async function orderDetail(db:DB,actor:Actor,id:string) {
   const order=await ownOrder(db,actor,id);
   const lines=(await db.query(`select l.id,l.offer_id,l.category_id,l.template_version_id,l.quantity,l.options,l.attributes,l.draft_items,
@@ -677,7 +700,7 @@ export async function orderDetail(db:DB,actor:Actor,id:string) {
     from order_lines l join service_offers so on so.id=l.offer_id join service_types st on st.id=so.service_type_id
     where l.order_id=$1 order by l.id`,[id])).rows;
   const rows=(await db.query(`select e.id,e.position,e.declared_fields,e.in_scope,l.id as order_line_id,l.quantity,so.title,st.code service,
-    w.id item_id,w.code,w.identity_state,w.condition_state,w.custody_state,w.storage_until,pkg.code package_code,
+    w.id item_id,w.code,w.identity_state,w.condition_state,w.custody_state,w.storage_until,pkg.code package_code,pkg.id package_id,
     ${itemInspectionStageSql} inspection_stage,
     ${customerItemHandlingHoldSql} handling_hold,
     (select max(p.ends_at) from storage_periods p where p.item_id=w.id) paid_storage_until,
@@ -690,10 +713,10 @@ export async function orderDetail(db:DB,actor:Actor,id:string) {
     from order_lines l join service_offers so on so.id=l.offer_id join service_types st on st.id=so.service_type_id
     left join expected_items e on e.order_line_id=l.id and e.in_scope
     left join order_line_item_links a on a.expected_item_id=e.id and a.unlinked_at is null
-    left join warehouse_items w on w.id=a.item_id
-    left join packages pkg on pkg.id=w.package_id
-    where l.order_id=$1 order by l.id,e.position`,[id])).rows;
-  const progress=await one(db,`select r.published_version,${scopeSupplementForOrder} scope_payment,
+    left join warehouse_items w on w.id=a.item_id and w.org_id=$2
+    left join packages pkg on pkg.id=w.package_id and pkg.org_id=w.org_id
+    where l.order_id=$1 order by l.id,e.position`,[id,order.org_id])).rows;
+  const progress=await one(db,`select r.published_version,${orderBusinessReportStateSql} business_report_state,${scopeSupplementForOrder} scope_payment,
     inbound_registration.parcel_registration_due,inbound_registration.unregistered_waybills
     from orders o left join reports r on r.order_id=o.id ${orderInboundRegistration}
     where o.id=$1 and o.org_id=$2`,[id,order.org_id]);
@@ -711,11 +734,16 @@ export async function orderDetail(db:DB,actor:Actor,id:string) {
     attributed.logged logged_item_count,attributed.identified identified_item_count,
     attributed.damaged damaged_item_count,attributed.item_codes,${inboundParcelOrders}>1 shared_parcel,
     ${inboundShortageConfirmed} shortage_confirmed
-    from advice_orders ao join tracking_records t on t.advice_id=ao.advice_id and t.org_id=ao.org_id and t.closed_at is null
-    left join packages p on p.id=t.package_id and p.org_id=ao.org_id
+    from advice_orders ao join tracking_records t on t.advice_id=ao.advice_id and t.org_id=ao.org_id and t.direction='inbound' and t.closed_at is null
+    left join packages p on p.id=t.package_id and p.org_id=ao.org_id and (p.advice_id is null or p.advice_id=ao.advice_id)
     ${orderAttributedParcelItems}
     left join carriers c on c.code=t.carrier_code
     where ao.order_id=$1 and ao.org_id=$2 order by t.tracking_norm`,[id,order.org_id])).rows;
+  const trackingByPackage=uniqueInboundByPackage(parcels);
+  const items=rows.map(({package_id,...row})=>{
+    const inbound=package_id?trackingByPackage.get(package_id):null;
+    return {...row,inbound_advice_id:inbound?.id??null,inbound_tracking_norm:inbound?.tracking_norm??null};
+  });
   const cases=(await db.query(`select id,public_no,subject,state from tickets
     where order_id=$1 and org_id=$2 order by created_at desc limit 50`,[id,order.org_id])).rows;
   const lateSampleRegistration=(await db.query(`select 1 from scope_revisions where order_id=$1 and accepted_at is not null
@@ -755,7 +783,7 @@ export async function orderDetail(db:DB,actor:Actor,id:string) {
     late_sample_registration:lateSampleRegistration,
     customer_notes:order.customer_notes??null,held_at:order.held_at??null,held_from_state:order.held_from_state??null,hold_reason:order.hold_reason??null,
     created_at:order.created_at,report_published_at:order.report_published_at??null,closed_at:order.closed_at??null,paid_at:order.paid_at??null,samples_ready_at:order.samples_ready_at??null,sla_due_at:order.sla_due_at??null,
-    lines,items:rows,expected_lines_summary,tasks_summary,tasks,report_version:progress.published_version??null,scope_payment:progress.scope_payment,manual_quote:manual??null,manual_quote_renewable:manualQuoteRenewable,
+    lines,items,expected_lines_summary,tasks_summary,tasks,business_report_state:progress.business_report_state,report_version:progress.published_version??null,scope_payment:progress.scope_payment,manual_quote:manual??null,manual_quote_renewable:manualQuoteRenewable,
     parcel_registration_due:progress.parcel_registration_due,unregistered_waybills:progress.unregistered_waybills,
     parcels,cases,shipments,quotes,consents};
 }

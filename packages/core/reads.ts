@@ -3,8 +3,8 @@ import { z } from "zod";
 import { extractReceivingCode, guard, hash, one, organization, paymentAwaitingResolution, paymentGrossCents, resolveSampleCode, role, unresolvedQuotePayment, type Actor } from "./common";
 import { receiving } from "./auth";
 import { customerEmailDeliveryStatus } from "./email";
-import { eligibleManualQuoteOrderSql, expiredManualInspectionPaymentSql, orderAcceptsSampleAssignmentSql, orderDTO, referenceCategorySql, summarizeExpectedLines } from "./orders";
-import { declaredItemTracking, inboundParcelOrders, orderAttributedParcelItems, orderInboundRegistration, orderShipments } from "./fulfillment-reads";
+import { eligibleManualQuoteOrderSql, expiredManualInspectionPaymentSql, orderAcceptsSampleAssignmentSql, orderDTO, orderBusinessReportStateSql, referenceCategorySql, summarizeExpectedLines, uniqueInboundByPackage } from "./orders";
+import { declaredItemTracking, inboundParcelOrders, inboundShortageConfirmed, orderAttributedParcelItems, orderInboundRegistration, orderShipments } from "./fulfillment-reads";
 import { getIntakeContext, pendingIntakeClaimSql, waybill } from "./intake";
 import { scopeSupplementForOrder, scopeSupplementState } from "./scope-payment";
 import { customerItemHandlingHoldSql, incidentAwaitingCustomer, itemHandlingHoldSql, itemQuarantineSql } from "./storage";
@@ -433,6 +433,7 @@ const customerOrderSelect=`select o.id,o.public_no,o.state,o.revision,o.price_ce
     (select s.title->>'en' from order_lines l join service_offers s on s.id=l.offer_id where l.order_id=o.id order by l.id limit 1) service_title,
     (select st.code from order_lines l join service_offers s on s.id=l.offer_id join service_types st on st.id=s.service_type_id where l.order_id=o.id order by l.id limit 1) service_code,
     (select r.published_version from reports r where r.order_id=o.id limit 1) report_version,
+    ${orderBusinessReportStateSql} business_report_state,
     nullif(inspection_payment.state,'not_due') payment_state,
     (exists(select 1 from advice_orders ao join tracking_records tr on tr.advice_id=ao.advice_id and tr.closed_at is null
       join packages p on p.id=tr.package_id where ao.order_id=o.id and (p.condition_note ~ '^\\[outer:(crushed|torn|wet)\\]' or p.state='quarantined'))
@@ -1409,6 +1410,16 @@ const inboundBelongsToOrder=`t.org_id=o.org_id and (exists(
   join order_lines l on l.id=a.order_line_id
   where w.package_id=t.package_id and w.org_id=o.org_id and l.order_id=o.id
 ))`;
+// M02/M03 also recognize an active assignment with no corresponding
+// advance notice. Use the actual order as the assignment scope, but never
+// borrow an unrelated notice to attribute unassigned units to this order.
+const staffParcelAttribution=`cross join lateral (
+    select o.id order_id,o.org_id,(
+      select link.advice_id from advice_orders link
+      where link.order_id=o.id and link.org_id=o.org_id and link.advice_id=t.advice_id
+    ) advice_id
+  ) ao
+  ${orderAttributedParcelItems}`;
 export const staffOrderFilters=z.object({
   query:z.string().trim().max(254).default(""),
   state:z.enum(["draft","awaiting_payment","awaiting_samples","samples_ready","queued","inspecting","qa_review",
@@ -1450,9 +1461,11 @@ export async function searchStaffOrders(db:DB,actor:Actor,filters:z.infer<typeof
     (select count(*)::int from advice_orders ao where ao.order_id=o.id and ao.org_id=o.org_id) parcel_count,
     (select count(*)::int from advice_orders ao join tracking_records tr on tr.advice_id=ao.advice_id and tr.closed_at is null and tr.direction='inbound'
       join packages pkg on pkg.id=tr.package_id and pkg.received_at is not null and pkg.state<>'quarantined' where ao.order_id=o.id and ao.org_id=o.org_id) arrived_parcel_count,
-    coalesce((select sum(coalesce((select count(*)::int from warehouse_items wi where wi.package_id=pkg.id and wi.parent_item_id is null),pkg.received_quantity,0))::int
-      from advice_orders ao join tracking_records tr on tr.advice_id=ao.advice_id and tr.closed_at is null and tr.direction='inbound'
-      join packages pkg on pkg.id=tr.package_id and pkg.received_at is not null and pkg.state<>'quarantined' where ao.order_id=o.id and ao.org_id=o.org_id),0) arrived_units,
+    (select coalesce(sum(attributed.logged),0)::int
+      from tracking_records t join packages p on p.id=t.package_id and p.org_id=t.org_id
+      ${staffParcelAttribution}
+      where t.direction='inbound' and t.closed_at is null and p.received_at is not null
+        and p.state<>'quarantined' and ${inboundBelongsToOrder}) arrived_units,
     (select count(*)::int from inspection_tasks it join order_lines l on l.id=it.order_line_id
       where l.order_id=o.id and it.state='QA_APPROVED') qa_approved_tasks,
     (select count(*)::int from inspection_tasks it join order_lines l on l.id=it.order_line_id
@@ -1460,6 +1473,7 @@ export async function searchStaffOrders(db:DB,actor:Actor,filters:z.infer<typeof
     (select count(*)::int from order_blocks ob where ob.order_id=o.id and ob.resolved_at is null) open_block_count,
     (select count(*)::int from tickets k where k.order_id=o.id and k.state in ('open','waiting_customer','waiting_internal')) open_ticket_count,
     (select rp.published_version from reports rp where rp.order_id=o.id limit 1) report_version,
+    ${orderBusinessReportStateSql} business_report_state,
     nullif(inspection_payment.state,'not_due') payment_state,
     to_char(o.created_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') cursor_time
     from orders o
@@ -1493,13 +1507,14 @@ export async function searchStaffOrders(db:DB,actor:Actor,filters:z.infer<typeof
 }
 export async function staffOrderDetail(db:DB,actor:Actor,publicNo:string) {
   role(actor,...staffAccess.orders);
-  const order=await one<Parameters<typeof orderDTO>[0]&{org_id:string;created_at:Date;updated_at:Date|null;paid_at:Date|null;samples_ready_at:Date|null;
+  const order=await one<Parameters<typeof orderDTO>[0]&{business_report_state:"partial"|"published"|null;org_id:string;created_at:Date;updated_at:Date|null;paid_at:Date|null;samples_ready_at:Date|null;
     sla_due_at:Date|null;report_published_at:Date|null;closed_at:Date|null;held_at:Date|null;held_from_state:string|null;hold_reason:string|null;
     price_cents:number|null;currency:string|null;customer_notes:string|null;is_test:boolean}>(
     db,
     `select id,org_id,public_no,state,revision,created_at,updated_at,paid_at,samples_ready_at,sla_due_at,
-            report_published_at,closed_at,held_at,held_from_state,hold_reason,price_cents,currency,customer_notes,coalesce(is_test,false) is_test
-     from orders where replace(upper(public_no),'-','')=replace(upper($1),'-','')`,
+            report_published_at,closed_at,held_at,held_from_state,hold_reason,price_cents,currency,customer_notes,coalesce(is_test,false) is_test,
+            ${orderBusinessReportStateSql} business_report_state
+     from orders o where replace(upper(public_no),'-','')=replace(upper($1),'-','')`,
     [publicNo]
   );
   const {id,org_id}=order;
@@ -1509,7 +1524,7 @@ export async function staffOrderDetail(db:DB,actor:Actor,publicNo:string) {
     from order_lines l join service_offers s on s.id=l.offer_id join service_types st on st.id=s.service_type_id
     join categories cat on cat.id=l.category_id where l.order_id=$1 order by l.id`,[id]);
   const {rows:expectedRows}=await db.query(`select e.id,e.position,e.declared_fields,e.in_scope,l.id as order_line_id,l.quantity,so.title,st.code service,
-    w.id item_id,w.code,w.identity_state,w.condition_state,w.custody_state,w.storage_until,pkg.code package_code,loc.code location,
+    w.id item_id,w.code,w.identity_state,w.condition_state,w.custody_state,w.storage_until,pkg.code package_code,pkg.id package_id,loc.code location,
     ${itemInspectionStageSql} inspection_stage,
     ${itemHandlingHoldSql} handling_hold,
     (select d.action||':'||d.state from disposition_requests d where d.item_id=w.id and d.org_id=w.org_id and d.state not in ('completed','cancelled') order by d.revision desc limit 1) active_disposition,
@@ -1518,24 +1533,27 @@ export async function staffOrderDetail(db:DB,actor:Actor,publicNo:string) {
     left join expected_items e on e.order_line_id=l.id and e.in_scope
     left join order_line_item_links a on a.expected_item_id=e.id and a.unlinked_at is null
     left join warehouse_items w on w.id=a.item_id and w.org_id=l.org_id
-    left join packages pkg on pkg.id=w.package_id
+    left join packages pkg on pkg.id=w.package_id and pkg.org_id=w.org_id
     left join storage_locations loc on loc.id=w.location_id
     where l.order_id=$1 order by l.id,e.position`,[id]);
-  const items=expectedRows.filter(r=>Boolean(r.code));
-  const {rows:parcels}=await db.query(`select t.tracking_norm,t.carrier_code,c.labels->>'zh-CN' carrier_name,
-    t.transport_state,t.sync_state,t.advice_id as id,p.id package_id,p.code,p.state custody,p.state warehouse_state,
+  const {rows:parcels}=await db.query(`select t.id tracker_id,t.tracking_norm,t.carrier_code,c.labels->>'zh-CN' carrier_name,
+    t.transport_state,t.sync_state,t.advice_id as id,p.id package_id,p.code,p.code package_code,p.state custody,p.state warehouse_state,
     p.received_at,p.weight_g,p.received_quantity,p.condition_note,
     substring(p.condition_note from '^\\[outer:(intact|crushed|torn|wet)\\]') outer_condition,
-    (select count(*)::int from warehouse_items wi where wi.package_id=p.id and wi.parent_item_id is null) logged_item_count,
-    (select count(*)::int from warehouse_items wi join order_line_item_links olil on olil.item_id=wi.id and olil.unlinked_at is null
-      join order_lines ol on ol.id=olil.order_line_id where wi.package_id=p.id and wi.parent_item_id is null and ol.order_id=$1) identified_item_count,
-    (select count(*)::int from warehouse_items wi where wi.package_id=p.id and wi.parent_item_id is null and wi.condition_state not in ('good','unchecked')) damaged_item_count,
-    coalesce((select array_agg(wi.code order by wi.code) from warehouse_items wi where wi.package_id=p.id and wi.parent_item_id is null),array[]::text[]) item_codes,
+    attributed.logged logged_item_count,attributed.identified identified_item_count,
+    attributed.damaged damaged_item_count,attributed.item_codes,${inboundParcelOrders}>1 shared_parcel,
+    ${inboundShortageConfirmed} shortage_confirmed,
     coalesce(array(select m.id from media_assets m where m.package_id=p.id and m.kind in ('intake_outer','intake_open') and m.status='ready' order by m.captured_at),array[]::uuid[]) media_ids
     from orders o join tracking_records t on t.org_id=o.org_id and t.direction='inbound' and t.closed_at is null
     left join packages p on p.id=t.package_id and p.org_id=o.org_id
+    ${staffParcelAttribution}
     left join carriers c on c.code=t.carrier_code
     where o.id=$1 and ${inboundBelongsToOrder} order by t.tracking_norm`,[id]);
+  const tracking=uniqueInboundByPackage(parcels);
+  const items=expectedRows.filter(r=>Boolean(r.code)).map(({package_id,...row})=>{
+    const bound=tracking.get(package_id);
+    return {...row,inbound_tracker_id:bound?.tracker_id??null,inbound_advice_id:bound?.id??null,inbound_tracking_norm:bound?.tracking_norm??null};
+  });
   const expected_lines_summary=summarizeExpectedLines(lines,expectedRows,parcels);
   const {rows:tasks}=await db.query(`select t.id,t.state,t.revision,t.assignee_id,u.display_name assignee_name,
     tv.template_key,tv.version template_version,w.code item_code,t.group_id is not null is_group_task,
@@ -1602,7 +1620,7 @@ export async function staffOrderDetail(db:DB,actor:Actor,publicNo:string) {
     from order_inspection_instructions i
     where i.order_id=$1 and i.org_id=$2
     order by i.created_at desc`,[id,org_id]);
-  return {order:orderDTO(order),is_test:order.is_test,price_cents:order.price_cents,currency:order.currency??"USD",
+  return {order:orderDTO(order),business_report_state:order.business_report_state,is_test:order.is_test,price_cents:order.price_cents,currency:order.currency??"USD",
     customer_notes:order.customer_notes??null,held_at:order.held_at,held_from_state:order.held_from_state,hold_reason:order.hold_reason,
     created_at:order.created_at,updated_at:order.updated_at,paid_at:order.paid_at,
     samples_ready_at:order.samples_ready_at,sla_due_at:order.sla_due_at,report_published_at:order.report_published_at,closed_at:order.closed_at,
@@ -2078,7 +2096,16 @@ export async function readStaffObjectSummary(
         :"false";
   if(kind==="tracking") {
     role(actor,"warehouse_admin","receiver","support","finance","super_admin");
-    const norm=waybill(clean);
+    // M03 supplies the exact order, advance notice (or "-" for a physically
+    // linked item without one), and active inbound record. Never fall through
+    // to the legacy waybill search on a missing or stale relationship.
+    let bound:[string,string,string|null]|undefined;
+    if(clean.startsWith("tracker:")) {
+      role(actor,...staffAccess.orders);
+      const [,order,advice,id]=z.tuple([z.literal("tracker"),z.uuid(),z.union([z.uuid(),z.literal("-")]),z.uuid()]).parse(clean.split(":"));
+      bound=[id,order,advice==="-"?null:advice];
+    }
+    const values:(string|null)[]=bound??[waybill(clean)];
     const tracker=(await db.query(
       `select t.id,t.direction,t.tracking_norm,t.carrier_code,t.transport_state,t.sync_state,
               t.latest_event_at,t.last_success_at,t.next_query_at,t.advice_id,t.package_id,t.shipment_id,
@@ -2095,9 +2122,12 @@ export async function readStaffObjectSummary(
        from tracking_records t
        left join packages p on p.id=t.package_id
        left join shipments s on s.id=t.shipment_id
-       where t.tracking_norm=$1 and t.closed_at is null
-       order by t.generation desc,t.id desc limit 1`,
-      [norm]
+       ${bound?`join orders o on o.id=$2 and o.org_id=t.org_id
+       where t.id=$1 and t.advice_id is not distinct from $3::uuid and t.direction='inbound'
+         and t.closed_at is null and ${inboundBelongsToOrder}`:
+       `where t.tracking_norm=$1 and t.closed_at is null
+       order by t.generation desc,t.id desc limit 1`}`,
+      values
     )).rows[0];
     guard(tracker,"NOT_FOUND","Tracking record not found.",404);
     const mediaIds=tracker.package_id && (canReadAllStaffMedia||isReceiver||isSupport)

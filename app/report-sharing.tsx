@@ -3,6 +3,7 @@
 import { Fragment, useRef, useState, useEffect } from "react";
 import { useLocale } from "./locale-context";
 import Link from "next/link";
+import { customerLinks, customerOrderQuery, fromOrders, isPublishedOrderReport, scopedReportOrder } from "./order-navigation";
 import { ContactSupport, ReportSampleSupport } from "./customer-support";
 import { useSearchParams } from "next/navigation";
 import { Action, checked, Empty, ErrorBlock, Form, Panel, request, Select, stamp, useWorkspaceStamp, Table, Tag, text, useLoad, type Row } from "./ui";
@@ -137,6 +138,10 @@ export function PublishedReports() {
   const {zh,say}=useReportCopy();
   const stamp=useWorkspaceStamp();
   const search=useSearchParams(),params=new URLSearchParams();
+  // A link from an order is an exact view of the customer's authorized
+  // deliveries. An invalid context cannot fall back to an unrestricted list.
+  const scoped=search.has("exact_order"),origin=scopedReportOrder(search);
+  const orderLinks=origin?customerLinks(origin,customerOrderQuery(fromOrders(search))):null;
   for(const name of ["reference","version"]) {
     const value=search.get(name)?.trim();
     if(value)params.set(name,value);
@@ -150,7 +155,7 @@ export function PublishedReports() {
   const page=Number(search.get("page")??1);
   apiParams.set("page",String(page));
   apiParams.set("include_progress","1");
-  const {data,error,reload}=useLoad("/me/reports?"+apiParams);
+  const {data,error,reload}=useLoad(scoped?null:"/me/reports?"+apiParams);
   function pageHref(target:number) {
     const next=new URLSearchParams(params);
     if(target>1)next.set("page",String(target));
@@ -166,15 +171,19 @@ export function PublishedReports() {
     qa_review:{label:say("Independent QA review","独立复核中"),tone:"yellow"},
   };
   const {data:bizData,error:bizError,reload:reloadBiz}=useLoad("/me/business-reports");
-  const [selectedBizId,setSelectedBizId]=useState<string|null>(null);
+  const items:Row[]=bizError?[]:bizData?.items??[];
+  const reference=(params.get("reference")??"").toLowerCase();
+  const bizItems=items.filter(r=>scoped?isPublishedOrderReport(r,origin):
+    [r.report_code,r.order_public_no].some(code=>String(code).toLowerCase().includes(reference)));
+  const [selection,setSelectedBizId]=useState<string|null>(null);
+  const selectedBizId=bizItems.some(r=>r.business_report_id===selection)?selection:null;
   const detail=useLoad(selectedBizId?"/me/business-reports/"+selectedBizId:null);
   const {data:bizDetail,error:detailError,reload:reloadBizDetail}=detail;
   const checking=detail.refreshing||detail.interrupted;
   if(detail.denied)return <Panel title={say("Reports","质检报告")}>
     <ErrorBlock error={say("This report is no longer available to this account.","当前账户已无法读取此份报告。")}/>
-    <a href="/reports">{say("Reload reports","重新读取报告")}</a>
+    <a href={orderLinks?.businessReports??"/reports"}>{say("Reload reports","重新读取报告")}</a>
   </Panel>;
-  const items:Row[]=bizData?.items??[];
   const services:Record<string,string>={
     product_inspection:say("Product inspection","商品质检"),sample_comparison:say("Sample comparison","样品对比"),
     golden_sample_matching:say("Golden sample matching","确认样比对"),
@@ -186,10 +195,10 @@ export function PublishedReports() {
   ]);
   const serviceTitle=(value:string|null)=>!value?say("Inspection","质检")
     :zh?legacyServices.get(value)??"服务详情见委托单":value;
-  const reference=(params.get("reference")??"").toLowerCase();
-  const bizItems=items.filter(r=>[r.report_code,r.order_public_no].some(code=>String(code).toLowerCase().includes(reference)));
   return <>
-    <div className="page-head"><h1>{say("Reports","质检报告")}</h1>
+    <div className="page-head">
+      {orderLinks&&<Link href={orderLinks.detail}>← {say("Return to order","返回委托单")} {origin}</Link>}
+      <h1>{say("Reports","质检报告")}</h1>
       <p className="muted">{say("Review published findings, check a PDF or manage read-only sharing.","查看正式检测结果、核对 PDF 或管理只读分享。")}</p>
     </div>
     <Panel title={say("Published reports","正式报告")+" ("+bizItems.length+")"}
@@ -206,7 +215,7 @@ export function PublishedReports() {
         const revoked=item.release_lifecycle_status==="revoked";
         return [
           <div key="rc" className="cell-stack"><span className="code">{item.report_code}</span><DeliveryState status={item.release_lifecycle_status}/></div>,
-          <Link key="ord" href={"/orders/"+item.order_public_no}>{item.order_public_no}</Link>,
+          <Link key="ord" href={orderLinks?.detail??"/orders/"+item.order_public_no}>{item.order_public_no}</Link>,
           services[item.report_kind]??say("Inspection","质检"),
           <div key="locs" className="actions">{(item.delivered_locales??[]).map((loc:string)=><Tag key={loc} tone="blue">{loc}</Tag>)}
             {item.release_lifecycle_status==="valid" && (item.available_additional_locales??[]).map((loc:string)=>
@@ -232,12 +241,13 @@ export function PublishedReports() {
             </button>
           </div>,
         ];
-      })} empty={reference?say("No matching reports.","没有匹配的报告。"):say("Your reports will appear here after publication.","报告发布后将在此显示。")}/>}
+      })} empty={scoped?say("No published reports match this order.","本单暂无匹配的已发布报告。"):reference?say("No matching reports.","没有匹配的报告。"):say("Your reports will appear here after publication.","报告发布后将在此显示。")}/>}
       {detailError&&<><ErrorBlock error={detail.interrupted?say("Connection interrupted. Check availability before continuing.",
         "网络中断，请重新核实报告与实物状态后继续。"):detailError}/>
         <button type="button" disabled={detail.refreshing} onClick={reloadBizDetail}>{say("Try again","重试")}</button></>}
       {selectedBizId&&!bizDetail&&!detailError&&<p role="status">{say("Loading report details…","正在读取报告详情…")}</p>}
-      {bizDetail&&bizDetail.business_report_id===selectedBizId&&!bizError&&(!detailError||detail.interrupted)
+      {bizDetail&&bizDetail.business_report_id===selectedBizId&&!bizError
+        &&(!scoped||bizDetail.order_public_no===origin&&bizDetail.release_lifecycle_status!=="revoked")&&(!detailError||detail.interrupted)
         &&bizItems.some(r=>r.business_report_id===selectedBizId)&&<div className="panel" style={{marginTop:12}}>
         {!detailError&&<div className="row between flexwrap" style={{gap:12}}>
           <div><strong>{bizDetail.report_code}</strong> · {say("Order","委托单号")} {bizDetail.order_public_no} · {say("Inspection","检查版本")} v{bizDetail.current_fact_version}</div>
@@ -265,7 +275,7 @@ export function PublishedReports() {
           report={bizDetail} reload={reloadBizDetail} checking={checking}/>}
       </div>}
     </Panel>
-    {inProgress.length>0&&<Panel title={say("Inspections in progress","进行中的质检")+" ("+inProgress.length+")"} subtitle={say("Reports are released only after inspection and independent QA.","完成检测并通过独立 QA 后方可发布报告。")}>
+    {!scoped&&inProgress.length>0&&<Panel title={say("Inspections in progress","进行中的质检")+" ("+inProgress.length+")"} subtitle={say("Reports are released only after inspection and independent QA.","完成检测并通过独立 QA 后方可发布报告。")}>
       <Table headers={zh?["委托单号","服务","阶段","实物数","预计完成时间",""]:["Order","Service","Stage","Units","Estimated / SLA",""]} rows={inProgress.map((o:Row)=>{
         const st=progressLabels[o.state]??{label:String(o.state).replace(/_/g," "),tone:"gray" as const};
         return [
@@ -278,7 +288,7 @@ export function PublishedReports() {
         ];
       })}/>
     </Panel>}
-    <Panel title={say("Published inspections","其他历史质检报告")}>
+    {!scoped&&<Panel title={say("Published inspections","其他历史质检报告")}>
       <form action="/reports" method="get" className="form inline-form" key={query}>
         <label>{say("Order, report, SKU or product name","订单号、报告号、SKU 或商品名称")}<input name="reference" defaultValue={params.get("reference")??""} maxLength={120}/></label>
         <label>{say("Version","版本")}<input name="version" type="number" min={1} step={1} max={2147483647} defaultValue={params.get("version")??""}/></label>
@@ -307,7 +317,7 @@ export function PublishedReports() {
         <span>{zh?`第 ${page} 页`:`Page ${page}`}</span>
         {data.has_more&&<Link className="button" href={pageHref(page+1)}>{say("Next page","下一页")}</Link>}
       </nav>}
-    </Panel>
+    </Panel>}
   </>;
 }
 

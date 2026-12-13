@@ -748,9 +748,10 @@ export function StaffObjectDrawer({
   const path=current?`/staff/object-summary?kind=${encodeURIComponent(current.kind)}&ref=${encodeURIComponent(current.ref)}`:null;
   const view=useLoad(path);
   if(!current)return null;
-  const d=view.data;
+  const exact=current.kind==="tracking"&&current.ref.startsWith("tracker:");
+  const d=exact&&(view.refreshing||view.error||current.ref!==target?.ref)?undefined:view.data;
   const titleMap={
-    tracking:`物流单号速览 · ${current.ref}`,
+    tracking:`物流单号速览 · ${exact?d?.tracker?.tracking_norm??"本单运单":current.ref}`,
     package:`包裹详情速览 · ${current.ref}`,
     item:`库内实物速览 · ${current.ref}`,
     batch:`出库批次速览 · #${current.ref.slice(0,8)}`,

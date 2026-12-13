@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { customerLinks, customerOrderQuery, fromOrders, orderNumberFrom } from "./order-navigation";
 import { ContactSupport, CustomerSupport } from "./customer-support";
 import { ScopeReview } from "./scope-review";
 import { OrderReportReview, ReportShares } from "./report-sharing";
@@ -198,9 +199,9 @@ function OrderOrdinaryStoragePanel({orderNo}:{orderNo:string}) {
 
 type CustomerTrackingTarget={kind:"parcels"|"shipments";id:string;code?:string};
 
-function CustomerTrackingDrawer({target,onClose}:{target:CustomerTrackingTarget|null;onClose:()=>void}) {
+function CustomerTrackingDrawer({target,onClose,origin}:{target:CustomerTrackingTarget|null;onClose:()=>void;origin?:{number:string;filters:string}}) {
   if(!target) return null;
-  const fullHref=`/${target.kind}/${target.id}`;
+  const fullHref=origin&&target.kind==="parcels"?customerLinks(origin.number,origin.filters).parcel(target.id):`/${target.kind}/${target.id}`;
   return <ModalDrawer
     open={Boolean(target)}
     onClose={onClose}
@@ -208,20 +209,22 @@ function CustomerTrackingDrawer({target,onClose}:{target:CustomerTrackingTarget|
     subtitle={target.kind==="parcels"?"Inbound seller delivery & warehouse check-in status":"Outbound carrier handover & delivery tracking"}
     footer={<div className="actions"><Link className="button sm" href={fullHref} onClick={onClose}>Open full tracking page →</Link></div>}
   >
-    <TrackView kind={target.kind} id={target.id} embedded/>
+    <TrackView kind={target.kind} id={target.id} fullHref={fullHref} embedded/>
   </ModalDrawer>;
 }
 
 function CustomerItemDrawer({
-  item,onClose,onOpenTracking,onOpenBatch,
+  item,onClose,onOpenTracking,onOpenBatch,orderHref,reportHref,
 }:{
+  orderHref?:string;reportHref?:string;
   item:Row|null;onClose:()=>void;onOpenTracking?:(t:CustomerTrackingTarget)=>void;onOpenBatch?:(batchId:string)=>void;
 }) {
   const stamp=useWorkspaceStamp();
+  const {locale:itemLocale}=useLocale();
   if(!item) return null;
   const disp=item.active_disposition??item.instruction;
   const declared=[
-    ["Product",item.declared_fields?.name],["Item code",item.declared_fields?.sample_code],
+    ["Product",item.declared_fields?.name],["SKU",item.declared_fields?.sku_code],["Item code",item.declared_fields?.sample_code],
     ["Supplier",item.declared_fields?.supplier_alias??item.declared_fields?.supplier_ref],
     ["Color",item.declared_fields?.color_declared],["Size",item.declared_fields?.size_label],
     ["Seller tracking",item.declared_fields?.tracking_no],
@@ -234,6 +237,7 @@ function CustomerItemDrawer({
     footer={<div className="actions">
       {item.code&&<ContactSupport kind="item" reference={item.code} order={item.order_no}/>}
       <Link className="button sm" href="/items" onClick={onClose}>Open Warehouse Items →</Link>
+      {reportHref&&<Link className="button sm" href={reportHref} onClick={onClose}>{itemLocale==="zh-CN"?"本单已发布的报告":"Published reports for this order"} →</Link>}
       {item.order_no&&<Link className="button sm" href={`/orders/${item.order_no}/dispositions`} onClick={onClose}>Order item instructions →</Link>}
     </div>}
   >
@@ -252,7 +256,7 @@ function CustomerItemDrawer({
             ?<CodeButton code={item.inbound_tracking_norm} onClick={()=>{onClose();onOpenTracking({kind:"parcels",id:item.inbound_advice_id,code:item.inbound_tracking_norm});}}/>
             :(item.inbound_tracking_norm?<span className="code">{item.inbound_tracking_norm}</span>:"—")}
         </dd></dl>
-        <dl className="def"><dt>Inspection order</dt><dd>{item.order_no?<Link className="code-btn" href={`/orders/${item.order_no}`} onClick={onClose}>{item.order_no}</Link>:"Uncommissioned"}</dd></dl>
+        <dl className="def"><dt>Inspection order</dt><dd>{item.order_no?<Link className="code-btn" href={orderHref??`/orders/${item.order_no}`} onClick={onClose}>{item.order_no}</Link>:"Uncommissioned"}</dd></dl>
         <dl className="def"><dt>Inspection status</dt><dd>{itemInspectionLabel(item)}</dd></dl>
         <dl className="def"><dt>Reference sample</dt><dd>{item.reference_sample?`${item.reference_sample.state==="active"?(item.reference_sample.expired?"Expired":"Active"):label(item.reference_sample.state)}${item.reference_sample.in_use?" · In comparison":""}`:"—"}</dd></dl>
         <dl className="def"><dt>Free storage through</dt><dd>{stamp(item.storage_until)}</dd></dl>
@@ -419,10 +423,13 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
   };
   const stamp=useWorkspaceStamp();
   const search=useSearchParams();
+  const orderFilters=customerOrderQuery(fromOrders(search));
   const returnedFromCheckout=search.get("checkout")==="returned";
   const reportReview=search.getAll("disposition").length===1&&search.get("disposition")==="reinspect";
   const lookup=useLoad("/orders/by-number/"+number);
   const id=lookup.data?.id;
+  const orderNo=lookup.data?.public_no??number;
+  const links=customerLinks(orderNo,orderFilters);
   const detail=useLoad(id?"/orders/"+id:null);
   const closureSummary=useLoad(id&&!section?"/orders/"+id+"/closure-summary":null);
   const payment=useLoad(id&&(!section||section==="payment")?"/orders/"+id+"/payment":null);
@@ -430,10 +437,10 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
   const receiving=useLoad(section==="parcels"?"/me/receiving-address":null);
   const carriers=useLoad(section==="parcels"?"/carriers":null);
   const desk=useLoad(section==="parcels"?"/me/desk":null);
-  const base="/orders/"+number;
+  const base="/orders/"+orderNo;
   const zhSections:Record<OrderSection,string>={payment:"付款","send-items":"寄送样品",parcels:"包裹",dispositions:"处置指令",storage:"保管","after-sales":"售后服务"};
-  const sectionLinks:[string,string][]=[[base,copy("概况","Overview")],
-    ...Object.entries(orderSections).map(([key,title]):[string,string]=>[base+"/"+key,zh?zhSections[key as OrderSection]:title])];
+  const sectionLinks:[string,string][]=[[links.detail,copy("概况","Overview")],
+    ...Object.entries(orderSections).map(([key,title]):[string,string]=>[links.onOrder(base+"/"+key),zh?zhSections[key as OrderSection]:title])];
   const [checkoutNotice,setCheckoutNotice]=useState<{text:string;error?:boolean;expired?:boolean}>();
   const [renewPriceConfirm,setRenewPriceConfirm]=useState(false);
   const [renewNotice,setRenewNotice]=useState("");
@@ -449,7 +456,10 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
   const [trackTarget,setTrackTarget]=useState<CustomerTrackingTarget|null>(null);
   const [itemTarget,setItemTarget]=useState<Row|null>(null);
   const [batchTarget,setBatchTarget]=useState<string|null>(null);
-  const o=handlingSection&&(lookup.denied||detail.denied)?undefined:detail.data;
+  const o=lookup.denied||detail.denied?undefined:detail.data;
+  const published=o?.business_report_state==="partial"?copy("部分报告已发布","Partial report ready"):
+    o?.business_report_state==="published"?copy("已发布报告","Published reports"):null;
+  const reportHref=published?links.businessReports:o?.report_version?links.legacyReport:undefined;
   const manualRenewal=o?.manual_quote_renewable;
   const paymentState=payment.data?.previous_checkout_expired?"reconciliation":payment.data?.state;
   const scopePayment=o?.scope_payment;
@@ -490,6 +500,19 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
   const orderTasks:Row[]=Array.isArray(o?.tasks)?o.tasks:[];
   const tasksSummary=o?.tasks_summary;
   const rawUnits:Row[]=Array.isArray(o?.items)?o.items:[];
+  const unitByCode=new Map<string,Row|null>();
+  for(const unit of rawUnits) if(unit.item_id&&unit.code)
+    unitByCode.set(unit.code,unitByCode.has(unit.code)?null:unit);
+  function physicalUnit(code:string) {
+    const unit=unitByCode.get(code);
+    return unit?<CodeButton key={code} code={code} onClick={()=>setItemTarget({...unit,order_no:number,order_state:o?.state})}/>
+      :<span className="mono" key={code}>{code}</span>;
+  }
+  function sampleCodes(codes:string[]) {
+    return <div className="actions">{codes.slice(0,4).map(physicalUnit)}
+      {codes.length>4&&<details><summary>{copy(`另有 ${codes.length-4} 件`,`${codes.length-4} more`)}</summary>
+        <div className="actions">{codes.slice(4).map(physicalUnit)}</div></details>}</div>;
+  }
   const uSearch=unitSearch.trim().toLowerCase();
   const filteredUnits=rawUnits.filter((it:Row)=>{
     if(unitFilter==="identified" && !it.item_id) return false;
@@ -503,7 +526,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
   const safeUnitPage=Math.min(unitPage,unitTotalPages);
   const unitSlice=filteredUnits.slice((safeUnitPage-1)*UNIT_PER_PAGE,safeUnitPage*UNIT_PER_PAGE);
 
-  return <><div className="page-head row"><div><Link href="/orders">{copy("返回质检委托", "← Inspection orders")}</Link><h1 className="order-number">{number}</h1></div>
+  return <><div className="page-head row"><div><Link href={links.list}>{copy("返回质检委托", "← Inspection orders")}</Link><h1 className="order-number">{number}</h1></div>
     <div className="actions">
       {o?.state==="draft"&&<Link className="button sm" href={"/orders/new?draft="+encodeURIComponent(number)}>{copy("带入购物车核对", "Review in cart →")}</Link>}
       {o&&!section&&<ContactSupport kind="order" reference={number}/>}
@@ -514,7 +537,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
       <button type="button" onClick={()=>{lookup.reload();detail.reload();}}>{copy("重新载入订单", "Retry order")}</button></>}
     {!o&&!lookup.error&&!detail.error&&<p role="status">{copy("正在载入质检委托…", "Loading inspection order…")}</p>}
     {o&&<>
-      <Tabs path={section?base+"/"+section:base} links={sectionLinks}/>
+      <Tabs path={section?links.onOrder(base+"/"+section):links.detail} links={sectionLinks}/>
       {!section&&reportReview&&<OrderReportReview key={o.id} orderId={o.id}/>}
       {o.state==="on_hold"&&<div className="notice" role="status"><strong>{handlingSection?copy("本单已暂停","This order is currently on hold"):"This order is currently on hold"}</strong>{o.hold_reason?`: ${o.hold_reason}`:""}{handlingSection&&zh?"。":"."}{paymentState==="paid"?" Your payment is recorded and will be applied when the hold is lifted.":""}</div>}
       {section==="send-items"&&id&&<CustomerSendItemsPanel orderId={id} orderPublicNo={number} onUpdated={()=>{detail.reload();desk.reload();}}/>}
@@ -597,13 +620,13 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
           : o.state==="awaiting_payment" ? copy("查看报价与付款状态，或继续付款。",orderNext[o.state]) : orderNext[o.state]}
       </p></div>
         <div className="actions">
-          {o.state==="awaiting_payment"&&<Link className="button primary sm" href={base+"/payment"}>{copy("查看付款", "Review payment")}</Link>}
+          {o.state==="awaiting_payment"&&<Link className="button primary sm" href={links.onOrder(base+"/payment")}>{copy("查看付款", "Review payment")}</Link>}
           {o.state==="draft"&&<Link className="button primary sm" href={"/orders/new?draft="+encodeURIComponent(number)}>{copy("带入购物车核对","Review in cart")}</Link>}
           {o.state==="awaiting_samples"&&<>
-            <Link className="button primary sm" href={base+"/send-items"}>{copy("寄送样品", "Send Your Items")}</Link>
-            <Link className="button sm" href={base+"/parcels"}>{copy("跟踪入仓包裹", "Track inbound parcels")}</Link>
+            <Link className="button primary sm" href={links.onOrder(base+"/send-items")}>{copy("寄送样品", "Send Your Items")}</Link>
+            <Link className="button sm" href={links.onOrder(base+"/parcels")}>{copy("跟踪入仓包裹", "Track inbound parcels")}</Link>
           </>}
-          {["report_ready","action_pending","cancelled"].includes(o.state)&&<Link className="button primary sm" href={base+"/dispositions"}>Open item instructions</Link>}
+          {["report_ready","action_pending","cancelled"].includes(o.state)&&<Link className="button primary sm" href={links.onOrder(base+"/dispositions")}>Open item instructions</Link>}
         </div>
       </div>}
 
@@ -611,10 +634,10 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
       {!section&&<>
         <div className="metric-strip" aria-label="Order progress summary">
           {scopePaymentHref?<Link className="metric" href={scopePaymentHref}><span>Supplemental payment</span><strong>{scopePaymentLabels[scopePayment.state]}</strong><small>{usd(scopePayment.amount_cents)}</small></Link>:
-            <Link className="metric" href={base+"/payment"}><span>1. Payment</span><strong>{paymentState?label(paymentState):label(o.state)}</strong><small>{payment.data?.charge?usd(payment.data.charge.amount_cents):"Inspection fee"}</small></Link>}
-          <Link className="metric" href={base+"/parcels"}><span>2. Arrival &amp; Logging</span><strong>{reconSummary?.logged_units_total??o.parcels.filter((p:Row)=>p.warehouse_state).length} logged</strong><small>{o.parcels.filter((p:Row)=>p.warehouse_state).length} of {o.parcels.length} parcel(s) checked in</small></Link>
-          <Link className="metric" href={base+"/dispositions"}><span>3. Identification</span><strong>{reconSummary?.identified_units_total??o.items.filter((i:Row)=>i.item_id).length} / {reconSummary?.expected_units_total??o.items.length}</strong><small>{(reconSummary?.unidentified_units_total??0)>0?`${reconSummary.unidentified_units_total} awaiting SKU scan`:"Identified vs commissioned"}</small></Link>
-          <Link className="metric" href={o.report_version?base+"/report":base}><span>4. Report &amp; Handling</span><strong>{o.report_version?`v${o.report_version} Ready`:"Pending"}</strong><small>{o.report_version?"Report published · choose handling":o.sla_due_at?`SLA target ${stamp(o.sla_due_at)}`:"Starts once samples identified"}</small></Link>
+            <Link className="metric" href={links.onOrder(base+"/payment")}><span>1. Payment</span><strong>{paymentState?label(paymentState):label(o.state)}</strong><small>{payment.data?.charge?usd(payment.data.charge.amount_cents):"Inspection fee"}</small></Link>}
+          <Link className="metric" href={links.onOrder(base+"/parcels")}><span>2. Arrival &amp; Logging</span><strong>{reconSummary?.logged_units_total??o.parcels.filter((p:Row)=>p.warehouse_state).length} logged</strong><small>{o.parcels.filter((p:Row)=>p.warehouse_state).length} of {o.parcels.length} parcel(s) checked in</small></Link>
+          <Link className="metric" href={links.onOrder(base+"/dispositions")}><span>3. Identification</span><strong>{reconSummary?.identified_units_total??o.items.filter((i:Row)=>i.item_id).length} / {reconSummary?.expected_units_total??o.items.length}</strong><small>{(reconSummary?.unidentified_units_total??0)>0?`${reconSummary.unidentified_units_total} awaiting SKU scan`:"Identified vs commissioned"}</small></Link>
+          <Link className="metric" href={reportHref??links.detail}><span>4. Report &amp; Handling</span><strong>{published??(o.report_version?`v${o.report_version} Ready`:"Pending")}</strong><small>{published?copy("查看本单已发布报告","View published reports for this order"):o.report_version?"Report published · choose handling":o.sla_due_at?`SLA target ${stamp(o.sla_due_at)}`:"Starts once samples identified"}</small></Link>
         </div>
         <Panel title="1. Order progress &amp; timeline">
           <div className="actions" style={{marginBottom:10,flexWrap:"wrap"}}>
@@ -626,7 +649,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
             <Tag tone={tasksSummary?.completed>0&&tasksSummary?.completed===tasksSummary?.total?"green":tasksSummary?.in_progress>0?"blue":"gray"}>
               Inspection: {tasksSummary?.completed??reconSummary?.inspected_units_total??0}/{tasksSummary?.total??reconSummary?.expected_units_total??0} task(s)
             </Tag>
-            <Tag tone={o.report_version?"green":"gray"}>Report: {o.report_version?`v${o.report_version}`:"Pending"}</Tag>
+            <Tag tone={published||o.report_version?"green":"gray"}>Report: {published??(o.report_version?`v${o.report_version}`:"Pending")}</Tag>
             <Tag tone={o.closed_at?"green":["report_ready","action_pending"].includes(o.state)?"yellow":"gray"}>
               Next: {o.closed_at?"Closed":["report_ready","action_pending"].includes(o.state)?"Disposition instructions":"Follow milestones"}
             </Tag>
@@ -635,7 +658,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
             <li>Order created <small>{stamp(o.created_at)}</small></li>
             {o.paid_at&&<li>Payment confirmed <small>{stamp(o.paid_at)}</small></li>}
             {o.samples_ready_at&&<li>Items received and identified <small>{stamp(o.samples_ready_at)}</small></li>}
-            {o.report_published_at&&<li><Link href={base+"/report"}>Report published</Link> <small>{stamp(o.report_published_at)}</small></li>}
+            {o.report_published_at&&<li>{reportHref?<Link href={reportHref}>Report published</Link>:"Report published"} <small>{stamp(o.report_published_at)}</small></li>}
             {o.closed_at&&<li>Order closed <small>{stamp(o.closed_at)}</small></li>}
           </ol>
           {closureSummary.data&&(
@@ -709,8 +732,8 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
           </>}
           {returnedFromCheckout&&paymentState==="open"&&<p role="status">{copy("正在等待付款确认。", "Waiting for payment confirmation.")}</p>}
           {paymentState==="paid"&&<div className="actions"><Tag>{copy("已核验到账", "Payment confirmed")}</Tag>
-            {o.state==="awaiting_samples"&&<Link className="button primary" href={base+"/send-items"}>{copy("寄送样品", "Send Your Items & seller tracking")}</Link>}
-            {o.state==="awaiting_samples"&&<Link className="button" href={base+"/parcels"}>{copy("入仓包裹", "Inbound parcels")}</Link>}
+            {o.state==="awaiting_samples"&&<Link className="button primary" href={links.onOrder(base+"/send-items")}>{copy("寄送样品", "Send Your Items & seller tracking")}</Link>}
+            {o.state==="awaiting_samples"&&<Link className="button" href={links.onOrder(base+"/parcels")}>{copy("入仓包裹", "Inbound parcels")}</Link>}
             {payment.data?.charge?.id&&paymentContext.data?.attempts?.some((a:Row)=>a.receipt_available)&&<Action run={async()=>{
               const cid=payment.data?.charge?.id;
               if(!cid)return;
@@ -929,7 +952,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
                             :<Tag tone="green">Matched (0)</Tag>,
                     b.damaged_qty>0?<Tag tone="red">{b.damaged_qty}</Tag>:"0",
                     Array.isArray(b.linked_item_codes)&&b.linked_item_codes.length>0
-                      ?<span className="mono small">{b.linked_item_codes.slice(0,4).join(", ")}{b.linked_item_codes.length>4?` +${b.linked_item_codes.length-4} more`:""}</span>
+                      ?sampleCodes(b.linked_item_codes)
                       :"—",
                   ];
                 })}
@@ -954,7 +977,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
                   pr.warehouse_state?`${pr.identified_item_count} identified · ${pr.unidentified_item_count} pending ID`:"—",
                   pr.received_at?<div className="cell-stack"><span>{pr.outer_condition||"Intact"}</span><small>{stamp(pr.received_at)}</small></div>:"—",
                   Array.isArray(pr.item_codes)&&pr.item_codes.length>0
-                    ?<span className="mono small">{pr.item_codes.slice(0,5).join(", ")}{pr.item_codes.length>5?` +${pr.item_codes.length-5} more`:""}</span>
+                    ?sampleCodes(pr.item_codes)
                     :"—",
                 ])}
               />
@@ -980,10 +1003,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
                 <Table
                   headers={["Item Code","Product / Variant","Service","Task Status","Updated"]}
                   rows={orderTasks.map((t:Row)=>[
-                    t.item_code?<CodeButton code={t.item_code} onClick={()=>{
-                      const matched=rawUnits.find(u=>u.code===t.item_code);
-                      if(matched) setItemTarget({...matched,order_no:number,order_state:o.state});
-                    }}/>:<span className="muted">Comparison</span>,
+                    t.item_code?physicalUnit(t.item_code):<span className="muted">Comparison</span>,
                     [t.product_name??t.sku_code,t.color_declared,t.size_label].filter(Boolean).join(" · ")||"—",
                     t.service_title??t.service??"—",
                     <Tag tone={t.state==="APPROVED"||t.state==="COMPLETED"?"green":t.returned?"red":t.state==="SUBMITTED"?"yellow":"blue"}>{label(t.state)}{t.returned?" · Revision":null}</Tag>,
@@ -1029,8 +1049,10 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
             i.position??i.quantity,
             i.code
               ?<CodeButton code={i.code} onClick={()=>setItemTarget({...i,order_no:number,order_state:o.state})}/>
-              :<span className="muted">{(reconSummary?.logged_units_total??0)>0?"Pending SKU assignment":"Awaiting parcel arrival"}</span>,
-            i.package_code?<span className="code">{i.package_code}</span>:"—",
+              :<span className="muted">{(reconSummary?.unidentified_units_total??0)>0?"Pending SKU assignment":"Awaiting parcel arrival"}</span>,
+            i.package_code?<div className="cell-stack"><span className="code">{i.package_code}</span>
+              {i.inbound_advice_id&&i.inbound_tracking_norm&&<Link className="code-btn" href={links.parcel(i.inbound_advice_id)}>{i.inbound_tracking_norm}</Link>}
+            </div>:"—",
             i.custody_state?label(i.custody_state):"—",
           ])} empty="No physical unit rows match this filter."/>
           {unitTotalPages>1&&<div className="actions" style={{marginTop:8}}>
@@ -1069,7 +1091,8 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
           </div>}
         </details>;
       })()}
-      {o.report_version&&<Link className="button primary" href={"/orders/"+number+"/report"}>Open inspection report</Link>}
+      {published&&<Link className="button primary" href={links.businessReports}>{copy("查看本单已发布报告","View published reports for this order")}</Link>}
+      {o.report_version&&<Link className="button primary" href={links.legacyReport}>Open inspection report</Link>}
       {(o.state==="draft"||manualRenewal)&&<section id="manual-quote-request" className="card">
         <h3 id="inspection-quote">{copy("历史委托记录","Historical order record")}</h3>
         <p>{copy("原始明细和已确认费用保留不变。新委托请使用购物车重新核价，旧报价不可直接转为新订单。",
@@ -1092,7 +1115,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
         return [
           <div className="cell-stack">
             <CodeButton code={p.tracking_norm} onClick={()=>setTrackTarget({kind:"parcels",id:p.id,code:p.tracking_norm})}/>
-            <Link className="small nowrap" href={"/parcels/"+p.id}>View parcel</Link>
+            <Link className="small nowrap" href={links.parcel(p.id)}>View parcel</Link>
           </div>,
           p.carrier_name??"—",
           p.sync_state?label(p.sync_state):"—",
@@ -1137,7 +1160,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
         </Form>
         {openedCase&&<p role="status">Case <strong className="code">{openedCase}</strong> is open.</p>}
       </details>}
-      {id&&o.state!=="draft"&&<Link className="button" href={base+"/after-sales"}>
+      {id&&o.state!=="draft"&&<Link className="button" href={links.onOrder(base+"/after-sales")}>
         {copy("查看售后、复检及退款规则","Open after-sales, re-inspection and refunds")}
       </Link>}
       {!["closed","cancelled","report_ready","action_pending"].includes(o.state)&&<div className="actions" style={{marginTop:10}}>
@@ -1162,8 +1185,8 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
       }}>Cancel inspection</Action>
     </div>}
     </>}
-    <CustomerTrackingDrawer target={trackTarget} onClose={()=>setTrackTarget(null)}/>
-    <CustomerItemDrawer item={itemTarget} onClose={()=>setItemTarget(null)} onOpenTracking={setTrackTarget} onOpenBatch={setBatchTarget}/>
+    <CustomerTrackingDrawer target={trackTarget} origin={{number:orderNo,filters:orderFilters}} onClose={()=>setTrackTarget(null)}/>
+    <CustomerItemDrawer item={o?itemTarget:null} orderHref={links.detail} reportHref={reportHref} onClose={()=>setItemTarget(null)} onOpenTracking={setTrackTarget} onOpenBatch={setBatchTarget}/>
     <CustomerBatchDrawer batchId={batchTarget} onClose={()=>setBatchTarget(null)} onOpenTracking={setTrackTarget} onSaved={detail.reload}/>
   </>;
 }
@@ -1274,14 +1297,15 @@ export function ReportView({number,version}:{number:string;version?:number}) {
   const r=useLoad(base&&version?base+"/versions/"+version:base);
   const [lightbox,setLightbox]=useState<{ids:string[];labels:string[];annotations?:Row[];index:number}|null>(null);
   const [disputeTicket,setDisputeTicket]=useState<string>();
-  const reportPath="/orders/"+number+"/report";
-  const report=r.data;
+  const reportPath="/orders/"+(l.data?.public_no??number)+"/report";
+  const links=customerLinks(l.data?.public_no??number,customerOrderQuery(fromOrders(useSearchParams())));
+  const report=l.denied||r.denied?undefined:r.data;
   function showPhoto(ids:string[],labels:string[],index:number,annotations?:Row[]) {
     setLightbox({ids,labels,annotations,index});
   }
   const allCheckpoints:Row[]=report?.snapshot?.sections?.flatMap((s:Row)=>s.results??[])??[];
   return <>
-    <div className="page-head"><Link href={"/orders/"+number}>← Order {number}</Link>
+    <div className="page-head"><Link href={links.detail}>← Order {number}</Link>
       <h1 className="order-number">{report?.snapshot.report_no??"Inspection report"}</h1>
       {report&&<p className="muted">Version {report.version} · Published {stamp(report.published_at)}</p>}
     </div>
@@ -1289,7 +1313,7 @@ export function ReportView({number,version}:{number:string;version?:number}) {
       <button type="button" onClick={()=>{l.reload();r.reload();}}>Retry report</button></>}
     {!report&&!l.error&&!r.error&&<p role="status">Loading report evidence…</p>}
     {report&&<>
-      {report.state==="superseded"&&<div className="notice">This is a historical report. <Link href={reportPath}>View the latest published version</Link>.</div>}
+      {report.state==="superseded"&&<div className="notice">This is a historical report. <Link href={links.legacyReport}>View the latest published version</Link>.</div>}
       <div className="actions">
         <Action primary run={async()=>{
           const {url}=await request(base+"/versions/"+report.version+"/pdf");
@@ -1299,14 +1323,14 @@ export function ReportView({number,version}:{number:string;version?:number}) {
       </div>
       <Panel title="Published versions">
         <Table headers={["Version","Status","Published","Revision reason"]} rows={report.versions.map((v:Row)=>[
-          <Link aria-current={v.version===report.version?"page":undefined} href={reportPath+"/versions/"+v.version}>Version {v.version}</Link>,
+          <Link aria-current={v.version===report.version?"page":undefined} href={links.onOrder(reportPath+"/versions/"+v.version)}>Version {v.version}</Link>,
           v.state==="superseded"?"Historical":"Current",stamp(v.published_at),v.amend_reason??"—",
         ])}/>
       </Panel>
       {id&&<ReportShares key={report.version} orderId={id} version={report.version}/>}
       {report.snapshot.sections.map((s:Row)=><Panel key={s.task_id} title={s.title}>
         <div className="actions">{[...new Set<string>((s.results??[]).map((result:Row)=>result.item).filter((code:string)=>sampleCodePattern.test(code??"")))]
-          .map(code=><Link className="code-btn" key={code} href={"/items?item="+encodeURIComponent(code)}>{code}</Link>)}</div>
+          .map(code=><Link className="code-btn" key={code} href={links.item(code)}>{code}</Link>)}</div>
         {s.summary&&<p className="muted small">Expected items: {s.summary.expected_count} · Inspected: {s.summary.checked_count} · Observed issues: {s.summary.issue_count}</p>}
         <ReportSection section={s} results={s.results} grouped={["compare","reference_match"].includes(s.service)} showPhoto={showPhoto}/>
       </Panel>)}
@@ -1417,7 +1441,7 @@ function ReportSection({section,results,grouped,showPhoto}:{section:Row;results:
     {orderShotsBlock}
   </div>;
 }
-export function TrackView({kind,id,embedded=false,fulfillmentLocale}:{kind:"parcels"|"shipments";id:string;embedded?:boolean;fulfillmentLocale?:EnabledLocale}) {
+export function TrackView({kind,id,embedded=false,fullHref,fulfillmentLocale}:{fullHref?:string;kind:"parcels"|"shipments";id:string;embedded?:boolean;fulfillmentLocale?:EnabledLocale}) {
   const stamp=useWorkspaceStamp();
   const path=kind==="parcels"?"/me/parcels/":"/shipments/";
   const {data,error,reload}=useLoad(path+id+"/tracking?locale=en");
@@ -1435,10 +1459,15 @@ export function TrackView({kind,id,embedded=false,fulfillmentLocale}:{kind:"parc
   const selectedCarrier=correctionCarrier||verification.data?.carrier_code||"";
   const labelPhoneHint=carriers.data?.carriers.find((carrier:Row)=>carrier.code===selectedCarrier)?.format_hint;
   const receipt=data?.warehouse_receipt;
-  const ctx=parcelCtx.data;
+  const ctx=parcelCtx.denied?undefined:parcelCtx.data;
   const loggedItems:Row[]=Array.isArray(ctx?.logged_items)?ctx.logged_items:[];
   const openMediaIds:string[]=Array.isArray(ctx?.open_media_ids)?ctx.open_media_ids:[];
   const linkedOrders:string[]=Array.isArray(ctx?.order_numbers)?ctx.order_numbers:[];
+  const search=useSearchParams();
+  const source=orderNumberFrom(search);
+  const origin=linkedOrders.includes(source)?source:"";
+  const relatedOrder=origin||(linkedOrders.length===1?linkedOrders[0]:"");
+  const orderLinks=(no:string)=>customerLinks(no,origin===no?customerOrderQuery(fromOrders(search)):"");
   const nextQueryAt=[data?.next_allowed_at,nextManualRefresh].filter(Boolean).sort().at(-1);
   const manualRefresh=data?.allowed_actions.includes("refresh_tracking");
   const rawOuter=receipt?.outer_condition??ctx?.outer_condition;
@@ -1481,7 +1510,7 @@ export function TrackView({kind,id,embedded=false,fulfillmentLocale}:{kind:"parc
         {data.events.length?<ol className="timeline">{data.events.slice(0,5).map((e:Row)=><li key={e.id}><small>{stamp(e.occurred_at)}</small><br/>{e.text}</li>)}</ol>:<Empty>{fulfillmentLocale?copy("暂无可显示的英文轨迹。","No English tracking events are available yet."):"No carrier events yet."}</Empty>}
         {data.events.length>5&&<p className="small muted">{copy(`共 ${data.events.length} 条轨迹，显示最近 5 条。`,`Showing latest 5 of ${data.events.length} events.`)}</p>}
         <div className="actions" style={{marginTop:12}}>
-          <Link className="button primary sm" href={`/${kind}/${id}`}>{fulfillmentLocale?copy("查看发运详情","View shipment details"):`Open full parcel & logged items (${loggedItems.length||receipt?.logged_item_count||0})`} →</Link>
+          <Link className="button primary sm" href={fullHref??`/${kind}/${id}`}>{fulfillmentLocale?copy("查看发运详情","View shipment details"):`Open full parcel & logged items (${loggedItems.length||receipt?.logged_item_count||0})`} →</Link>
         </div>
       </Panel>}
     </>;
@@ -1559,7 +1588,7 @@ export function TrackView({kind,id,embedded=false,fulfillmentLocale}:{kind:"parc
         {(ctx?.declared_item_count??0)>0&&(receipt?.logged_item_count??loggedItems.length)!==ctx?.declared_item_count&&(
           <div className="notice" role="status" style={{marginBottom:12}}>
             <strong>Parcel Receipt Delta:</strong> Warehouse logged {receipt?.logged_item_count??loggedItems.length} item(s) vs {ctx?.declared_item_count} expected in this parcel.{" "}
-            {linkedOrders[0]&&<Link href={`/orders/${linkedOrders[0]}#intake-reconciliation`}>Review order reconciliation →</Link>}
+            {relatedOrder&&<Link href={orderLinks(relatedOrder).detail+"#intake-reconciliation"}>Review order reconciliation →</Link>}
           </div>
         )}
         <dl className="location-facts">
@@ -1568,7 +1597,7 @@ export function TrackView({kind,id,embedded=false,fulfillmentLocale}:{kind:"parc
           {ctx?.weight_g!=null&&<div><dt>Check-in weight</dt><dd>{ctx.weight_g} g</dd></div>}
           {(receipt?.logged_item_count!=null||loggedItems.length>0)&&<div><dt>Items logged by warehouse</dt><dd>{receipt?.logged_item_count??loggedItems.length}{(ctx?.declared_item_count??0)>0?` (Expected ${ctx?.declared_item_count})`:""}</dd></div>}
           {outerCondition&&<div><dt>Outer carton condition</dt><dd>{outerCondition}</dd></div>}
-          {linkedOrders.length>0&&<div><dt>Linked order(s)</dt><dd className="actions">{linkedOrders.map((no:string)=><Link key={no} className="code-btn" href={"/orders/"+no}>{no}</Link>)}</dd></div>}
+          {linkedOrders.length>0&&<div><dt>Linked order(s)</dt><dd className="actions">{linkedOrders.map((no:string)=><Link key={no} className="code-btn" href={orderLinks(no).detail}>{no}</Link>)}</dd></div>}
           {Array.isArray(ctx?.bindings)&&ctx.bindings.length>0&&<div><dt>Bound service groups</dt><dd className="actions flexwrap">{ctx.bindings.map((b:Row,i:number)=><Tag key={b.id??i} tone="blue">{b.group_short_code??b.group_label}</Tag>)}</dd></div>}
           {ctx?.address_snapshot&&<div><dt>Receiving address snapshot</dt><dd className="small">{ctx.address_snapshot.recipient??ctx.address_snapshot.contact_name} · {ctx.address_snapshot.phone??ctx.address_snapshot.contact_phone} · {ctx.address_snapshot.address_zh} {ctx.address_snapshot_is_historical&&<Tag tone="yellow">Historical address</Tag>}</dd></div>}
           {Array.isArray(ctx?.declared_suppliers)&&ctx.declared_suppliers.length>0&&<div><dt>Declared supplier(s)</dt><dd>{ctx.declared_suppliers.join(", ")}</dd></div>}
@@ -1577,7 +1606,7 @@ export function TrackView({kind,id,embedded=false,fulfillmentLocale}:{kind:"parc
           <div className="notice warning" role="status" style={{marginTop:12}}>
             <strong>Same-Category Multi-Order Attribution Needed ({ctx.pending_attribution_requests.length}):</strong>{" "}
             Warehouse took open-box photos to confirm order/group assignment.{" "}
-            {linkedOrders[0]&&<Link href={`/orders/${linkedOrders[0]}/send-items`}>Resolve in Send Your Items →</Link>}
+            {relatedOrder&&<Link href={orderLinks(relatedOrder).onOrder(`/orders/${relatedOrder}/send-items`)}>Resolve in Send Your Items →</Link>}
           </div>
         )}
         {openMediaIds.length>0&&(
@@ -1599,20 +1628,20 @@ export function TrackView({kind,id,embedded=false,fulfillmentLocale}:{kind:"parc
               <strong className="small">Physically Logged Warehouse Items ({loggedItems.length})</strong>
               <div className="actions">
                 <input className="input" type="search" value={loggedSearch} onChange={e=>{setLoggedSearch(e.target.value);setLoggedPage(1);}} placeholder="Filter S39204 / SKU / order…" style={{width:240,maxWidth:"100%",height:34,minHeight:34}}/>
-                {linkedOrders[0]&&<Link className="button sm" href={`/orders/${linkedOrders[0]}#intake-reconciliation`}>Order Reconciliation →</Link>}
+                {relatedOrder&&<Link className="button sm" href={orderLinks(relatedOrder).detail+"#intake-reconciliation"}>Order Reconciliation →</Link>}
               </div>
             </div>
             <Table
               headers={["Item Code","SKU / Product","Order","Identity","Custody","Inspection"]}
               rows={loggedSlice.map((li:Row)=>[
-                <Link className="code-btn" href={"/items?item="+encodeURIComponent(li.code)}>{li.code}</Link>,
+                <Link className="code-btn" href={origin&&origin===li.order_no?orderLinks(origin).item(li.code):"/items?item="+encodeURIComponent(li.code)}>{li.code}</Link>,
                 <div className="cell-stack">
                   <span>{li.declared_fields?.name??li.declared_fields?.product_name??"—"}</span>
                   {(li.declared_fields?.sku_code||li.declared_fields?.color_declared||li.declared_fields?.size_label)&&<small className="muted">
                     {[li.declared_fields?.sku_code,li.declared_fields?.color_declared,li.declared_fields?.size_label].filter(Boolean).join(" · ")}
                   </small>}
                 </div>,
-                li.order_no?<Link className="code-btn" href={"/orders/"+li.order_no}>{li.order_no}</Link>:"Pending ID",
+                li.order_no?<Link className="code-btn" href={orderLinks(li.order_no).detail}>{li.order_no}</Link>:"Pending ID",
                 <Tag tone={li.identity_state==="quarantined"?"red":li.identity_state==="identified"?"green":"yellow"}>{li.identity_state==="pending"?"Pending SKU ID":label(li.identity_state)}</Tag>,
                 label(li.custody_state),
                 <Tag tone={li.identity_state!=="identified"?"yellow":li.inspection_stage==="inspected"?"green":li.inspection_stage==="in_inspection"?"blue":"outline"}>{itemInspectionLabel(li)}</Tag>,
@@ -1683,6 +1712,7 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
   const billLabel=(value:string)=>Object.hasOwn(billingNames,value)?copy(...billingNames[value]):copy("Pending verification","待核实");
   const billAmount=(cents:number)=>formatCurrencyFact(cents,"USD",locale);
   const router=useRouter();
+  const orderFilters=customerOrderQuery(search);
   const orderParams=new URLSearchParams();
   for(const key of ["q","state","page"]) {
     const value=search.get(key);
@@ -1944,7 +1974,7 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
         :!orderList.data?<p role="status">{copy("Loading orders…","正在加载订单…")}</p>:<>
       {visibleOrders.length?<Table headers={locale==="zh-CN"?["订单号","服务与收货数量","质检状态","付款","报告","更新时间","下一步"]:
         ["Order","Service & intake counts","Inspection status","Payment","Report","Updated","Next action"]} rows={visibleOrders.map(o=>{
-        const nextAction=orderNextAction(o);
+        const nextAction=orderNextAction(o),links=customerLinks(o.public_no,orderFilters);
         const logged=o.arrived_item_count??0;
         const identified=o.identified_item_count??0;
         const expected=o.item_count??0;
@@ -1963,14 +1993,16 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
           {o.has_intake_discrepancy&&<Tag tone="yellow">{copy("Discrepancy","收货差异")}</Tag>}
         </div>;
         return [
-          <Link className="code" href={"/orders/"+o.public_no}>{o.public_no}</Link>,
+          <Link className="code" href={links.detail}>{o.public_no}</Link>,
           service,
           statusCell,
           o.scope_payment?<Tag tone="yellow">{Object.hasOwn(scopePaymentLabels,o.scope_payment.state)?copy(scopePaymentLabels[o.scope_payment.state],orderListSupplementZh[o.scope_payment.state]):copy("Pending verification","补款状态待核实")}</Tag>:
             o.payment_state?<Tag tone={o.payment_state==="paid"?"green":o.payment_state==="processing"?"yellow":"outline"}>{copy(label(o.payment_state),billLabel(o.payment_state))}</Tag>:o.state==="draft"?<span className="muted small">{copy("Not submitted","未提交")}</span>:"—",
-          o.report_version?<Link className="code-btn" href={`/orders/${o.public_no}/report`}>v{o.report_version}</Link>:<span className="muted small">{copy("Pending","待发布")}</span>,
+          o.business_report_state?<Link className="code-btn" href={links.businessReports}>
+            {o.business_report_state==="partial"?copy("Partial report ready","部分报告已发布"):copy("Published reports","已发布报告")}</Link>:
+            o.report_version?<Link className="code-btn" href={links.legacyReport}>v{o.report_version}</Link>:<span className="muted small">{copy("Pending","待发布")}</span>,
           stamp(o.updated_at??o.created_at),
-          <Link className="small" href={nextAction.href}>{copy(nextAction.label,orderListActionZh[nextAction.label]??"查看订单")} →</Link>,
+          <Link className="small" href={o.state==="draft"&&!o.scope_payment?nextAction.href:links.onOrder(nextAction.href)}>{copy(nextAction.label,orderListActionZh[nextAction.label]??"查看订单")} →</Link>,
         ];
       })}/>:<Empty>{orderParams.size?copy("No orders match your filters.","没有符合筛选条件的订单。"):
         copy("You haven't created an inspection yet. Start one from New Inspection.","暂无质检订单。点击上方「新建质检委托」即可开始。")}</Empty>}
@@ -2386,7 +2418,8 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
     </>}
     {isHelp&&<CustomerSupport orders={orders} parcels={data.advices}/>}
     <CustomerTrackingDrawer target={trackTarget} onClose={()=>setTrackTarget(null)}/>
-    <CustomerItemDrawer item={itemTarget} onClose={()=>{
+    <CustomerItemDrawer item={itemTarget} orderHref={itemTarget?.order_no&&itemTarget.order_no===orderNumberFrom(search)
+      ?customerLinks(itemTarget.order_no,customerOrderQuery(fromOrders(search))).detail:undefined} onClose={()=>{
       setItemTarget(null);
       if(requestedItem&&isItems) {
         setLegacyItem(null);

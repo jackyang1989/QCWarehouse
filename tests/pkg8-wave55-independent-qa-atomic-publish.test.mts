@@ -656,7 +656,7 @@ test("T55-1 (E508 · One-Click Submit, Completeness Gate, Idempotency & Pre-QA R
 
   // 6. Execute all 4 render jobs out-of-TX against loopback S3
   for (const rj of submit1.body.render_jobs as Array<{ job: { id: string } }>) {
-    await executeReportRenderJobIsolated(rj.job.id, { actor: reviewerA.client ? { id: reviewerA.userId, kind: "staff", roles: ["reviewer"], locale: "zh-CN" } : undefined });
+    await executeReportRenderJobIsolated(rj.job.id, { actor: reviewerA.client ? { id: reviewerA.userId, kind: "staff", roles: ["reviewer"], org: null } : undefined });
   }
   const wbAfterRender = await reviewerA.client.fetch(`/staff/reports/business/${piBusinessReportId}/qa-workbench`, undefined, "GET", 200);
   assert.equal(wbAfterRender.body.stage, "pending_qa");
@@ -1204,7 +1204,7 @@ test("T55-4 (E512 · Out-of-TX Storage Verify Failure Recovery, Atomic Same-Hash
   s3Store.set(`${BUCKET}/${soRow.object_key}`, backupS3Obj);
   await assert.rejects(
     publishBusinessReportReleaseIsolated(
-      { id: reviewerA.userId, kind: "staff", roles: ["reviewer"], locale: "zh-CN" },
+      { id: reviewerA.userId, kind: "staff", roles: ["reviewer"], org: null },
       piBusinessReportId,
       {},
       { simulateFailureStage: "db_commit" },
@@ -1380,8 +1380,9 @@ for i, (dest, bookmark) in enumerate(zip(destinations, outline), 1):
   );
 });
 
-async function publishSingleLocale(terms?:Record<string,unknown>,paidDays?:number,reason?:string) {
+async function publishSingleLocale(terms?:Record<string,unknown>,paidDays?:number,reason?:string,partial=false) {
   const sOrderId = randomUUID();
+  const publicNo=`QW55SUP${randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase()}`;
   const sLineId = randomUUID();
   const sPkgId = randomUUID();
   const sExpId = randomUUID();
@@ -1393,7 +1394,7 @@ async function publishSingleLocale(terms?:Record<string,unknown>,paidDays?:numbe
     `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at, commercial_snapshot)
      VALUES ($1, $2, $3, $4, 'inspecting', 1, 8000, 'USD', now(),
              '{"report_locale_set":["en-US"],"primary_report_locale":"en-US"}'::jsonb || $5::jsonb)`,
-    [sOrderId, custA.orgId, custA.userId, `QW55SUP${randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+    [sOrderId, custA.orgId, custA.userId, publicNo,
      JSON.stringify(terms ? {storage_policy_snapshot:terms} : {})],
   );
   if (paidDays !== undefined) {
@@ -1428,7 +1429,7 @@ async function publishSingleLocale(terms?:Record<string,unknown>,paidDays?:numbe
   await pool.query(
     `INSERT INTO warehouse_items (id, code, org_id, package_id, location_id, intake_batch_id, identity_state, condition_state, custody_state, received_at, item_kind)
      VALUES ($1, $2, $3, $4, $5, $6, 'identified', 'good', 'stored', now(), 'physical_unit')`,
-    [sItemId, `ITM55-SUP-${sItemId.slice(0, 4)}`, custA.orgId, sPkgId, locId, randomUUID()],
+    [sItemId, partial?`S-C03-${sItemId.slice(0,8).toUpperCase()}`:`ITM55-SUP-${sItemId.slice(0, 4)}`, custA.orgId, sPkgId, locId, randomUUID()],
   );
   await pool.query(
     `INSERT INTO order_line_item_links (id, org_id, order_line_id, expected_item_id, item_id, linked_at)
@@ -1446,6 +1447,7 @@ async function publishSingleLocale(terms?:Record<string,unknown>,paidDays?:numbe
     [randomUUID(), sTaskId, inspectorA.userId,reason??null],
   );
 
+  const intake=partial?await addPendingLineAndSharedParcel(sOrderId,sExpId,sPkgId):null;
   const sub1 = await inspectorA.client.fetch(
     "/staff/reports/business/one-click-submit",
     { order_line_id: sLineId, report_kind: "product_inspection" },
@@ -1459,10 +1461,106 @@ async function publishSingleLocale(terms?:Record<string,unknown>,paidDays?:numbe
   for (const v of sub1.body.variants as Array<{ id: string }>) {
     await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { ...await inspectCandidate(reviewerA.client, v.id), decision: "approve" }, "POST", 200);
   }
+  if(partial) {
+    // Even a QA-approved candidate must not enable the customer release link.
+    const detail=(await custA.client.fetch(`/orders/${sOrderId}`)).body;
+    assert.equal(detail.business_report_state,null);
+    assert.equal((await custA.client.fetch(`/me/orders?q=${publicNo}`)).body.rows[0].business_report_state,null);
+    assert.ok(!(await custA.client.fetch("/me/business-reports")).body.items.some((r:{order_id:string})=>r.order_id===sOrderId));
+    await custA.client.fetch(`/me/business-reports/${sBrId}`,undefined,"GET",404);
+  }
   const publication=await reviewerA.client.fetch(`/staff/reports/business/${sBrId}/publish-release`, {}, "POST", 200);
-  return {sOrderId,sBrId,sItemId,release:publication.body.release};
+  return {sOrderId,sBrId,sItemId,publicNo,intake,release:publication.body.release};
 }
 
+
+async function addPendingLineAndSharedParcel(order:string,expected:string,pkg:string) {
+  const nextLine=randomUUID(),otherOrder=randomUUID(),advice=randomUUID(),pending=randomUUID();
+  const tracker=randomUUID(),pendingTracker=randomUUID(),tracking=`SF55${order.slice(0,8).toUpperCase()}`;
+  const extraCode=`S-C03-UNBOUND-${pkg.slice(0,8).toUpperCase()}`;
+  // Synthetic intake: two commissions share the first box; one unit belongs
+  // to this order, one is unassigned. The second declared SKU is in transit.
+  await pool.query(`insert into orders(id,org_id,created_by,public_no,state,revision,price_cents,currency,paid_at)
+    values($1,$2,$3,$4,'awaiting_samples',1,8000,'USD',now())`,
+    [otherOrder,custA.orgId,custA.userId,`QW55BOX${otherOrder.slice(0,8).toUpperCase()}`]);
+  await pool.query(`insert into order_lines(id,org_id,order_id,offer_id,category_id,template_version_id,quantity,options,attributes)
+    values ($1,$2,$3,$4,$5,$6,1,'{}','{}')`,[nextLine,custA.orgId,order,tplRef.offer_id,tplRef.category_id,tplRef.template_version_id]);
+  await pool.query(`update expected_items set declared_fields=declared_fields ||
+    jsonb_build_object('sku_code','C03-A','tracking_no',$2::text) where id=$1`,[expected,tracking]);
+  await pool.query(`insert into expected_items(id,order_line_id,position,declared_fields,in_scope)
+    values ($1,$2,1,jsonb_build_object('sku_code','C03-B','name','Pending tee','tracking_no',$3::text),true)`,
+    [randomUUID(),nextLine,tracking+"B"]);
+  for(const id of [advice,pending]) {
+    await pool.query(`insert into package_advices(id,user_id,org_id,address_id,address_snapshot)
+      select $1,$2,$3,id,'{}' from warehouse_addresses where is_default limit 1`,[id,custA.userId,custA.orgId]);
+  }
+  await pool.query(`insert into advice_orders(advice_id,order_id,org_id) values ($1,$2,$3),($1,$4,$3),($5,$2,$3)`,
+    [advice,order,custA.orgId,otherOrder,pending]);
+  await pool.query(`update packages set advice_id=$2,received_quantity=2 where id=$1`,[pkg,advice]);
+  await pool.query(`insert into warehouse_items(id,code,org_id,package_id,location_id,intake_batch_id,
+      identity_state,condition_state,custody_state,received_at,item_kind)
+    values ($1,$2,$3,$4,$5,$6,'pending','good','stored',now(),'physical_unit')`,
+    [randomUUID(),extraCode,custA.orgId,pkg,locId,randomUUID()]);
+  await pool.query(`insert into tracking_records(id,org_id,direction,advice_id,package_id,carrier_code,
+      tracking_norm,generation,transport_state,sync_state) values
+    ($1,$2,'inbound',$3,$4,'sf',$5,1,'delivered','pending'),
+    ($6,$2,'inbound',$7,null,'sf',$8,1,'in_transit','pending')`,
+    [tracker,custA.orgId,advice,pkg,tracking,pendingTracker,pending,tracking+"B"]);
+  return {advice,pending,tracker,pendingTracker,tracking,extraCode,otherOrder};
+}
+
+test("T55-C03: exact partial release, assigned units and active same-order parcel across customer and staff reads",async()=>{
+  const {publicNo,sOrderId,sBrId,sItemId,intake}=await publishSingleLocale({free_days:15,timezone:"Asia/Shanghai"},undefined,undefined,true);
+  assert.ok(intake);
+  const {advice,pending,tracker,pendingTracker,tracking,extraCode,otherOrder}=intake;
+  const customer=custA.client,staff=superAdmin.client;
+  const c02=(await customer.fetch(`/me/orders?q=${publicNo}`)).body.rows;
+  const c05=(await customer.fetch(`/orders/${sOrderId}`)).body;
+  const m02=(await staff.fetch(`/staff/orders?query=${publicNo}`)).body.rows;
+  const m03=(await staff.fetch(`/staff/orders/by-number/${publicNo}`)).body;
+  assert.equal(c02.length,1);assert.equal(m02.length,1);
+  for(const row of [c02[0],c05,m02[0],m03]) {
+    assert.equal(row.business_report_state,"partial");
+    assert.equal((row.order??row).public_no,publicNo);
+    assert.notEqual((row.order??row).state,"report_ready");
+  }
+  assert.equal(c02[0].report_version,null);
+  assert.equal(c05.report_version,null);
+  assert.equal(c05.report_published_at,null);
+  assert.equal(m03.report_published_at,null);
+  assert.deepEqual([c02[0].item_count,c02[0].arrived_item_count,c02[0].identified_item_count],[2,1,1]);
+  assert.deepEqual([m02[0].expected_units,m02[0].arrived_units,m02[0].identified_units],[2,1,1]);
+  for(const info of [c05,m03]) {
+    const summary=info.expected_lines_summary;
+    assert.deepEqual([summary.expected_units_total,summary.logged_units_total,summary.identified_units_total,summary.unarrived_units_total],[2,1,1,1]);
+    const unit=info.items.find((i:{item_id:string})=>i.item_id===sItemId);
+    assert.deepEqual([unit.declared_fields.sku_code,unit.inbound_advice_id,unit.inbound_tracking_norm],["C03-A",advice,tracking]);
+    const parcel=info.parcels.find((p:{id:string})=>p.id===advice);
+    assert.deepEqual(parcel.item_codes,[unit.code]);
+    assert.equal(parcel.shared_parcel,true);
+    assert.ok(!JSON.stringify(summary).includes(extraCode));
+  }
+  const missing=c05.items.find((i:{declared_fields:{sku_code:string}})=>i.declared_fields.sku_code==="C03-B");
+  assert.deepEqual([missing.item_id,missing.inbound_advice_id,missing.inbound_tracking_norm],[null,null,null]);
+  const context=(await customer.fetch(`/me/parcels/${advice}/context`)).body;
+  assert.ok(context.order_numbers.includes(publicNo));
+  assert.equal(context.logged_items.find((item:{id:string})=>item.id===sItemId).order_no,publicNo);
+  assert.deepEqual((await customer.fetch("/me/business-reports")).body.items
+    .filter((r:{order_public_no:string})=>r.order_public_no===publicNo)
+    .map((r:{business_report_id:string})=>r.business_report_id),[sBrId]);
+  assert.equal((await customer.fetch(`/me/business-reports/${sBrId}`)).body.order_public_no,publicNo);
+  await customer.fetch(`/orders/${sOrderId}/report`,undefined,"GET",404);
+  const outsider=await createCustomer("cust-c03-other");
+  await outsider.client.fetch(`/orders/${sOrderId}`,undefined,"GET",404);
+  await outsider.client.fetch(`/me/business-reports/${sBrId}`,undefined,"GET",404);
+  assert.deepEqual((await outsider.client.fetch(`/me/orders?q=${publicNo}`)).body.rows,[]);
+  const exact=(order:string,a:string,id:string)=>"/staff/object-summary?kind=tracking&ref="+encodeURIComponent(`tracker:${order}:${a}:${id}`);
+  assert.equal((await staff.fetch(exact(sOrderId,advice,tracker))).body.tracker.id,tracker);
+  await staff.fetch(exact(sOrderId,pending,tracker),undefined,"GET",404);
+  await staff.fetch(exact(otherOrder,pending,pendingTracker),undefined,"GET",404);
+  await customer.fetch(exact(sOrderId,advice,tracker),undefined,"GET",403);
+  assert.equal((await staff.fetch(`/staff/object-summary?kind=tracking&ref=${tracking}`)).body.tracker.id,tracker);
+});
 
 test("T55-5 (E513 · Supplemental Locale Release Preserves Storage Clock + 063 DB 55000 Triggers + Bilingual Errors)", async () => {
   // 1. Seed a single-locale (en-US) order -> publish initial_delivery -> request zh-CN supplemental -> publish supplemental without changing storage_until or report_published_at!

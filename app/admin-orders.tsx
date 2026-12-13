@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { fromOrders, staffOrderQuery, staffTrackerRef } from "./order-navigation";
 import { useSearchParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import { OperationNotes } from "./operation-notes";
@@ -65,9 +66,13 @@ export function AdminOrdersWorkbench({
   const canIntakeRoute = Boolean(actor?.roles?.some((r: string) => ["receiver", "warehouse_admin", "super_admin"].includes(r)));
   const searchParams = useSearchParams();
   const initQuery = (searchParams.get("query") ?? "").trim();
-  const initState = searchParams.get("state") ?? "";
-  const initException = searchParams.get("exception") === "1";
-  const rawTest = searchParams.get("test");
+  const initial = staffOrderQuery(searchParams);
+  const initState = initial.get("state") ?? "";
+  const initException = initial.get("exception") === "1";
+  const initFrom = initial.get("from") ?? "";
+  const initTo = initial.get("to") ?? "";
+  const initCursor = initial.get("cursor");
+  const rawTest = initial.get("test");
   const initTest: "all" | "production" | "test" =
     rawTest === "production" || rawTest === "test" ? rawTest : "all";
   const initTab: "orders" | "exceptions" | "claims" =
@@ -81,8 +86,8 @@ export function AdminOrdersWorkbench({
   const [searchText, setSearchText] = useState(initQuery);
   const [stateFilter, setStateFilter] = useState(initState);
   const [testFilter, setTestFilter] = useState<"all" | "production" | "test">(initTest);
-  const [from, setFrom] = useState("");
-  const [to, setTo] = useState("");
+  const [from, setFrom] = useState(initFrom);
+  const [to, setTo] = useState(initTo);
   const [applied, setApplied] = useState<{
     query: string;
     state: string;
@@ -96,9 +101,9 @@ export function AdminOrdersWorkbench({
     state: initState,
     exception: initTab === "exceptions" ? "1" : "all",
     test: initTest,
-    from: "",
-    to: "",
-    cursor: null,
+    from: initFrom,
+    to: initTo,
+    cursor: initCursor,
   });
 
   useEffect(() => {
@@ -110,15 +115,19 @@ export function AdminOrdersWorkbench({
     setSearchText(initQuery);
     setStateFilter(initState);
     setTestFilter(initTest);
+    setFrom(initFrom);
+    setTo(initTo);
     setApplied(prev => ({
       ...prev,
       query: initQuery,
       state: initState,
       exception: initTab === "exceptions" ? "1" : "all",
       test: initTest,
-      cursor: null,
+      from: initFrom,
+      to: initTo,
+      cursor: initCursor,
     }));
-  }, [initTab, initQuery, initState, initTest]);
+  }, [initTab, initQuery, initState, initTest, initFrom, initTo, initCursor]);
 
   const [drawer, setDrawer] = useState<StaffObjectTarget | null>(null);
   const [bindingPkg, setBindingPkg] = useState<Row | null>(null);
@@ -133,6 +142,7 @@ export function AdminOrdersWorkbench({
   if (applied.to) params.set("to", applied.to);
   if (applied.cursor) params.set("cursor", applied.cursor);
 
+  const backQuery = staffOrderQuery(params).toString();
   const ordersRes = useLoad(sectionTab === "claims" ? null : `/staff/orders?${params.toString()}`);
 
   const claims: Row[] = deskData?.claims ?? [];
@@ -264,7 +274,6 @@ export function AdminOrdersWorkbench({
                       const diff = arrived - expected;
                       const slaActive = ["queued", "inspecting", "qa_review"].includes(o.state);
                       const resp = describeOrderNextResponsibility(o);
-                      const backQuery = params.toString();
                       const detailHref = `/admin/orders/${o.public_no}${backQuery ? `?from_orders=${encodeURIComponent(backQuery)}` : ""}`;
                       return [
                         <div key="no" className="cell-stack">
@@ -303,7 +312,8 @@ export function AdminOrdersWorkbench({
                                         : diff > 0
                                           ? `多收 +${diff} 件`
                                           : "待核对"}
-                            {o.report_version ? ` · 已发报告 v${o.report_version}` : ""}
+                            {o.business_report_state === "partial" ? " · 部分报告已发布" : o.business_report_state === "published"
+                              ? " · 已发布报告" : o.report_version ? ` · 已发报告 v${o.report_version}` : ""}
                           </small>
                         </div>,
                         <div key="pay" className="cell-stack">
@@ -542,13 +552,14 @@ export function AdminOrderDetailWorkbench({ number, actor }: { number: string; a
   const canIntakeRoute = Boolean(actor?.roles?.some((r: string) => ["receiver", "warehouse_admin", "super_admin"].includes(r)));
   const canDispatchRoute = Boolean(actor?.roles?.some((r: string) => ["warehouse_admin", "super_admin"].includes(r)));
   const searchParams = useSearchParams();
-  const fromOrders = searchParams.get("from_orders") ?? "";
-  const backHref = fromOrders ? `/admin/orders?${fromOrders}` : "/admin/orders";
+  const backQuery = staffOrderQuery(fromOrders(searchParams)).toString();
+  const backHref = backQuery ? `/admin/orders?${backQuery}` : "/admin/orders";
   const { data, error, reload } = useLoad(`/staff/orders/by-number/${number}`);
   const [tab, setTab] = useState("overview");
   const [drawer, setDrawer] = useState<StaffObjectTarget | null>(null);
   const [actionNotice, setActionNotice] = useState("");
 
+  useEffect(() => { setDrawer(null); }, [number]);
   const order = data?.order;
   const closurePrecheck = useLoad(order?.id ? `/staff/orders/${order.id}/closure-precheck` : null);
   const reloadAll = () => {
@@ -562,6 +573,9 @@ export function AdminOrderDetailWorkbench({ number, actor }: { number: string; a
   const parcelRecons: Row[] = skuSummary?.parcel_reconciliation ?? [];
   const tasks: Row[] = data?.tasks ?? [];
   const reports: Row[] = data?.reports ?? [];
+  const legacyVersion = reports.find(r => r.published_version)?.published_version;
+  const released = data?.business_report_state === "partial" ? "部分报告已发布" :
+    data?.business_report_state === "published" ? "已发布报告" : legacyVersion ? `已发布 v${legacyVersion}` : null;
   const charges: Row[] = data?.charges ?? [];
   const payments: Row[] = data?.payments ?? [];
   const refunds: Row[] = data?.refunds ?? [];
@@ -638,7 +652,7 @@ export function AdminOrderDetailWorkbench({ number, actor }: { number: string; a
             </div>
             <div className="metric">
               <span>SLA 承诺与报告状态</span>
-              <strong style={{ fontSize: 17 }}>{data.report_published_at ? `已发布 v${reports[0]?.published_version ?? 1}` : (data.sla_due_at ? stamp(data.sla_due_at, true) : "待排期")}</strong>
+              <strong style={{ fontSize: 17 }}>{released ?? (data.sla_due_at ? stamp(data.sla_due_at, true) : "待排期")}</strong>
               <small>{data.hold_reason ? `阻塞原因：${data.hold_reason}` : `当前版本 v${order.revision}`}</small>
             </div>
           </div>
@@ -845,7 +859,12 @@ export function AdminOrderDetailWorkbench({ number, actor }: { number: string; a
                       {(b.linked_item_codes ?? []).slice(0, 4).map((cd: string) => (
                         <CodeButton key={cd} code={cd} onClick={() => setDrawer({ kind: "item", ref: cd })} />
                       ))}
-                      {(b.linked_item_codes ?? []).length > 4 && <small className="muted">+{b.linked_item_codes.length - 4}</small>}
+                      {(b.linked_item_codes ?? []).length > 4 && <details>
+                        <summary>另有 {b.linked_item_codes.length - 4} 件</summary>
+                        <div className="actions">{b.linked_item_codes.slice(4).map((cd: string) => (
+                          <CodeButton key={cd} code={cd} onClick={() => setDrawer({ kind: "item", ref: cd })} />
+                        ))}</div>
+                      </details>}
                       {!(b.linked_item_codes ?? []).length && <span className="muted">—</span>}
                     </div>,
                   ])}
@@ -874,9 +893,11 @@ export function AdminOrderDetailWorkbench({ number, actor }: { number: string; a
                 <Table
                   headers={["运单号", "承运商", "物流与同步状态", "实收包裹编号", "实收件数 / 申报", "外箱 / 重量", "收货时间", "拆包/外箱照片"]}
                   rows={data.parcels.map((p: Row) => {
-                    const pr = parcelRecons.find(x => x.tracking_norm === p.tracking_norm);
+                    const pr = p.id ? parcelRecons.find(x => x.advice_id === p.id) : undefined;
                     return [
-                      <CodeButton key="tr" code={p.tracking_norm} onClick={() => setDrawer({ kind: "tracking", ref: p.tracking_norm })} />,
+                      p.tracker_id ? <CodeButton key="tr" code={p.tracking_norm} onClick={() => setDrawer({
+                        kind: "tracking", ref: staffTrackerRef(order.id, p.id, p.tracker_id),
+                      })} /> : <span className="code">{p.tracking_norm} · 无法定位运单</span>,
                       p.carrier_name ?? p.carrier_code ?? "—",
                       <div key="ts" className="cell-stack">
                         <BizTag dict={TRANSPORT_STATE_ZH} value={p.transport_state} />
@@ -909,7 +930,11 @@ export function AdminOrderDetailWorkbench({ number, actor }: { number: string; a
                       </div>,
                       `#${item.position}`,
                       `${df.sku_code ?? df.sample_code ?? "—"} · ${df.color_declared ?? df.color ?? "—"} / ${df.size_label ?? "—"}`,
-                      <CodeButton key="pk" code={item.package_code} onClick={() => setDrawer({ kind: "package", ref: item.package_code })} />,
+                      <div key="pk" className="cell-stack">
+                        {item.package_code ? <CodeButton code={item.package_code} onClick={() => setDrawer({ kind: "package", ref: item.package_code })} /> : "—"}
+                        {item.inbound_tracking_norm && item.inbound_tracker_id && <CodeButton code={item.inbound_tracking_norm}
+                          onClick={() => setDrawer({ kind: "tracking", ref: staffTrackerRef(order.id, item.inbound_advice_id, item.inbound_tracker_id) })} />}
+                      </div>,
                       <WarehouseItemLifecycleTags key="st" item={{ ...item, order_no: order.public_no }} compact />,
                       <Tag key="in" tone={item.inspection_stage === "inspected" ? "green" : "blue"}>
                         {item.inspection_stage === "inspected" ? "已完成检验" : item.inspection_stage === "in_inspection" ? "检验进行中" : "待检验"}
@@ -941,6 +966,7 @@ export function AdminOrderDetailWorkbench({ number, actor }: { number: string; a
               </Panel>
 
               <Panel title={`报告版本与 QA 复核历史 (${reports.length})`}>
+                {data.business_report_state && <p>客户可见：{released}。{data.business_report_state === "partial" && "未交付的部分仍待完成。"}</p>}
                 <Table
                   headers={["报告编号", "版本", "状态", "提交人 / QA 复核人", "发布时间", "详情"]}
                   rows={reports.map(r => [
@@ -951,7 +977,7 @@ export function AdminOrderDetailWorkbench({ number, actor }: { number: string; a
                     stamp(r.published_at ?? r.created_at, true),
                     <Link key="go" className="button sm nowrap" href={`/wh/review/${r.version_id}`}>打开报告复核台</Link>,
                   ])}
-                  empty="检查任务全部提交后由检查员生成报告草稿。"
+                  empty={data.business_report_state ? "暂无旧版报告记录。" : "检查任务全部提交后由检查员生成报告草稿。"}
                 />
               </Panel>
             </div>
@@ -1082,7 +1108,7 @@ export function AdminOrderDetailWorkbench({ number, actor }: { number: string; a
         </>
       )}
 
-      <StaffObjectDrawer target={drawer} actor={actor} onClose={() => setDrawer(null)} />
+      <StaffObjectDrawer key={number} target={!error&&order?drawer:null} actor={actor} onClose={() => setDrawer(null)} />
     </>
   );
 }
