@@ -2770,6 +2770,7 @@ function FulfillmentQuote({quote,onUpdate,onOpenBatch,focused=false}:{quote:Row;
   const initialState=quote.state??"open";
   const state=["open","accepted"].includes(initialState)&&(expiredId===quote.id||Date.parse(quote.expires_at)<=Date.now())?"expired":initialState;
   const shipping=quote.purpose==="dispatch";
+  const usesUnifiedBilling=shipping&&quote.unified_dispatch_billing===true;
   const {snapshot}=quote;
   const purpose=shipping?({
     return_to_seller:copy("Return to seller","退回卖家"),to_forwarder:copy("Send to freight forwarder","寄往集运仓"),
@@ -2782,7 +2783,7 @@ function FulfillmentQuote({quote,onUpdate,onOpenBatch,focused=false}:{quote:Row;
         <strong>{amount(quote.amount_cents)}</strong>
       </div>
     </div>
-    {["open","accepted"].includes(state)&&<QuoteCountdown expiresAt={quote.expires_at}/>}
+    {!usesUnifiedBilling&&["open","accepted"].includes(state)&&<QuoteCountdown expiresAt={quote.expires_at}/>}
     {shipping?<>
       <p><strong>{copy("Destination","目的地")}</strong> · {snapshot.destination.recipient} · {snapshot.destination.address}
         {snapshot.destination.member_code&&<> · {copy("Member","会员号")} {snapshot.destination.member_code}</>}</p>
@@ -2792,6 +2793,8 @@ function FulfillmentQuote({quote,onUpdate,onOpenBatch,focused=false}:{quote:Row;
       ])}/>
       <p>{copy("Handling","作业费")} · {amount(snapshot.handling_cents)}</p>
     </>:<p>{copy(String(snapshot.days)+" additional days","续存 "+snapshot.days+" 天")} · <span className="code">{Object.values(quote.item_codes).join(", ")}</span></p>}
+    {usesUnifiedBilling?<p className="notice" role="status">{copy("Review this shipment’s current charges and payment status in Shipments. Do not pay a separate quote.","该发运使用统一账单。请在发运页查看本批费用与付款状态，不要另付旧报价。")}{" "}
+      <Link href="/shipments">{copy("Open shipment billing","查看发运账单")}</Link></p>:<>
     {state==="open"&&<Action primary run={async()=>{
       const charge=await request("/quotes/"+quote.id+"/accept","POST",{revision:quote.revision});
       onUpdate?.();
@@ -2803,6 +2806,7 @@ function FulfillmentQuote({quote,onUpdate,onOpenBatch,focused=false}:{quote:Row;
     {state==="paid"&&<Tag>{copy("Payment confirmed","已确认付款")}</Tag>}
     {state==="expired"&&<p className="notice">{copy("This quote has expired. Check ","此报价已过期，请到")}<Link href="/account/billing">{copy("Billing","费用账单")}</Link>{copy(" for a new quote from the warehouse.","查看仓库的新报价。")}</p>}
     {state==="inactive"&&<Empty>{copy("This quote is closed. Check ","此报价已关闭，请到")}<Link href="/account/billing">{copy("Billing","费用账单")}</Link>{copy(" for current quotes.","查看当前报价。")}</Empty>}
+    </>}
   </article>;
 }
 

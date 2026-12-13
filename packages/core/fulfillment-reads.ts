@@ -93,6 +93,8 @@ async function fulfillmentQuotes(db:DB,orderId:string|null,org:string,quoteId:st
       (select jsonb_object_agg(w.id::text,w.code) from dispatch_batch_items bi join warehouse_items w
         on w.id=bi.item_id and w.org_id=bi.org_id where bi.batch_id=b.id and bi.org_id=$2) item_codes,
       c.id charge_id,c.applied_payment_id,c.free_authorization,c.voided_at,${latestDispatchQuote} current_quote,${unresolvedQuotePayment} unresolved_payment
+      ,exists(select 1 from outbound_pick_pack_jobs job
+        where job.dispatch_batch_id=b.id and job.org_id=b.org_id) unified_dispatch_billing
     from dispatch_quote_versions q join dispatch_batches b on b.id=q.batch_id
       left join charge_items c on c.dispatch_quote_id=q.id and c.org_id=b.org_id
     where b.org_id=$2 and ($3::uuid is null or q.id=$3) and ($1::uuid is null or exists(
@@ -101,14 +103,14 @@ async function fulfillmentQuotes(db:DB,orderId:string|null,org:string,quoteId:st
       where bi.batch_id=b.id and a.linked_at<=(d.authorization_snapshot->>'authorized_at')::timestamptz
       and (a.unlinked_at is null or a.unlinked_at>(d.authorization_snapshot->>'authorized_at')::timestamptz)))
     union all select q.id,q.revision,q.amount_cents,q.expires_at,q.accepted_at,'storage',d.action,null::uuid batch_id,q.snapshot,d.state,
-      jsonb_build_object(w.id::text,w.code),c.id,c.applied_payment_id,c.free_authorization,c.voided_at,${latestStorageQuote},${unresolvedQuotePayment}
+      jsonb_build_object(w.id::text,w.code),c.id,c.applied_payment_id,c.free_authorization,c.voided_at,${latestStorageQuote},${unresolvedQuotePayment},false
     from storage_quotes q join disposition_requests d on d.id=q.disposition_id
       join warehouse_items w on w.id=d.item_id and w.org_id=d.org_id
       left join charge_items c on c.storage_quote_id=q.id and c.org_id=d.org_id
     where d.org_id=$2 and ($3::uuid is null or q.id=$3) and ($1::uuid is null or exists(select 1 from related a where a.item_id=d.item_id
       and a.linked_at<=(d.authorization_snapshot->>'authorized_at')::timestamptz
       and (a.unlinked_at is null or a.unlinked_at>(d.authorization_snapshot->>'authorized_at')::timestamptz)))
-  ) select id,revision,amount_cents,expires_at,accepted_at,purpose,action,batch_id,snapshot,item_codes,charge_id,
+  ) select id,revision,amount_cents,expires_at,accepted_at,purpose,action,batch_id,snapshot,item_codes,charge_id,unified_dispatch_billing,
     case when applied_payment_id is not null or free_authorization is not null then 'paid'
       when voided_at is not null or not current_quote then 'inactive'
       when exists(select 1 from payments p where p.charge_item_id=charge_id and ${paymentAwaitingResolution})
