@@ -1345,6 +1345,33 @@ test("T78-7: employee password rotation requires both current credentials and at
   assert.equal(renewed.lease.status,"active");
   assert.equal(renewed.execution_generation,taskLease.execution_generation);
   assert.deepEqual((await snapshot()).duty,before.duty);
+  // A stale pairing must not cancel its replacement, even with the same
+  // hardware generation. Then race a supervisor unpair and an operator stop.
+  const replacement=await fresh.fetch(pairing,{warehouse_id:site,workstation_id:station,camera_role:"A_overhead"},"POST",201);
+  await fresh.fetch(pairing+"/claim",{device_id:device,challenge_token:replacement.qr_payload.token});
+  const active=await fresh.fetch(pairing+"/"+replacement.challenge.id+"/confirm",{});
+  const unpairPath=(pid:string)=>"/staff/capture/pairings/"+pid+"/unpair";
+  const endPair={reason:"W78 operator hand-back"},endKey=randomUUID();
+  const stale=await admin.fetch(unpairPath(paired.pairing.id),endPair,"POST",409);
+  assert.equal(stale.error.code,"DEVICE_REVOKED_OR_STALE_GENERATION");
+  const shot=await fresh.fetch("/staff/capture/console/shutter",{
+    session_id:active.session.id,command_key:"W78-STOP-"+randomUUID(),action_mode:"burst",
+    countdown_sec:0,burst_count:3,burst_interval_ms:800,evidence_purpose:"device_test",
+  },"POST",201);
+  const releasePair=await admin.pendingControl(unpairPath(active.pairing.id),endPair,endKey);
+  const stopBurst=await fresh.pendingControl("/staff/capture/console/bursts/"+shot.burst_batch.id+"/stop",{});
+  const [detached,stopped]=await Promise.all([releasePair(),stopBurst()]);
+  assert.equal(detached.status,200);
+  assert.deepEqual(await detached.json(),await admin.fetch(unpairPath(active.pairing.id),endPair,"POST",200,endKey));
+  if(stopped.status===409) assert.equal((await stopped.json()).error.code,"RECORD_CONFLICT");
+  else assert.equal(stopped.status,200);
+  const handback=(await pool.query(`select p.status pairing,l.status lease,b.batch_status,c.command_status,
+      (select count(*)::int from capture_command_events where command_id=c.id and event_type='cancelled') cancellations
+      from capture_burst_batches b join capture_commands c on c.id=b.parent_command_id
+      join capture_control_sessions s on s.id=b.session_id join capture_device_pairings p on p.id=s.pairing_id
+      join device_control_leases l on l.id=s.control_lease_id where b.id=$1`,[shot.burst_batch.id])).rows[0];
+  assert.deepEqual(handback,{pairing:"unpaired",lease:"released",batch_status:"stopped",command_status:"cancelled",cancellations:1});
+  assert.deepEqual((await snapshot()).original,before.original);
   const events=await pool.query("select 1 from account_security_events where user_id=$1 and kind='staff_password_changed' and outcome='succeeded'",[id]);
   assert.equal(events.rowCount,1);
   const notices=await pool.query(`select recipient_user_id,channel from notification_channel_deliveries

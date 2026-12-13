@@ -883,23 +883,35 @@ export async function reconnectCaptureSession(
 
 export async function unpairCaptureDevice(db: DB, actor: Actor, pairingId: string, reason: string) {
   await requireStaffPermission(db, actor, "capture_channel.pair");
+  // Like reconnect/stop, never wait for the device while holding a pairing
+  // or batch. An old console row must not unpair a same-device replacement.
   const pairing = (
-    await db.query<{ id: string; warehouse_id: string; device_id: string }>(
-      `select id, warehouse_id, device_id from capture_device_pairings where id = $1 for update`,
+    await db.query<{ id: string; warehouse_id: string; device_id: string; device_auth_generation: number }>(
+      `select id, warehouse_id, device_id, device_auth_generation from capture_device_pairings where id = $1`,
       [pairingId],
     )
   ).rows[0];
   guard(pairing, "NOT_FOUND", `Pairing '${pairingId}' not found.`, 404);
   await assertWarehouseAccess(db, actor, pairing.warehouse_id);
+  await lock(db, `device:${pairing.device_id}`);
+  const current = await db.query(
+    `select p.id from capture_device_pairings p join warehouse_devices d on d.id=p.device_id
+       where p.id=$1 and p.device_id=$2 and p.warehouse_id=$3 and p.status='active'
+         and p.device_auth_generation=$4 and d.auth_generation=p.device_auth_generation
+       for update of p`,
+    [pairingId, pairing.device_id, pairing.warehouse_id, pairing.device_auth_generation],
+  );
+  guard(current.rowCount===1,"DEVICE_REVOKED_OR_STALE_GENERATION","Pairing changed. Reload before unpairing.",409);
 
   // Check active lease ownership before unpairing so non-supervisors cannot eject another operator (P0-2)
   const activeLease = (
-    await db.query<{ holder_user_id: string }>(
-      `select holder_user_id from device_control_leases where device_id = $1 and status = 'active' and expires_at > now()`,
+    await db.query<{ id: string; holder_user_id: string; live: boolean }>(
+      `select id, holder_user_id, expires_at > clock_timestamp() live from device_control_leases
+       where device_id = $1 and status = 'active' for update`,
       [pairing.device_id],
     )
   ).rows[0];
-  if (activeLease && activeLease.holder_user_id !== actor.id) {
+  if (activeLease?.live && activeLease.holder_user_id !== actor.id) {
     guard(
       isSupervisor(actor),
       "DEVICE_LEASE_CONFLICT",
@@ -914,39 +926,49 @@ export async function unpairCaptureDevice(db: DB, actor: Actor, pairingId: strin
      where id = $1`,
     [pairingId, actor.id, reason],
   );
-  await db.query(
+  const closed = await db.query<{control_lease_id:string}>(
     `update capture_control_sessions
      set session_status = 'closed', control_channel_state = 'disconnected', preview_channel_state = 'disconnected',
          closed_at = now(), close_reason = $2, updated_at = now()
-     where pairing_id = $1 and session_status in ('active', 'reconnecting')`,
+     where pairing_id = $1 and session_status in ('active', 'reconnecting') returning control_lease_id`,
     [pairingId, reason],
   );
-  await db.query(
-    `update device_control_leases set status = 'released', ended_at = now(), end_reason = $2
-     where device_id = $1 and status = 'active'`,
-    [pairing.device_id, `unpaired:${reason}`],
-  );
-  const stoppedBursts = (
-    await db.query<{ id: string; session_id: string; parent_command_id: string }>(
+  if (activeLease && closed.rows.some(row=>row.control_lease_id===activeLease.id)) {
+    await db.query(
+      `update device_control_leases set status = 'released', ended_at = now(), end_reason = $2
+       where id = $1 and status = 'active'`,
+      [activeLease.id, `unpaired:${reason}`],
+    );
+  }
+  // Only this pairing's running batch. Lock its command before the batch,
+  // consistent with a direct cancel and the other operator's stop action.
+  const running = (await db.query<{id:string;session_id:string;parent_command_id:string}>(
+    `select b.id,b.session_id,b.parent_command_id from capture_burst_batches b
+       join capture_commands c on c.id=b.parent_command_id and c.device_id=b.device_id
+       join capture_control_sessions s on s.id=b.session_id and s.device_id=b.device_id
+       where b.device_id=$1 and b.batch_status='running' and s.pairing_id=$2 for update of c`,
+    [pairing.device_id,pairingId],
+  )).rows[0];
+  if (running) {
+    const stopped=await db.query(
       `update capture_burst_batches
        set batch_status = 'stopped', stopped_by = $2, stopped_at = now(), updated_at = now()
-       where device_id = $1 and batch_status = 'running'
-       returning id, session_id, parent_command_id`,
-      [pairing.device_id, actor.id],
-    )
-  ).rows;
-  for (const b of stoppedBursts) {
-    await db.query(
-      `update capture_commands
-       set command_status = 'cancelled', cancelled_at = now(), cancelled_by = $2, cancel_reason = 'device_unpaired'
-       where id = $1 and command_status in ('issued', 'acknowledged')`,
-      [b.parent_command_id, actor.id],
+       where id = $1 and batch_status = 'running'`,
+      [running.id, actor.id],
     );
-    await db.query(
-      `insert into capture_command_events (command_id, session_id, device_id, event_type, actor_user_id, details_json)
-       values ($1, $2, $3, 'cancelled', $4, '{"reason":"device_unpaired"}'::jsonb)`,
-      [b.parent_command_id, b.session_id, pairing.device_id, actor.id],
-    );
+    if (stopped.rowCount) {
+      const cancelled=await db.query(
+        `update capture_commands
+         set command_status = 'cancelled', cancelled_at = now(), cancelled_by = $2, cancel_reason = 'device_unpaired'
+         where id = $1 and command_status in ('issued', 'acknowledged')`,
+        [running.parent_command_id, actor.id],
+      );
+      if (cancelled.rowCount) await db.query(
+        `insert into capture_command_events (command_id, session_id, device_id, event_type, actor_user_id, details_json)
+         values ($1, $2, $3, 'cancelled', $4, '{"reason":"device_unpaired"}'::jsonb)`,
+        [running.parent_command_id, running.session_id, pairing.device_id, actor.id],
+      );
+    }
   }
   const pendingCount = (
     await one<{ n: number }>(
