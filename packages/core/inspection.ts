@@ -5,7 +5,10 @@ import { assignedCommercialPhotos, commercialPhotoEvidence, loadCommercialPhotos
 import fs from "node:fs";
 import path from "node:path";
 import { conditionMatches } from "./template-conditions";
-import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
+import { PDFDocument, PDFHexString, PDFName, rgb, type PDFFont, type PDFPage } from "pdf-lib";
+import fontkit from "@pdf-lib/fontkit";
+import { createRequire } from "node:module";
+import { wordAlignReportFont } from "./report-font";
 import sharp from "sharp";
 import { BRAND_ASSETS, BRAND_NAME, BRAND_UPPERCASE } from "./brand";
 import { z } from "zod";
@@ -1938,6 +1941,7 @@ async function reviewTarget(db:DB,actor:Actor,id:string,rev:number) {
 function legacySnapshotDigest(v:Record<string,any>) {
   return hash(JSON.stringify([v.report_id,v.version,v.amend_reason,v.snapshot]));
 }
+const LEGACY_REPORT_RENDERER = "pdf-lib-v4-reviewed";
 type LegacyCandidate = {
   id:string; revision:number; pdf_sha256:string; snapshot_sha256:string;
   page_count:number; renderer_version:string; pdf_bytes:Buffer; evidence_manifest: Record<string,string>;
@@ -1982,8 +1986,8 @@ export async function prepareReportCandidate(actor:Actor,id:string,rev:number) {
     if(existing)return candidateInfo(existing);
     const candidate=await one<LegacyCandidate>(db,`insert into legacy_report_candidates
       (id,version_id,revision,snapshot_sha256,pdf_sha256,pdf_bytes,page_count,renderer_version,prepared_by,evidence_manifest)
-      values($1,$2,$3,$4,$5,$6,$7,'pdf-lib-v3-reviewed',$8,$9) returning *`,
-      [uuid(),id,rev,legacySnapshotDigest(current),hash(bytes),bytes,pageCount,actor.id,JSON.stringify(evidence)]);
+      values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning *`,
+      [uuid(),id,rev,legacySnapshotDigest(current),hash(bytes),bytes,pageCount,LEGACY_REPORT_RENDERER,actor.id,JSON.stringify(evidence)]);
     await audit(db,actor,"prepare_report_candidate","report_versions",id,candidateInfo(candidate));
     return candidateInfo(candidate);
   });
@@ -2303,11 +2307,81 @@ type Snapshot={
   }[];
 };
 async function renderPDF(db:Pick<DB,"query">,org:string,snapshot:Snapshot,version:number,manifest:Record<string,string>,amendReason?:string) {
-  const doc=await PDFDocument.create(),font=await doc.embedFont(StandardFonts.Helvetica),bold=await doc.embedFont(StandardFonts.HelveticaBold);
+  const doc = await PDFDocument.create();
   doc.setTitle(`${BRAND_NAME} ${snapshot.report_no}`);
-  const pages:ReturnType<typeof doc.addPage>[]=[];
-  const newPage=()=>{const p=doc.addPage([595,842]);pages.push(p);return p;};
+  doc.setProducer(LEGACY_REPORT_RENDERER);
+  doc.registerFontkit(fontkit);
+  // The archived order contract is independent of the language-variant
+  // renderer. Both use the same bundled OFL faces and TrueType alignment.
+  const local = createRequire(import.meta.url);
+  const embed = (filename: string) => doc.embedFont(wordAlignReportFont(fs.readFileSync(filename)), { subset: true });
+  const font = await embed(local.resolve("@reogrid/font-sc/NotoSansSC-Regular.ttf"));
+  const bold = await embed(local.resolve("@reogrid/font-sc/NotoSansSC-Bold.ttf"));
+  const normalSet = new Set(font.getCharacterSet()), boldSet = new Set(bold.getCharacterSet());
+  const needsLatin = /[\u0080-\u024f\u2000-\u214f]/u.test(JSON.stringify([snapshot,amendReason]));
+  const latin = needsLatin ? await embed(local.resolve("next/dist/compiled/@vercel/og/Geist-Regular.ttf")) : null;
+  const latinSet = new Set(latin?.getCharacterSet());
+  const face = (ch: string, strong: boolean) => {
+    const cp = ch.codePointAt(0)!;
+    if (strong && boldSet.has(cp)) return bold;
+    if (normalSet.has(cp)) return font;
+    if (latin && latinSet.has(cp)) return latin;
+    guard(false, "REPORT_FACTS_INCOMPLETE", "An embedded report font is missing a required character. Check the candidate text before review.", 409);
+  };
+  const left = 45, width = 505;
+  const ink = rgb(.06,.13,.16), navy = rgb(.06,.16,.26), teal = rgb(.05,.45,.50);
+  const pages: PDFPage[] = [];
+  function paint(target:PDFPage, text:string, x:number, at:number, size:number, strong=false, color=ink) {
+    let current: PDFFont | undefined;
+    let run = "";
+    const flush = () => {
+      if (!current || !run) return;
+      target.drawText(run,{x,y:at,size,font:current,color});
+      x += current.widthOfTextAtSize(run,size);
+      run = "";
+    };
+    for (const ch of text) {
+      const next = face(ch,strong);
+      if (current !== next) { flush(); current = next; }
+      run += ch;
+    }
+    flush();
+  }
+  const linesFor = (text:string, size:number, strong=false, maxWidth=width) => {
+    const lines: string[] = [];
+    let line = "", used = 0;
+    const end = () => { if (line.trim()) lines.push(line.trimEnd()); line = ""; used = 0; };
+    for (const word of text.replace(/\s+/gu," ").split(/( )/)) {
+      if (!word) continue;
+      const glyphs = Array.from(word,ch => ({ ch, w: face(ch,strong).widthOfTextAtSize(ch,size) }));
+      if (used + glyphs.reduce((n,g) => n+g.w,0) > maxWidth) end();
+      for (const {ch,w} of glyphs) {
+        if (used+w > maxWidth) end();
+        if (!line && ch === " ") continue;
+        line += ch;
+        used += w;
+      }
+    }
+    end();
+    return lines;
+  };
+  const newPage = () => {
+    const p = doc.addPage([595,842]);
+    if (pages.length) paint(p, `${BRAND_NAME}   |   ${snapshot.report_no}   v${version}`, left,809,9,true,navy);
+    pages.push(p);
+    return p;
+  };
   let page=newPage(),y=790;
+  function room(height:number) {
+    if (y-height < 48 && y < 790) { page = newPage(); y = 790; }
+  }
+  function print(text:string,size=10,strong=false) {
+    for (const line of linesFor(text,size,strong)) {
+      room(size+6);
+      paint(page,line,left,y,size,strong,strong ? navy : ink);
+      y -= size+6;
+    }
+  }
   const wordmarkPath=path.join(process.cwd(),"public",BRAND_ASSETS.wordmark.replace(/^\//,""));
   const embedWordmark=async()=>{
     try{
@@ -2323,19 +2397,6 @@ async function renderPDF(db:Pick<DB,"query">,org:string,snapshot:Snapshot,versio
       return false;
     }
   };
-  const latin=(s:string)=>s
-    .replace(/[\u2013\u2014]/g,"-")
-    .replace(/[\u2018\u2019]/g,"'")
-    .replace(/[\u201c\u201d]/g,'"')
-    .replace(/\u2026/g,"...")
-    .replace(/[^\x20-\x7e\u00a0-\u00ff]/g,"?");
-  function print(s:string,size=10,strong=false) {
-    const f=strong?bold:font;
-    for(const line of latin(s).match(/.{1,94}/g)??[""]) {
-      if(y<64) {page=newPage(); y=790;}
-      page.drawText(line,{x:45,y,size,font:f,color:rgb(.06,.13,.16)}); y-=size+6;
-    }
-  }
   const images=new Map<string,Awaited<ReturnType<typeof doc.embedJpg>>>();
   async function evidence(
     id:string,
@@ -2364,7 +2425,7 @@ async function renderPDF(db:Pick<DB,"query">,org:string,snapshot:Snapshot,versio
           const ry=Math.round((yPct/100)*ih);
           const rw=Math.max(16,Math.round((wPct/100)*iw));
           const rh=Math.max(16,Math.round((hPct/100)*ih));
-          const lbl=latin(ann.label||`Defect #${idx+1}`).replace(/[<>&"']/g,"");
+          const lbl=(ann.label||`Defect #${idx+1}`).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
           const ty=ry>16?ry-4:Math.min(ih-4,ry+rh+12);
           return `<rect x="${rx}" y="${ry}" width="${rw}" height="${rh}" fill="rgba(220,38,38,0.16)" stroke="#dc2626" stroke-width="3" rx="2"/>`+
                  `<text x="${rx}" y="${ty}" font-family="Arial, sans-serif" font-size="11" font-weight="bold" fill="#dc2626">${lbl}</text>`;
@@ -2375,10 +2436,19 @@ async function renderPDF(db:Pick<DB,"query">,org:string,snapshot:Snapshot,versio
       image=await doc.embedJpg(preview);
       images.set(cacheKey,image);
     }
-    if(caption) print(`  Photo: ${caption}`,9,false);
     const scale=Math.min(220/image.width,144/image.height,1);
     const {width,height}=image.scale(scale);
-    if(y-height<64) {page=newPage();y=790;}
+    if (caption) {
+      const lines = linesFor("Photo: " + caption,9);
+      const blockHeight = height+10+lines.length*15;
+      if (blockHeight <= 742) room(blockHeight);
+      for (const [i,line] of lines.entries()) {
+        room(i===lines.length-1 ? height+25 : 15);
+        paint(page,line,left,y,9);
+        y -= 15;
+      }
+    }
+    room(height+10);
     const imgX=45,imgY=y-height;
     page.drawImage(image,{x:imgX,y:imgY,width,height});
     if(annotations?.length) {
@@ -2409,8 +2479,47 @@ async function renderPDF(db:Pick<DB,"query">,org:string,snapshot:Snapshot,versio
   print(`${snapshot.report_no}   Version ${version}   Order ${snapshot.order_no}`,12);
   if(amendReason)print("Amendment: "+amendReason);
   print(snapshot.scope_notice||"Results relate to the inspected items and scope shown below.");y-=12;
-  for(const s of snapshot.sections) {
-    print(s.title,13,true);
+  // Contents and bookmarks target the actual heading coordinates, including
+  // when photographs or an amendment moved the next section to a new page.
+  const titles = [...snapshot.sections.map((s,i) => {
+    const item = s.results[0]?.item;
+    return `${String(i+1).padStart(2,"0")}  ${s.title}${item ? " · " + item : ""}`;
+  }), "Scope & Exclusions (Not Inspected):"];
+  const contents = titles.map((title,i) => {
+    const lines = linesFor(title,9,false,width-32);
+    room(lines.length*14 + (i ? 0 : 17));
+    if (!i) print("Contents",11,true);
+    const top = y+10;
+    for (const line of lines) {
+      paint(page,line,left,y,9,false,teal);
+      y -= 14;
+    }
+    return { page, top, bottom: y+10, title, ref: doc.context.nextRef() };
+  });
+  y -= 10;
+  const outline = doc.context.nextRef();
+  doc.catalog.set(PDFName.of("Outlines"),outline);
+  doc.context.assign(outline,doc.context.obj({
+    Type:"Outlines", Count:contents.length, First:contents[0].ref, Last:contents[contents.length-1].ref,
+  }));
+  function section(index:number) {
+    const entry = contents[index];
+    room(linesFor(entry.title,12,true).length*18+40);
+    const dest = doc.context.obj([page.ref,PDFName.of("XYZ"),null,y+14,null]);
+    const label = String(pages.length);
+    paint(entry.page,label,left+width-bold.widthOfTextAtSize(label,9),entry.top-10,9,true,navy);
+    entry.page.node.addAnnot(doc.context.register(doc.context.obj({
+      Type:"Annot", Subtype:"Link", Rect:[left,entry.bottom,left+width,entry.top], Border:[0,0,0], Dest:dest,
+    })));
+    doc.context.assign(entry.ref,doc.context.obj({
+      Title:PDFHexString.fromText(entry.title), Parent:outline, Dest:dest,
+      ...(index ? {Prev:contents[index-1].ref} : {}),
+      ...(index+1 < contents.length ? {Next:contents[index+1].ref} : {}),
+    }));
+    print(entry.title,12,true);
+  }
+  for(const [index,s] of snapshot.sections.entries()) {
+    section(index);
     if(s.measure_conditions) {
       print(`Measurement Conditions: ${s.measure_conditions}`,9,false);
     }
@@ -2479,16 +2588,14 @@ async function renderPDF(db:Pick<DB,"query">,org:string,snapshot:Snapshot,versio
     y-=10;
   }
   const notInspected=snapshot.not_inspected?.length?snapshot.not_inspected:DEFAULT_NOT_INSPECTED;
-  print("Scope & Exclusions (Not Inspected):",11,true);
+  section(snapshot.sections.length);
   for(const line of notInspected) {
     print(`  - ${line}`,9,false);
   }
   const totalPages=pages.length;
   pages.forEach((p,idx)=>{
-    p.drawText(
-      latin(`QC Warehouse | ${snapshot.report_no} v${version} | Page ${idx+1} of ${totalPages} | Findings apply only to the samples received.`),
-      {x:45,y:28,size:8,font,color:rgb(.35,.42,.46)}
-    );
+    paint(p,`QC Warehouse | ${snapshot.report_no} v${version} | Page ${idx+1} of ${totalPages} | Findings apply only to the samples received.`,
+      left,28,8,false,rgb(.35,.42,.46));
   });
   return Buffer.from(await doc.save());
 }

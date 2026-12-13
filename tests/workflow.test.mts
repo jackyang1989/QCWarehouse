@@ -10,6 +10,7 @@ import { assertCoreCoverage, assertCoreResponse } from "./core-responses";
 import { canOpenStaffPage, customerDestination, resolvePortalRoute, staffDestination, staffTabs } from "../packages/core/portal-routes";
 import { assertIdempotencyContract, authorizeOwnerBootstrap } from "../packages/core/authz-contract";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
+import { extractPdfText, inspectPdf } from "./_helpers/pdf-inspection";
 
 const target=process.env.TEST_DATABASE_URL;
 assert(target,"Set TEST_DATABASE_URL to an isolated qcw_test database.");
@@ -102,7 +103,7 @@ class Client {
     return (await this.fetch("/staff/media",f,"POST",201)).id;
   }
 }
-async function reviewCandidate(reviewer:Client,path:string,revision:number) {
+async function reviewCandidate(reviewer:Client,path:string,revision:number,inspect?: (bytes:Buffer,pages:number)=>Promise<void>) {
   const base=["reviewed_en","evidence_checked"];
   await reviewer.fetch(path+"/approve",{revision,checklist:base},"POST",409);
   const candidate=await reviewer.fetch(path+"/prepare-candidate",{revision},"POST",200);
@@ -119,6 +120,7 @@ async function reviewCandidate(reviewer:Client,path:string,revision:number) {
   await reviewer.fetch(path+"/approve",{revision,checklist},"POST",409);
   const {pdf}=await reviewer.fetch(path+"/candidate-pdf?revision="+revision,undefined,"GET",200);
   assert.equal(createHash("sha256").update(pdf).digest("hex"),candidate.pdf_sha256);
+  if (inspect) await inspect(pdf,candidate.page_count);
   await reviewer.fetch(path+"/approve",{revision,checklist:[...base,"pdf_sha256:"+"0".repeat(64),"pages_reviewed:"+candidate.page_count]},"POST",409);
   const approved=await reviewer.fetch(path+"/approve",{revision,checklist},"POST",202);
   const row=(await pool.query("select pdf_sha256,pdf_key from report_versions where id=$1",[approved.id])).rows[0];
@@ -768,8 +770,57 @@ test("33 physical items from three parcels share one order, report and selective
   }
   const current=await c.fetch(path);
   const report=await inspector.fetch("/staff/orders/"+draft.id+"/report/submit",{revision:current.revision,task_ids:tasks.map(t=>t.id)});
-  await reviewCandidate(reviewer,"/staff/reports/"+report.id,1);
+  const reviewedBytes = new Map<number,Buffer>();
+  const inspectLegacy = (version:number) => async (bytes:Buffer,pages:number) => {
+    assert(pages > 1);
+    const text = await inspectPdf(bytes, `
+import sys, io
+from pypdf import PdfReader
+r=PdfReader(io.BytesIO(sys.stdin.buffer.read()))
+assert r.metadata.producer == "pdf-lib-v4-reviewed"
+assert len(r.pages)==int(sys.argv[1])
+assert len(r.outline)==int(sys.argv[2])
+destinations=[]
+for n,page in enumerate(r.pages):
+    for f in page["/Resources"]["/Font"].values():
+        face=f.get_object()
+        assert face["/ToUnicode"].get_data()
+        desc=face["/DescendantFonts"][0].get_object()["/FontDescriptor"]
+        assert 0 < len(desc["/FontFile2"].get_data()) < 500000
+    for a in page.get("/Annots",[]):
+        d=a.get_object().get("/Dest")
+        if d: destinations.append(d)
+    text=page.extract_text()
+    assert f"Page {n+1} of {len(r.pages)}" in text
+    print(text)
+assert len(destinations)==len(r.outline)
+for link,bookmark in zip(destinations,r.outline):
+    assert link[0] == r.pages[r.get_destination_page_number(bookmark)].indirect_reference
+    assert link[1] == "/XYZ" and link[3] == bookmark.top
+`,String(pages),String(tasks.length+1));
+    assert(text.includes("Contents") && text.includes("Scope & Exclusions"));
+    if (version===2) for (const mark of ["Ø", "±0.5", "3 × 4", "20°"]) assert(text.includes(mark),mark);
+    reviewedBytes.set(version,bytes);
+    if (process.env.QCW_CAPTURE_REPORT_FIXTURES==="1") {
+      const { mkdirSync, writeFileSync } = await import("node:fs");
+      mkdirSync(".next/qc-report-review",{recursive:true});
+      writeFileSync(`.next/qc-report-review/legacy-reviewed-v${version}.pdf`,bytes);
+    }
+  };
+  const assertDelivery = async (version:number) => {
+    const meta=await c.fetch(path+"/report/versions/"+version+"/pdf");
+    const url=new URL(meta.url,origin);
+    const file=await c.fetch(url.pathname.slice("/api/v1".length)+url.search);
+    const reviewed=reviewedBytes.get(version);
+    assert(reviewed && reviewed.equals(file.pdf),"The buyer must receive the independently reviewed file for v"+version);
+    if (process.env.QCW_CAPTURE_REPORT_FIXTURES==="1") {
+      const { writeFileSync } = await import("node:fs");
+      writeFileSync(`.next/qc-report-review/legacy-delivered-v${version}.pdf`,file.pdf);
+    }
+  };
+  await reviewCandidate(reviewer,"/staff/reports/"+report.id,1,inspectLegacy(1));
   for(let i=0;i<100;i++){if(!await workOnce())break;}
+  await assertDelivery(1);
   const readStorage=async()=> (await pool.query(`select id,warehouse_item_id,free_started_at,free_until_at,free_window_days from storage_custody_clocks
     where order_id=$1 and clock_kind='post_report_free' order by warehouse_item_id`,[draft.id])).rows;
   const initialClocks=await readStorage();
@@ -790,7 +841,7 @@ test("33 physical items from three parcels share one order, report and selective
   assert.deepEqual(published.versions.map((v:{version:number})=>v.version),[1]);
 
   const reportId=(await pool.query("select report_id from report_versions where id=$1",[report.id])).rows[0].report_id;
-  const amendReason="Clarified evidence captions.",amendPath="/staff/reports/"+reportId+"/amend";
+  const amendReason="Clarified evidence captions. Ø 3 × 4 mm, ±0.5 mm at 20°.",amendPath="/staff/reports/"+reportId+"/amend";
   const amendBody={base_version:1,reason:amendReason},amendKey=randomUUID();
   const orderBeforeAmend=await c.fetch(path);
   await c.fetch(amendPath,amendBody,"POST",403);
@@ -831,7 +882,7 @@ test("33 physical items from three parcels share one order, report and selective
   assert.equal(returned.state,"draft");
   await c.fetch(path+"/report/versions/2",undefined,"GET",404);
   assert.deepEqual((await c.fetch(path+"/report")).versions.map((v:{version:number})=>v.version),[1]);
-  await reviewCandidate(reviewer,revisionPath,resubmitted.revision);
+  await reviewCandidate(reviewer,revisionPath,resubmitted.revision,inspectLegacy(2));
   await staff.fetch(revisionPath,{...edit,revision:resubmitted.revision},"PATCH",409);
   const mediaId=published.snapshot.sections[0].results[0].evidence_ids[0];
   const mediaFile=(await pool.query("select f.key,f.data from private_files f join media_assets m on m.object_key=f.key where m.id=$1",[mediaId])).rows[0];
@@ -894,6 +945,8 @@ test("33 physical items from three parcels share one order, report and selective
   await c.fetch(reportList+"&page=0",undefined,"GET",422);
   assert.equal(history.state,"superseded");
   assert.deepEqual(history.snapshot,published.snapshot);
+  await assertDelivery(2);
+  await assertDelivery(1);
   const sharesPath=path+"/report/versions/1/shares";
   const anonymous=new Client();
   const shareSetting=process.env.REPORT_SHARING_ENABLED;
@@ -984,8 +1037,11 @@ test("33 physical items from three parcels share one order, report and selective
   const secondSubmitted=await reviewer.fetch(secondPath+"/submit-revision",{revision:secondSaved.revision});
   const reportAdmin=await staffLogin("admin");
   await reportAdmin.fetch("/media/"+mediaId);
-  await reviewCandidate(reportAdmin,secondPath,secondSubmitted.revision);
+  await reviewCandidate(reportAdmin,secondPath,secondSubmitted.revision,inspectLegacy(3));
   for(let i=0;i<100;i++){if(!await workOnce())break;}
+  await assertDelivery(3);
+  await assertDelivery(2);
+  await assertDelivery(1);
   const closedAfter=await c.fetch(path);
   assert.equal((await c.fetch(path+"/report")).version,3);
   const reportUpdates=(await c.fetch("/me/notifications")).rows.filter((n:{order_number:string;report_version:number})=>
@@ -7391,7 +7447,6 @@ test("warehouse expert audit remediations (AUD-001 to AUD-015) and 12 warehouse 
 });
 
 test("independent review remediation (NEW-001 to NEW-011) and 4-step Golden Sample conversion workflow",async()=>{
-  const {inflateSync}=await import("node:zlib");
   const {createHash}=await import("node:crypto");
   const {renderLabelPng,decodeLabelImage}=await import("../packages/core/labels");
 
@@ -7852,42 +7907,9 @@ test("independent review remediation (NEW-001 to NEW-011) and 4-step Golden Samp
   const rawPdf:Buffer=pdfDownload.pdf;
   assert.equal(rawPdf.subarray(0,5).toString(),"%PDF-");
 
-  // Decompress FlateDecode streams in PDF to inspect rendered WinAnsi text operators
-  const streamChunks:string[]=[rawPdf.toString("latin1")];
-  let searchPos=0;
-  const rawLatin=rawPdf.toString("latin1");
-  while(true) {
-    const sIdx=rawLatin.indexOf("stream",searchPos);
-    if(sIdx===-1) break;
-    let dataStart=sIdx+6;
-    if(rawLatin[dataStart]==="\r" && rawLatin[dataStart+1]==="\n") dataStart+=2;
-    else if(rawLatin[dataStart]==="\n") dataStart+=1;
-    const eIdx=rawLatin.indexOf("endstream",dataStart);
-    if(eIdx===-1) break;
-    searchPos=eIdx+9;
-    try {
-      const inflated=inflateSync(rawPdf.subarray(dataStart,eIdx).subarray(0,eIdx-dataStart));
-      streamChunks.push(inflated.toString("latin1"));
-    } catch {
-      try {
-        // Trim trailing CR/LF before endstream
-        let trimEnd=eIdx;
-        while(trimEnd>dataStart && (rawPdf[trimEnd-1]===0x0a || rawPdf[trimEnd-1]===0x0d)) trimEnd--;
-        const inflated=inflateSync(rawPdf.subarray(dataStart,trimEnd));
-        streamChunks.push(inflated.toString("latin1"));
-      } catch {}
-    }
-  }
-  // Decode PDF hex string tokens <...> into Latin-1 text as well, since pdf-lib encodes WinAnsi text as hex or literal strings
-  const hexDecodedParts:string[]=[];
-  const combinedStreams=streamChunks.join("\n");
-  for(const m of combinedStreams.matchAll(/<([0-9A-Fa-f]{4,})>/g)) {
-    const hex=m[1]!;
-    if(hex.length%2===0) {
-      hexDecodedParts.push(Buffer.from(hex,"hex").toString("latin1"));
-    }
-  }
-  const allPdfText=combinedStreams+"\n"+hexDecodedParts.join("\n");
+  // Inspect visible text through each embedded font's Unicode map. Decoding
+  // raw WinAnsi bytes can falsely match unrelated compressed image streams.
+  const allPdfText = (await extractPdfText(rawPdf)).replace(/\s+/gu," ");
 
   // 1) Special characters: middle dot \xb7 (·) and plus-minus \xb1 (±) preserved in PDF!
   assert.ok(allPdfText.includes("\xb7"),"PDF preserves middle dot (· / 0xB7)");
