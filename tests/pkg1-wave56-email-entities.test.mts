@@ -424,6 +424,7 @@ test("TASK-178 / 180A · first Owner: installation-only grant, expiry, target, M
     await t.test("TASK-179: only a password and MFA enabled Owner can preserve administrative access", async () => {
       const { pendingStaffInvitationLink } = await import("../packages/core/staff-invitation-link");
       const { actorForSession, staffUpdateUserStatus } = await import("../packages/core/auth");
+      const { revokeStaffActiveLeases } = await import("../packages/core/scheduling-dispatch");
       const { OWNER_LIFECYCLE_LOCK_KEY } = await import("../packages/core/authz-contract");
       const { Problem } = await import("../packages/core/common");
       const originalId = receipts.rows[0].bootstrapped_user_id;
@@ -491,7 +492,15 @@ test("TASK-178 / 180A · first Owner: installation-only grant, expiry, target, M
         await contender.query("BEGIN");
         let competing: Promise<unknown> | undefined;
         await transaction(async db => {
-          await staffUpdateUserStatus(db, actor, originalId, { status: "disabled", reason: "Test Owner handover" }, hash(session));
+          // Mirror the admin status route's emergency lease revocation on this same transaction.
+          let revokedFor: string | undefined;
+          await staffUpdateUserStatus(db, actor, originalId, { status: "disabled", reason: "Test Owner handover" }, hash(session),
+            async (lockedDb, admin, userId) => {
+              assert.equal(lockedDb, db);
+              await revokeStaffActiveLeases(lockedDb, admin, userId, "staff_security_disabled", true);
+              revokedFor = userId;
+            });
+          assert.equal(revokedFor, originalId);
           const lock = await contender.query("SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS acquired", [OWNER_LIFECYCLE_LOCK_KEY]);
           assert.equal(lock.rows[0].acquired, false);
           competing = assertLastOwnerPreserved(contender, actor.id).then(() => null, error => error);
