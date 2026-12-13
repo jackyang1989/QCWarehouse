@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { completeBoundExit } from "./pre-report-exit";
+import { requireLiveStaffSession } from "./staff-session-read";
 import { transaction, type DB } from "../db";
 import { encryptSecret, requireStaffMfa } from "./auth";
 import {
@@ -8,7 +9,7 @@ import {
 } from "./label-templates";
 import { computeEffectiveStaffPermissions, requireStaffPermission } from "./rbac-admin";
 import { canonicalJson } from "./report-facts";
-import { Problem, audit, event, guard, idempotent, lock, one, revision, role, type Actor } from "./common";
+import { Problem, audit, event, guard, hash, idempotent, lock, one, revision, role, type Actor } from "./common";
 import { validCarrier, waybill } from "./intake";
 import { correctStaffTracking } from "./logistics";
 import { approvedReturnRate, lockReturnStorageTerms, openReviewedReturnSegment } from "./ordinary-storage";
@@ -1944,6 +1945,47 @@ export async function handoverCartonByScan(
     throw new Problem(res.code, res.message, res.status);
   }
   return res.data;
+}
+
+// Success, custody, and the reusable desk receipt must commit together.
+// Known scan failures still commit the rejection log, never a success receipt.
+export async function handoverCartonByScanWithReceipt(
+  actor:Actor,jobId:string,cartonId:string,input:unknown,receipt:{
+    scope:string;key:string;sessionHash:string;
+  },
+) {
+  guard(actor.kind==="staff","FORBIDDEN","Staff session required.",403);
+  const result=await transaction(async (db):Promise<HandoverOutcome>=>{
+    const {scope,key,sessionHash}=receipt;
+    await lock(db,scope+":"+key);
+    const initial=await one<{org_id:string}>(db,"SELECT org_id FROM outbound_pick_pack_jobs WHERE id=$1",[jobId]);
+    await lock(db,"org:"+initial.org_id);
+    const current=await requireLiveStaffSession(db,actor.id,sessionHash);
+    await requireStaffPermission(db,current,"logistics.handover");
+    const job=await one<{warehouse_id:string}>(db,`SELECT j.warehouse_id FROM outbound_pick_pack_jobs j
+      JOIN outbound_pick_pack_cartons c ON c.job_id=j.id WHERE j.id=$1 AND c.id=$2 AND j.org_id=$3`,
+      [jobId,cartonId,initial.org_id]);
+    await assertWarehouseAccess(db,current,job.warehouse_id);
+    const hashValue=hash(JSON.stringify(input));
+    const {rows:[prior]}=await db.query<{request_hash:string;response:Record<string,unknown>}>(`
+      SELECT request_hash,response FROM idempotency_keys WHERE scope=$1 AND key=$2`,[scope,key]);
+    if(prior) {
+      guard(prior.request_hash===hashValue,"IDEMPOTENCY_CONFLICT","This key was used for a different request.");
+      const dispatch=prior.response.dispatch as Record<string,unknown>|undefined;
+      const response=dispatch
+        ? {...prior.response,dispatch:sanitizeDispatchForRole(dispatch,await resolveCanReadCost(db,current))}
+        : prior.response;
+      return {ok:true,data:response};
+    }
+    const outcome=await executeHandoverCartonByScan(db,current,jobId,cartonId,input);
+    if(outcome.ok) {
+      await db.query("INSERT INTO idempotency_keys(scope,key,request_hash,response) VALUES($1,$2,$3,$4)",
+        [scope,key,hashValue,JSON.stringify(outcome.data)]);
+    }
+    return outcome;
+  });
+  if(!result.ok)throw new Problem(result.code,result.message,result.status);
+  return result.data;
 }
 
 export async function handoverCartonByScanIsolated(

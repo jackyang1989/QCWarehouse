@@ -1276,11 +1276,35 @@ test("T61-6: RUX07 reviewed cancellation binds two exact units, survives partial
     const path=job+"/cartons/"+carton.id+"/handover",handoverKey=randomUUID();
     const handover={scanned_carton_code:carton.internal_label_code,carrier_code:"zto",
       tracking_no:"ZTO61RUX07"+idx+Date.now(),scanned_item_codes:[order.itemCodes[idx]],evidence_ids:[mid]};
-    const result=(await whAdmin1.client.fetch(path,handover,"POST",200,handoverKey)).body;
+    const handOff=()=>whAdmin1.client.fetch(path,handover,"POST",200,handoverKey);
+    const [firstReceipt,simultaneousRetry]=await Promise.all([handOff(),handOff()]);
+    const result=firstReceipt.body;
     assert.ok(result.shipment_id);
     assert.equal(result.partial_handover,idx===0);
-    assert.equal((await whAdmin1.client.fetch(path,handover,"POST",200,handoverKey)).body.shipment_id,result.shipment_id);
+    assert.deepEqual(simultaneousRetry.body,result);
+    assert.deepEqual((await handOff()).body,result);
+    const conflictingKeyUse=await whAdmin1.client.fetch(path,{...handover,operation_note:"Changed payload"},"POST",409,handoverKey);
+    assert.equal(conflictingKeyUse.body.error.code,"IDEMPOTENCY_CONFLICT");
+    assert.equal((await pool.query("SELECT count(*)::int n FROM idempotency_keys WHERE key=$1 AND scope=$2",
+      [handoverKey,whAdmin1.userId+":"+path])).rows[0].n,1);
+    assert.equal((await pool.query("SELECT count(*)::int n FROM audit_events WHERE entity_id=$1 AND action='handover'",
+      [result.shipment_id])).rows[0].n,1);
     assert.deepEqual(await progress(),{status:idx===0?"approved_for_exit":"completed",shipped:idx+1,fabricated:0,completions:idx});
+    if(idx===1) {
+      const assignWarehouse=(warehouseId:string)=>pool.query(
+        "UPDATE staff_profiles SET allowed_warehouse_ids=ARRAY[$2::text] WHERE user_id=$1",
+        [whAdmin1.userId,warehouseId]);
+      assert.equal((await assignWarehouse(wh2Id)).rowCount,1);
+      try {
+        const denied=await whAdmin1.client.fetch(path,handover,"POST",403,handoverKey);
+        assert.deepEqual(Object.keys(denied.body),["error"]);
+        assert.equal(denied.body.error.code,"WAREHOUSE_SCOPE_DENIED");
+      } finally {
+        assert.equal((await assignWarehouse(wh1Id)).rowCount,1);
+      }
+      assert.deepEqual((await handOff()).body,result);
+      assert.deepEqual(await progress(),{status:"completed",shipped:2,fabricated:0,completions:1});
+    }
   }
   assert.equal((await pool.query("SELECT custody_state FROM warehouse_items WHERE id=$1",[order.itemIds[2]])).rows[0].custody_state,"stored");
   assert.equal((await pool.query("SELECT count(*)::int n FROM receivable_obligations WHERE dispatch_batch_id=$1",[packed.dispatch_batch_id])).rows[0].n,

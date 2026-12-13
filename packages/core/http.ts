@@ -205,7 +205,7 @@ import {
   cancelExternalCartonBooking,
   correctOutboundShipmentWaybill,
   copyShippingField, shippingCopyFieldSchema, getManualCaiNiaoDispatchSheet,
-  handoverCartonByScanIsolated,
+  handoverCartonByScanWithReceipt,
   previewAndImportBatchWaybills,
   receiveRejectedShipmentReturn,
   recordCartonActualShippingCost,
@@ -5839,7 +5839,8 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(packCartonHandoverRoute && method==="POST") {
     csrf(req);
     const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=z.unknown().parse(await input(req));
-    return json(await runIdempotentExternal(a.id+":"+path,key,data,()=>handoverCartonByScanIsolated(a,idSchema.parse(packCartonHandoverRoute[1]),idSchema.parse(packCartonHandoverRoute[2]),data)));
+    return json(await handoverCartonByScanWithReceipt(a,idSchema.parse(packCartonHandoverRoute[1]),
+      idSchema.parse(packCartonHandoverRoute[2]),data,{scope:a.id+":"+path,key,sessionHash:hash(getCookie(req,"session"))}));
   }
   const packCartonCostRoute=path.match(/^\/staff\/packing\/jobs\/([a-f0-9-]{36})\/cartons\/([a-f0-9-]{36})\/actual-cost$/i);
   if(packCartonCostRoute && method==="POST") {
