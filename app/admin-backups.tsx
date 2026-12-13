@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useState } from "react";
 import { Empty, ErrorBlock, Form, Panel, request, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
+import { useLocale } from "./locale-context";
 
 const TOMBSTONE_KIND_ZH: Record<string, string> = {
   device_revocation: "离职/撤销设备禁连",
@@ -27,8 +28,16 @@ const BACKUP_STATUS_TONE = (status: string | undefined): "green" | "yellow" | "r
         : "gray";
 
 export function AdminBackupsDesk() {
-  const overview = useLoad("/staff/admin/backups/overview");
-  const d = overview.data;
+  return <BackupOverviewPanel overview={useLoad("/staff/admin/backups/overview")} />;
+}
+
+export function BackupOverviewPanel({ overview }: { overview: ReturnType<typeof useLoad> }) {
+  const { locale } = useLocale();
+  const copy = (zh: string, en: string) => locale === "zh-CN" ? zh : en;
+  // The shared read hook may retain a response after an interruption, denial,
+  // or while refreshing. Never treat cached recovery approvals as current.
+  const unavailable = Boolean(overview.error || overview.denied || overview.interrupted);
+  const d = !unavailable && !overview.refreshing ? overview.data : undefined;
   const [notice, setNotice] = useState<string>();
   const [err, setErr] = useState<string>();
   const objective = d?.recovery_objective;
@@ -37,7 +46,7 @@ export function AdminBackupsDesk() {
   return (
     <>
       <div className="page-head">
-        <h1>系统备份与恢复</h1>
+        <h1>{copy("系统备份与恢复", "System backup and recovery")}</h1>
         <p className="muted">
           核对最近一次可恢复的快照、独立存储和撤销记录。隔离恢复通过不代表已恢复生产；生产恢复仍需两名不同的超级管理员审批。
         </p>
@@ -46,10 +55,17 @@ export function AdminBackupsDesk() {
         </div>
       </div>
 
-      {overview.error && <ErrorBlock error={overview.error} />}
+      {unavailable && <>
+        <ErrorBlock error={overview.denied
+          ? copy("当前无权读取备份及恢复证据。", "You cannot access the current backup and recovery evidence.")
+          : copy("无法读取当前备份及恢复证据，旧审批和运行手册已隐藏。", "Current backup and recovery evidence is unavailable. Previous approvals and runbooks are hidden.")} />
+        <button type="button" className="button" disabled={overview.refreshing} onClick={overview.reload}>
+          {copy("重新读取备份状态", "Reload backup status")}
+        </button>
+      </>}
       {err && <ErrorBlock error={err} />}
       {notice && <p className="notice" role="status">{notice}</p>}
-      {!d && !overview.error && <p role="status">正在加载备份策略与恢复验证记录…</p>}
+      {!d && !unavailable && <p role="status">{copy("正在读取当前备份策略与恢复验证记录…", "Loading current backup policy and recovery verification…")}</p>}
 
       {d && (
         <>
@@ -61,8 +77,13 @@ export function AdminBackupsDesk() {
             </div>
             <div className="metric">
               <span>独立存储目标</span>
-              <strong><Tag tone={d.independent_storage_copies?.distinct_backup_target_configured ? "green" : "yellow"}>{d.independent_storage_copies?.status ?? "unconfigured"}</Tag></strong>
-              <small>独立存储桶配置不代替异地可恢复性验证</small>
+              <strong><Tag tone={d.independent_storage_copies?.distinct_backup_target_configured === true && d.honest_status === "verified" ? "green" : "yellow"}>
+                {d.independent_storage_copies?.distinct_backup_target_configured !== true
+                  ? copy("尚未配置独立目标", "Independent target not configured")
+                  : d.honest_status === "verified" ? copy("当前副本已验证", "Current copy verified")
+                  : copy("已配置，恢复能力待核", "Configured; recoverability not verified")}
+              </Tag></strong>
+              <small>{copy("独立存储桶配置不代替异地可恢复性验证", "A separate bucket does not prove off-site recoverability.")}</small>
             </div>
             <div className="metric">
               <span>备份批次 / 隔离演练</span>
@@ -275,7 +296,7 @@ export function AdminBackupsDesk() {
                     <span className="code">{a.requested_by?.slice(0, 8)} → {a.approved_by?.slice(0, 8) ?? "待第二超管"}</span>,
                     a.status === "pending_approval" ? (
                       <div className="actions">
-                        <button
+                        {a.evidence_verified === true ? <button
                           type="button"
                           className="button sm"
                           onClick={async () => {
@@ -291,8 +312,10 @@ export function AdminBackupsDesk() {
                             }
                           }}
                         >
-                          双人批准 Runbook
-                        </button>
+                          {copy("双人批准 Runbook", "Approve recovery runbook")}
+                        </button> : <span className="notice" role="status">
+                          {copy("当前恢复凭证未核验，不可批准。", "The recovery evidence is not currently verified. Approval is unavailable.")}
+                        </span>}
                         <button
                           type="button"
                           className="button sm"
@@ -313,7 +336,7 @@ export function AdminBackupsDesk() {
                           驳回申请
                         </button>
                       </div>
-                    ) : a.status === "approved_for_ops_runbook" && (a.ops_runbook_steps ?? []).length > 0 ? (
+                    ) : a.status === "approved_for_ops_runbook" && a.evidence_verified === true && (a.ops_runbook_steps ?? []).length > 0 ? (
                       <details>
                         <summary>查看 5 步 OPS 执行手册 (Runbook)</summary>
                         <ol>

@@ -743,3 +743,39 @@ test("T74-6 controlled schedule captures an encrypted independent dump and media
     await once(server, "close");
   }
 });
+
+test("T74-7 PAGE-M28 shows only current verified recovery evidence and does not mistake configured storage for proof", async () => {
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { BackupOverviewPanel } = await import("../app/admin-backups");
+  const { LocaleContext } = await import("../app/locale-context");
+  const pending = { id: "current-approval", requested_by: "requester", target_environment: "safe-test-target",
+    status: "pending_approval", evidence_verified: false };
+  const existing = { id: "existing-runbook", requested_by: "requester", target_environment: "safe-test-target",
+    status: "approved_for_ops_runbook", evidence_verified: true, ops_runbook_steps: ["candidate-recovery-verified-step"] };
+  const data = { honest_status: "awaiting_restore_drill", independent_storage_copies: { distinct_backup_target_configured: true },
+    production_restore_approvals: [pending, existing] };
+  const render = (locale: "en-US" | "zh-CN", overrides: Partial<Parameters<typeof BackupOverviewPanel>[0]["overview"]> = {}) =>
+    renderToStaticMarkup(createElement(LocaleContext.Provider, { value: { locale, saving: false, switchLocale: async () => {} } },
+      createElement(BackupOverviewPanel, { overview: { data, error: "", refreshing: false, interrupted: false, denied: false,
+        reload: () => {}, ...overrides } })));
+
+  const configured = render("en-US");
+  assert.match(configured, /class="tag yellow">Configured; recoverability not verified/);
+  assert.match(configured, /The recovery evidence is not currently verified/);
+  assert.doesNotMatch(configured, /Approve recovery runbook/);
+  assert.match(configured, /candidate-recovery-verified-step/);
+
+  for (const override of [{ error: "403", denied: true }, { error: "interrupted", interrupted: true }, { refreshing: true }]) {
+    const hidden = render("zh-CN", override);
+    assert.doesNotMatch(hidden, /candidate-recovery-verified-step|safe-test-target|双人批准 Runbook|生产恢复双人审批/);
+  }
+  assert.match(render("en-US", { denied: true, error: "403" }), /Reload backup status/);
+
+  const verified = render("en-US", { data: { ...data, honest_status: "verified", production_restore_approvals: [
+    { ...pending, evidence_verified: true }, { ...existing, evidence_verified: false },
+  ] } });
+  assert.match(verified, /class="tag green">Current copy verified/);
+  assert.match(verified, /Approve recovery runbook/);
+  assert.doesNotMatch(verified, /candidate-recovery-verified-step/);
+});
