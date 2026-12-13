@@ -18,7 +18,7 @@ import { adminCommunicationHistoryQuerySchema, getAdminCommunicationDetail, getC
 import { completeOwnerSetup, finishOwnerSchema, startOwnerSchema, startOwnerSetup } from "./owner-bootstrap";
 import { openingSetup } from "./opening-setup";
 import { activateLegalEntity, createLegalEntityDraft, createMerchantInstance, evaluateOpeningReadinessMatrix, legalEntityCreateSchema, listLegalEntities, listMerchantInstances, merchantInstanceCreateSchema, merchantInstanceStatusSchema, retireLegalEntity, transitionMerchantInstanceStatus } from "./legal-merchants";
-import { changeStaffPassword, staffPasswordChangeSchema } from "./staff-password";
+import { changeStaffPassword, lockStaffControlSession, staffPasswordChangeSchema } from "./staff-password";
 import { acceptStaffInvitation, createAndInviteStaff, getStaffDetail, listStaffDirectory, offboardStaffAccount, previewStaffInvitation, resendStaffInvitation, revokeAllStaffSessions, revokeStaffInvitation, staffAcceptInviteSchema, staffInviteSchema, staffOffboardSchema, startStaffInvitationMfa } from "./staff-lifecycle";
 import { archiveRbacRole, assignCustomRoleToStaff, computeEffectiveStaffPermissions, createCustomRbacRoleDraft, listRbacRoles, previewRbacRoleImpact, publishRbacRole, rbacAssignmentSchema, rbacRoleDraftSchema, removeCustomRoleFromStaff } from "./rbac-admin";
 import { createAddressSnapshot, createAddressSnapshotSchema, createRegionAlias, getActiveRegionOverview, getAddressSnapshot, getRegionDetail, importRegionDatasetDraft, listRegionChildren, listRegionDatasetVersions, parseChineseAddress, parseChineseAddressSchema, publishRegionDatasetVersion, regionAliasCreateSchema, regionChildrenQuerySchema, admitRegionImport, readRegionImport, regionPathValidateSchema, regionSearchQuerySchema, revokeRegionAlias, rollbackRegionDatasetVersion, searchRegions, validateRegionPath } from "./regions";
@@ -3090,11 +3090,11 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   const devLease=path.match(/^\/staff\/devices\/([a-f0-9-]{36})\/leases$/i);
   if(method==="POST" && devLease) {
-    return extraWrite(req,path,actor,deviceLeaseClaimSchema,(db,a,b)=>claimDeviceLease(db,a,idSchema.parse(devLease[1]),b),201);
+    return staffControlWrite(req,path,actor,deviceLeaseClaimSchema,(db,a,b)=>claimDeviceLease(db,a,idSchema.parse(devLease[1]),b),201);
   }
   const leaseRelease=path.match(/^\/staff\/device-leases\/([a-f0-9-]{36})\/release$/i);
   if(method==="POST" && leaseRelease) {
-    return extraWrite(req,path,actor,z.object({}),(db,a)=>releaseDeviceLease(db,a,idSchema.parse(leaseRelease[1])));
+    return staffControlWrite(req,path,actor,z.object({}),(db,a)=>releaseDeviceLease(db,a,idSchema.parse(leaseRelease[1])));
   }
   const devCalibration=path.match(/^\/staff\/devices\/([a-f0-9-]{36})\/calibration$/i);
   if(method==="POST" && devCalibration) {
@@ -3251,7 +3251,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   const wiLease=path.match(/^\/staff\/dispatch\/work-items\/([a-f0-9-]{36})\/leases$/i);
   if(method==="POST" && wiLease) {
-    return extraWrite(req,path,actor,taskLeaseClaimSchema,(db,a,b)=>claimTaskLease(db,a,idSchema.parse(wiLease[1]),b),201);
+    return staffControlWrite(req,path,actor,taskLeaseClaimSchema,(db,a,b)=>claimTaskLease(db,a,idSchema.parse(wiLease[1]),b),201);
   }
   const wiPause=path.match(/^\/staff\/dispatch\/work-items\/([a-f0-9-]{36})\/pause$/i);
   if(method==="POST" && wiPause) {
@@ -3282,7 +3282,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     const a=actorRequired(actor);
     const key=idSchema.parse(req.headers.get("idempotency-key"));
     const data=evidenceSubmitWithLeaseSchema.parse(await input(req));
-    const result=await transaction(db=>idempotent(db,a.id+":"+path,key,data,()=>submitEvidenceWithLease(db,a,data))) as {quarantined?:boolean};
+    const result=await staffControlOnce(req,path,a,key,data,db=>submitEvidenceWithLease(db,a,data)) as {quarantined?:boolean};
     return json(result,result.quarantined?202:200);
   }
   if(method==="GET" && path==="/staff/dispatch/quarantined-evidence") {
@@ -3441,12 +3441,12 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(method==="POST" && path==="/staff/capture/commands") {
     csrf(req);
     const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=issueCaptureCommandSchema.parse(await input(req));
-    const res=await transaction(db=>idempotent(db,a.id+":"+path,key,data,()=>issueCaptureCommand(db,a,data))) as {replayed?:boolean};
+    const res=await staffControlOnce(req,path,a,key,data,db=>issueCaptureCommand(db,a,data)) as {replayed?:boolean};
     return json(res,res.replayed?200:201);
   }
   const cmdCancel=path.match(/^\/staff\/capture\/commands\/([a-f0-9-]{36})\/cancel$/i);
   if(method==="POST" && cmdCancel) {
-    return extraWrite(req,path,actor,cancelCaptureCommandSchema,(db,a,b)=>cancelCaptureCommand(db,a,idSchema.parse(cmdCancel[1]),b));
+    return staffControlWrite(req,path,actor,cancelCaptureCommandSchema,(db,a,b)=>cancelCaptureCommand(db,a,idSchema.parse(cmdCancel[1]),b));
   }
   if(method==="POST" && path==="/evidence/uploads/authorize") {
     csrf(req);
@@ -5075,30 +5075,30 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(method==="POST" && path==="/staff/capture/console/shutter") {
     csrf(req);
     const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=triggerConsoleShutterSchema.parse(await input(req));
-    const res=await transaction(db=>idempotent(db,a.id+":"+path,key,data,()=>triggerPcConsoleShutter(db,a,data))) as {replayed?:boolean};
+    const res=await staffControlOnce(req,path,a,key,data,db=>triggerPcConsoleShutter(db,a,data)) as {replayed?:boolean};
     return json(res,res.replayed?200:201);
   }
   const capBurstStop=path.match(/^\/staff\/capture\/console\/bursts\/([a-f0-9-]{36})\/stop$/i);
   if(method==="POST" && capBurstStop) {
-    return extraWrite(req,path,actor,z.object({}),(db,a)=>stopPcConsoleBurst(db,a,idSchema.parse(capBurstStop[1])));
+    return staffControlWrite(req,path,actor,z.object({}),(db,a)=>stopPcConsoleBurst(db,a,idSchema.parse(capBurstStop[1])));
   }
   const capVideoStop=path.match(/^\/staff\/capture\/console\/videos\/([a-f0-9-]{36})\/stop$/i);
   if(method==="POST" && capVideoStop) {
-    return extraWrite(req,path,actor,stopConsoleVideoSchema,(db,a,b)=>stopPcConsoleVideo(db,a,idSchema.parse(capVideoStop[1]),b));
+    return staffControlWrite(req,path,actor,stopConsoleVideoSchema,(db,a,b)=>stopPcConsoleVideo(db,a,idSchema.parse(capVideoStop[1]),b));
   }
   if(method==="POST" && path==="/staff/capture/console/gallery-imports") {
     csrf(req);
     const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=requestGalleryImportSchema.parse(await input(req));
-    const res=await transaction(db=>idempotent(db,a.id+":"+path,key,data,()=>requestPhoneGalleryImport(db,a,data))) as {replayed?:boolean};
+    const res=await staffControlOnce(req,path,a,key,data,db=>requestPhoneGalleryImport(db,a,data)) as {replayed?:boolean};
     return json(res,res.replayed?200:201);
   }
   const capGalleryRespond=path.match(/^\/staff\/capture\/console\/gallery-imports\/([a-f0-9-]{36})\/respond$/i);
   if(method==="POST" && capGalleryRespond) {
-    return extraWrite(req,path,actor,respondGalleryImportSchema,(db,a,b)=>respondPhoneGalleryImport(db,a,idSchema.parse(capGalleryRespond[1]),b));
+    return staffControlWrite(req,path,actor,respondGalleryImportSchema,(db,a,b)=>respondPhoneGalleryImport(db,a,idSchema.parse(capGalleryRespond[1]),b));
   }
   const capCamControls=path.match(/^\/staff\/capture\/console\/sessions\/([a-f0-9-]{36})\/camera-controls$/i);
   if(method==="POST" && capCamControls) {
-    return extraWrite(req,path,actor,cameraControlAdjustmentSchema,(db,a,b)=>sendCameraControlAdjustment(db,a,idSchema.parse(capCamControls[1]),b));
+    return staffControlWrite(req,path,actor,cameraControlAdjustmentSchema,(db,a,b)=>sendCameraControlAdjustment(db,a,idSchema.parse(capCamControls[1]),b));
   }
 
   // Wave 52 Non-Destructive Evidence Photo Editor & D01 Defect Findings (TASK-215)
@@ -5921,10 +5921,10 @@ async function handleWirelessCaptureRoutes(req:Request,path:string,url:URL,actor
     return json(await transaction(db=>getWirelessCaptureChannelOverview(db,actorRequired(actor),wh?idSchema.parse(wh):undefined)));
   }
   if(method==="POST" && path==="/staff/capture/pairing-challenges") {
-    return extraWrite(req,path,actor,issuePairingChallengeSchema,(db,a,b)=>issueCapturePairingChallenge(db,a,b),201);
+    return staffControlWrite(req,path,actor,issuePairingChallengeSchema,(db,a,b)=>issueCapturePairingChallenge(db,a,b),201);
   }
   if(method==="POST" && path==="/staff/capture/pairing-challenges/claim") {
-    return extraWrite(req,path,actor,claimPairingChallengeSchema,(db,a,b)=>claimCapturePairingChallenge(db,a,b));
+    return staffControlWrite(req,path,actor,claimPairingChallengeSchema,(db,a,b)=>claimCapturePairingChallenge(db,a,b));
   }
   const capPairStatus=path.match(/^\/staff\/capture\/pairing-challenges\/([a-f0-9-]{36})$/i);
   if(method==="GET" && capPairStatus) {
@@ -5932,14 +5932,14 @@ async function handleWirelessCaptureRoutes(req:Request,path:string,url:URL,actor
   }
   const capPairConfirm=path.match(/^\/staff\/capture\/pairing-challenges\/([a-f0-9-]{36})\/confirm$/i);
   if(method==="POST" && capPairConfirm) {
-    return extraWrite(req,path,actor,confirmPairingChallengeSchema,(db,a,b)=>confirmCapturePairingChallenge(db,a,idSchema.parse(capPairConfirm[1]),b));
+    return staffControlWrite(req,path,actor,confirmPairingChallengeSchema,(db,a,b)=>confirmCapturePairingChallenge(db,a,idSchema.parse(capPairConfirm[1]),b));
   }
   const capUnpair=path.match(/^\/staff\/capture\/pairings\/([a-f0-9-]{36})\/unpair$/i);
   if(method==="POST" && capUnpair) {
-    return extraWrite(req,path,actor,z.object({reason:z.string().trim().min(2).max(300)}),(db,a,b)=>unpairCaptureDevice(db,a,idSchema.parse(capUnpair[1]),b.reason));
+    return staffControlWrite(req,path,actor,z.object({reason:z.string().trim().min(2).max(300)}),(db,a,b)=>unpairCaptureDevice(db,a,idSchema.parse(capUnpair[1]),b.reason));
   }
   if(method==="POST" && path==="/staff/capture/sessions/reconnect") {
-    return extraWrite(req,path,actor,reconnectCaptureSessionSchema,(db,a,b)=>reconnectCaptureSession(db,a,b));
+    return staffControlWrite(req,path,actor,reconnectCaptureSessionSchema,(db,a,b)=>reconnectCaptureSession(db,a,b));
   }
   if(method==="GET" && path==="/staff/capture/browser-session") {
     const challengeId = url.searchParams.get("challenge_id");
@@ -5978,12 +5978,12 @@ async function handleWirelessCaptureRoutes(req:Request,path:string,url:URL,actor
     return json(await transaction(db=>nextBrowserPhoto(db,actorRequired(actor),session,kind)));
   }
   if(method==="POST" && capNextPhoto) {
-    return extraWrite(req,path,actor,z.object({command_id:idSchema,kind:browserCaptureKind.default("photo")}),
+    return staffControlWrite(req,path,actor,z.object({command_id:idSchema,kind:browserCaptureKind.default("photo")}),
       (db,a,b)=>claimBrowserPhoto(db,a,idSchema.parse(capNextPhoto[1]),b.command_id,b.kind));
   }
   const capSessionTelemetry=path.match(/^\/staff\/capture\/sessions\/([a-f0-9-]{36})\/telemetry$/i);
   if(method==="POST" && capSessionTelemetry) {
-    return extraWrite(req,path,actor,updateTelemetrySchema,(db,a,b)=>updateCaptureSessionTelemetry(db,a,idSchema.parse(capSessionTelemetry[1]),b));
+    return staffControlWrite(req,path,actor,updateTelemetrySchema,(db,a,b)=>updateCaptureSessionTelemetry(db,a,idSchema.parse(capSessionTelemetry[1]),b));
   }
   const capContextGuard=path.match(/^\/staff\/capture\/sessions\/([a-f0-9-]{36})\/context-switch-guard$/i);
   if(method==="GET" && capContextGuard) {
@@ -5991,7 +5991,7 @@ async function handleWirelessCaptureRoutes(req:Request,path:string,url:URL,actor
   }
   const capRtcCreds=path.match(/^\/staff\/capture\/sessions\/([a-f0-9-]{36})\/rtc-credentials$/i);
   if(method==="POST" && capRtcCreds) {
-    return extraWrite(req,path,actor,z.object({}),(db,a)=>issueEphemeralRtcCredentials(db,a,idSchema.parse(capRtcCreds[1])));
+    return staffControlWrite(req,path,actor,z.object({}),(db,a)=>issueEphemeralRtcCredentials(db,a,idSchema.parse(capRtcCreds[1])));
   }
   const capRtcSignals=path.match(/^\/staff\/capture\/sessions\/([a-f0-9-]{36})\/rtc-signals$/i);
   if(method==="GET" && capRtcSignals) {
@@ -6000,16 +6000,16 @@ async function handleWirelessCaptureRoutes(req:Request,path:string,url:URL,actor
     return json(await transaction(db=>listBrowserRtcSignals(db,actorRequired(actor),idSchema.parse(capRtcSignals[1]),after,sender)));
   }
   if(method==="POST" && capRtcSignals) {
-    return extraWrite(req,path,actor,postWebRtcSignalSchema,(db,a,b)=>postWebRtcSignal(db,a,idSchema.parse(capRtcSignals[1]),b),201);
+    return staffControlWrite(req,path,actor,postWebRtcSignalSchema,(db,a,b)=>postWebRtcSignal(db,a,idSchema.parse(capRtcSignals[1]),b),201);
   }
   const capCmdEvent=path.match(/^\/staff\/capture\/commands\/([a-f0-9-]{36})\/events$/i);
   if(method==="POST" && capCmdEvent) {
-    return extraWrite(req,path,actor,recordCommandEventSchema,(db,a,b)=>recordCaptureCommandEvent(db,a,idSchema.parse(capCmdEvent[1]),b),201);
+    return staffControlWrite(req,path,actor,recordCommandEventSchema,(db,a,b)=>recordCaptureCommandEvent(db,a,idSchema.parse(capCmdEvent[1]),b),201);
   }
   if(method==="POST" && path==="/staff/capture/local-queue") {
     csrf(req);
     const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=registerLocalQueueItemSchema.parse(await input(req));
-    const res=await transaction(db=>idempotent(db,a.id+":"+path,key,data,()=>registerLocalPersistedCapture(db,a,data))) as {replayed?:boolean};
+    const res=await staffControlOnce(req,path,a,key,data,db=>registerLocalPersistedCapture(db,a,data)) as {replayed?:boolean};
     return json(res,res.replayed?200:201);
   }
   const capQueueProgress=path.match(/^\/staff\/capture\/local-queue\/([a-f0-9-]{36})\/progress$/i);
@@ -6167,7 +6167,7 @@ async function handleWave76MobileWorkbenchRoutes(req:Request,path:string,url:URL
     return json(await transaction(db=>getMobileWorkbenchHome(db,actorRequired(actor),sess)));
   }
   if(method==="POST" && path==="/staff/mobile/mode-switch") {
-    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>switchMobileTerminalMode(db,a,b,sess));
+    return staffControlWrite(req,path,actor,z.unknown(),(db,a,b)=>switchMobileTerminalMode(db,a,b,sess));
   }
   if(method==="POST" && path==="/staff/mobile/scan") {
     return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>mobileScanCode(db,a,b,sess));
@@ -6520,6 +6520,20 @@ async function handleWave70PrivacyRoutes(req:Request,path:string,url:URL,actor:A
   }
   return null;
 }
+// Only personal control/lease actions take the staff gate. Handover, admin
+// actions and the recovery/upload of existing originals have their own order.
+function staffControlOnce<T>(req:Request,path:string,a:Actor,key:string,data:unknown,run:(db:DB)=>Promise<T>) {
+  const sessionHash=hash(getCookie(req,"session"));
+  return transaction(async db=>{
+    await lockStaffControlSession(db,a,sessionHash);
+    return idempotent(db,a.id+":"+path,key,data,()=>run(db));
+  });
+}
+async function staffControlWrite<S extends z.ZodType>(req:Request,path:string,actor:Actor|null,schema:S,run:(db:DB,actor:Actor,data:z.output<S>)=>Promise<unknown>,status=200) {
+  csrf(req);
+  const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=schema.parse(await input(req));
+  return json(await staffControlOnce(req,path,a,key,data,db=>run(db,a,data)),status);
+}
 async function extraWrite<S extends z.ZodType>(req:Request,path:string,actor:Actor|null,schema:S,run:(db:DB,actor:Actor,data:z.output<S>)=>Promise<unknown>,status=200) {
   csrf(req);
   const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=schema.parse(await input(req));
@@ -6677,6 +6691,7 @@ export async function handle(req:Request,path:string) {
       // Current operation roles were checked above. A cached finance result
       // still requires a fresh second factor on this session.
       if(op.operationId==="reconcileStripeStatus") await requireStaffMfa(db,a,hash(getCookie(req,"session")),15);
+      if(op.operationId==="startTask") await lockStaffControlSession(db,a,hash(getCookie(req,"session")));
       const run=()=>dispatch(db,a,args[0]??"",op.operationId,data,req);
       const scope=op.operationId==="confirmOcrCandidates"||op.operationId==="reconcileStripeStatus"
         ?a.id+":"+path:a.id+":"+req.method+":"+path;

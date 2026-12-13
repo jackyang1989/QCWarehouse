@@ -696,6 +696,15 @@ export async function reconnectCaptureSession(
     403,
   );
 
+  // A different operator can have been waiting on this device while the
+  // original holder rotated their password. Do not mint a lease from the
+  // pre-lock pairing snapshot after revocation or replacement.
+  const livePairing=await db.query(
+    `select id from capture_device_pairings where id=$1 and device_id=$2 and warehouse_id=$3
+       and device_auth_generation=$4 and status='active' for update`,
+    [pairing.id,pairing.device_id,pairing.warehouse_id,device.auth_generation]);
+  guard(livePairing.rowCount===1,"DEVICE_REVOKED_OR_STALE_GENERATION","Pairing changed. Pair again before reconnecting.",403);
+
   // Expire overdue commands on this device BEFORE returning active commands (§115.3 / CAP08)
   const expiredCommands = (
     await db.query<{ id: string }>(

@@ -680,6 +680,15 @@ export async function triggerPcConsoleShutter(
 
 export async function stopPcConsoleBurst(db: DB, actor: Actor, batchId: string) {
   await requireStaffPermission(db, actor, "capture_channel.control");
+  // Rotation, reconnection and shutter creation also serialize by device.
+  // Never wait for that lock while holding the batch (or its parent command).
+  const snapshot=(await db.query<{device_id:string;warehouse_id:string;parent_command_id:string}>(
+    `select device_id,warehouse_id,parent_command_id from capture_burst_batches where id=$1`,[batchId],
+  )).rows[0];
+  guard(snapshot, "NOT_FOUND", `Burst batch '${batchId}' not found.`, 404);
+  await assertWarehouseAccess(db, actor, snapshot.warehouse_id);
+  await lock(db, `device:${snapshot.device_id}`);
+  await db.query("select id from capture_commands where id=$1 for update",[snapshot.parent_command_id]);
   const batch = (
     await db.query<{
       id: string;
@@ -696,8 +705,8 @@ export async function stopPcConsoleBurst(db: DB, actor: Actor, batchId: string) 
     )
   ).rows[0];
   guard(batch, "NOT_FOUND", `Burst batch '${batchId}' not found.`, 404);
-  await assertWarehouseAccess(db, actor, batch.warehouse_id);
-  await lock(db, `device:${batch.device_id}`);
+  guard(batch.device_id===snapshot.device_id && batch.warehouse_id===snapshot.warehouse_id &&
+    batch.parent_command_id===snapshot.parent_command_id,"RECORD_CONFLICT","Burst changed. Reload before stopping.",409);
 
   // Authorize via supervisor OR current active device lease holder OR original creator when unleased
   // so stale/reconnected sessions never permanently lock out one_running_burst_per_device (P1-2)

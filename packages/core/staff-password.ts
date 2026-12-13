@@ -12,6 +12,20 @@ export const staffPasswordChangeSchema = z.strictObject({
   totp_code:staffAcceptInviteSchema.shape.totp_code,
 }).refine(b=>b.current_password!==b.new_password,{message:"Choose a different new password."});
 
+// The request actor was resolved before reading the body. A credential-issuing
+// write must still belong to that live session after waiting for a rotation,
+// even if this exact request has a cached idempotency response.
+export async function lockStaffControlSession(db:DB,actor:Actor,sessionHash:string) {
+  guard(actor.kind==="staff","FORBIDDEN","This action requires staff permission.",403);
+  await lock(db,"staff-execution:"+actor.id);
+  const valid=await db.query(
+    `select 1 from sessions s join users u on u.id=s.user_id
+       where s.token_hash=$1 and s.user_id=$2 and s.kind='staff' and s.revoked_at is null
+         and s.expires_at>clock_timestamp() and s.auth_version=u.auth_version and u.status='active'`,
+    [sessionHash,actor.id]);
+  guard(valid.rowCount===1,"SIGN_IN_REQUIRED","Sign in to continue.",401);
+}
+
 // This is credential rotation, not departure. Do not reassign or pause work,
 // change the shared hardware key, or erase originals awaiting review.
 async function revokePersonalControl(db:DB,userId:string) {
@@ -22,7 +36,10 @@ async function revokePersonalControl(db:DB,userId:string) {
     `update capture_pairing_challenges set status='cancelled'
       where (issued_by=$1 or claimed_by=$1) and status in ('pending','claimed')`,[userId]);
   const devices=await db.query<{device_id:string}>(
-    `select distinct device_id from device_control_leases where holder_user_id=$1 and status='active' order by device_id`,[userId]);
+    `select device_id from device_control_leases where holder_user_id=$1 and status='active'
+       union select device_id from capture_control_sessions where operator_user_id=$1
+         and session_status in ('active','reconnecting','disconnected') and closed_at is null
+       order by device_id`,[userId]);
   for(const d of devices.rows) await lock(db,"device:"+d.device_id);
 
   // paired_by alone is history, not current control. Never break a pairing
@@ -44,8 +61,23 @@ async function revokePersonalControl(db:DB,userId:string) {
       where operator_user_id=$1 and session_status in ('active','reconnecting','disconnected') and closed_at is null
       returning id`,[userId,reason]);
   if(sessions.rows.length) {
+    // Serialize with stop/cancel in device → command → batch order. Match the
+    // precise control lease, never a creator's older photos or the next holder.
+    const ids=sessions.rows.map(s=>s.id);
+    await db.query(
+      `with cancelled as (
+         update capture_commands c set command_status='cancelled',cancelled_at=now(),cancelled_by=$1,cancel_reason=$3
+          from capture_control_sessions s
+         where s.id=any($2::uuid[]) and s.device_id=c.device_id and s.control_lease_id=c.control_lease_id
+           and c.command_issuer_user_id=$1 and c.command_status in ('issued','acknowledged')
+           and exists(select 1 from capture_burst_batches b where b.session_id=s.id and b.parent_command_id=c.id
+             and b.device_id=c.device_id and b.batch_status='running')
+         returning c.id,s.id session_id,c.device_id)
+       insert into capture_command_events (command_id,session_id,device_id,event_type,actor_user_id,details_json)
+          select id,session_id,device_id,'cancelled',$1,jsonb_build_object('reason',$3::text) from cancelled`,
+      [userId,ids,reason]);
     await db.query(`update capture_burst_batches set batch_status='stopped',stopped_by=$1,stopped_at=now(),updated_at=now()
-      where session_id=any($2::uuid[]) and batch_status='running'`,[userId,sessions.rows.map(s=>s.id)]);
+      where session_id=any($2::uuid[]) and batch_status='running'`,[userId,ids]);
   }
   const mobile=await db.query(
     `update mobile_terminal_sessions set status='revoked',ended_at=now(),end_reason=$2,updated_at=now()

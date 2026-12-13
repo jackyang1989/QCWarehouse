@@ -80,6 +80,28 @@ class Client {
     assert.equal(res.status, expected, path + " " + JSON.stringify(data));
     return data;
   }
+  // A real streaming request: the staff identity has already been read when
+  // the handler asks for the body, but the control write has not begun.
+  async pendingControl(path:string,body:unknown,key=randomUUID()) {
+    let reading!:()=>void,deliver!:()=>void;
+    const ready=new Promise<void>(resolve=>{reading=resolve;});
+    const release=new Promise<void>(resolve=>{deliver=resolve;});
+    const stream=new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        reading();
+        await release;
+        controller.enqueue(new TextEncoder().encode(JSON.stringify(body)));
+        controller.close();
+      },
+    },{highWaterMark:0});
+    const result=handle(new Request(origin+"/api/v1"+path,{
+      method:"POST",duplex:"half",headers:{origin,"content-type":"application/json","idempotency-key":key,
+        cookie:[...this.jar].map(([k,v])=>k+"="+v).join("; "),"x-csrf-token":this.jar.get("qcw_csrf")??""},
+      body:stream,
+    } as RequestInit),path);
+    await Promise.race([ready,result.then(()=>{throw new Error("Control request did not reach its body.");})]);
+    return async()=>{deliver();return result;};
+  }
   // Keep the old jar for post-rotation revocation assertions. Do not print
   // credentials or cookies on failure or assume which racing request wins.
   async changePassword(fields:Record<string,string>,withCsrf=true) {
@@ -1225,7 +1247,8 @@ test("T78-7: employee password rotation requires both current credentials and at
   const wi=(await admin.fetch(dispatch,{warehouse_id:site,task_domain:"receiving",source_entity_id:"W78-ROT-RECEIPT",
     required_role:"receiver"},"POST",201)).work_item;
   await admin.fetch(dispatch+"/"+wi.id+"/assign",{assignee_id:id,reason:"Controlled staff change fixture"});
-  const taskLease=await first.fetch(dispatch+"/"+wi.id+"/leases",{duration_minutes:60},"POST",201);
+  const leasePath=dispatch+"/"+wi.id+"/leases", leaseKey=randomUUID();
+  const taskLease=await first.fetch(leasePath,{duration_minutes:60},"POST",201,leaseKey);
   const pairing="/staff/capture/pairing-challenges";
   const challenge=await first.fetch(pairing,{warehouse_id:site,workstation_id:station,camera_role:"A_overhead"},"POST",201);
   await first.fetch(pairing+"/claim",{device_id:device,challenge_token:challenge.qr_payload.token});
@@ -1240,6 +1263,11 @@ test("T78-7: employee password rotation requires both current credentials and at
     mode:"fixed_capture_station",warehouse_id:site,device_id:device,
   })).session;
   assert.equal(mobile.active_lease_id,paired.control_lease.id);
+  const burst=await first.fetch("/staff/capture/console/shutter",{
+    session_id:paired.session.id,command_key:"W78-ROT-"+randomUUID(),action_mode:"burst",
+    countdown_sec:0,burst_count:3,burst_interval_ms:800,evidence_purpose:"device_test",
+  },"POST",201);
+  assert.equal(burst.burst_batch.batch_status,"running");
   const snapshot=async()=>(await pool.query(`select u.auth_version,u.password_hash,u.mfa_secret_enc,
       p.recovery_code_hashes,p.mfa_enrolled_at,p.employment_status,
       (select count(*)::int from sessions s where s.user_id=u.id and s.revoked_at is null) active_sessions,
@@ -1274,9 +1302,24 @@ test("T78-7: employee password rotation requires both current credentials and at
   const replay=await first.changePassword({...request,totp_code:enrolled});
   assert.deepEqual(replay,wrong);
   assert.deepEqual(await snapshot(),before);
+  const pendingControl=await Promise.all([
+    first.pendingControl(leasePath,{duration_minutes:60},leaseKey), // already cached
+    second.pendingControl(leasePath,{duration_minutes:60}),
+    first.pendingControl("/staff/devices/"+device+"/leases",{duration_minutes:60}),
+    second.pendingControl(pairing,{warehouse_id:site,workstation_id:station,camera_role:"C_mobile_handheld"}),
+    first.pendingControl("/staff/mobile/mode-switch",{mode:"handheld_mobile",warehouse_id:site}),
+  ]);
   const results=await Promise.all([first.changePassword(request),second.changePassword(request)]);
   assert.deepEqual(results.map(r=>r.status).sort(),[200,401]);
   assert.deepEqual(results.find(r=>r.status===200)?.body,{changed:true,sign_in_required:true});
+  for(const response of await Promise.all(pendingControl.map(finish=>finish()))) {
+    assert.equal(response.status,401);
+    assert.equal((await response.json()).error.code,"SIGN_IN_REQUIRED");
+  }
+  const ended=(await pool.query(`select b.batch_status,c.command_status,
+      (select count(*)::int from capture_command_events where command_id=c.id and event_type='cancelled') cancellations
+      from capture_burst_batches b join capture_commands c on c.id=b.parent_command_id where b.id=$1`,[burst.burst_batch.id])).rows[0];
+  assert.deepEqual(ended,{batch_status:"stopped",command_status:"cancelled",cancellations:1});
   const after=await snapshot();
   assert.equal(after.auth_version,before.auth_version+1);
   assert(after.password_hash!==before.password_hash && after.password_hash!==next);
@@ -1295,6 +1338,13 @@ test("T78-7: employee password rotation requires both current credentials and at
   await fresh.fetch(login,{email,password:next,otp:nextOtp});
   assert((await fresh.fetch(me)).permissions.includes("qc.execute"));
   await fresh.fetch("/staff/capture/sessions/reconnect",{pairing_id:paired.pairing.id},"POST",403);
+  assert.equal(before.duty[1],"in_progress");
+  const renewed=await fresh.fetch(leasePath,{duration_minutes:60},"POST",201);
+  assert.notEqual(renewed.lease.id,taskLease.lease.id);
+  assert.equal(renewed.lease.holder_user_id,id);
+  assert.equal(renewed.lease.status,"active");
+  assert.equal(renewed.execution_generation,taskLease.execution_generation);
+  assert.deepEqual((await snapshot()).duty,before.duty);
   const events=await pool.query("select 1 from account_security_events where user_id=$1 and kind='staff_password_changed' and outcome='succeeded'",[id]);
   assert.equal(events.rowCount,1);
   const notices=await pool.query(`select recipient_user_id,channel from notification_channel_deliveries
