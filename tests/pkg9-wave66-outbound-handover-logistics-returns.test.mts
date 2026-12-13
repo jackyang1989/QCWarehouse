@@ -122,7 +122,7 @@ async function createStaff(roles: string[], prefix: string, allowedWarehouses?: 
   }
   const client = new Client();
   await client.loginEmail(email, withMfa);
-  return { client, userId };
+  return { client, userId, email };
 }
 
 async function createCustomer(prefix: string) {
@@ -359,14 +359,14 @@ function pickupScan(p:Packed,code:string,evidence:string,scans:string[],index=0)
 
 // A generated test image exercises URL issuance, bytes, checksum, image
 // processing, media completion and binding, never a direct ready-row insert.
-async function signatureUpload(p:Packed,scan:ReturnType<typeof pickupScan>,index=0,previous?:Buffer) {
+async function signatureUpload(p:Packed,scan:ReturnType<typeof pickupScan>,index=0,previous?:Buffer,client=whAdmin1.client) {
   const {evidence_ids:ignored,...verification}=scan;
   const bytes=previous??await sharp(randomBytes(64*32*3),{raw:{width:64,height:32,channels:3}}).png().toBuffer();
   const media={kind:"dispatch",mime:"image/png",size_bytes:bytes.length,sha256:sha256(bytes)};
   const path="/staff/packing/jobs/"+p.jobId+"/cartons/"+p.cartons[index]!.id+"/pickup-evidence";
-  const grant=await whAdmin1.client.fetch(path,{media,verification},"POST",201);
+  const grant=await client.fetch(path,{media,verification},"POST",201);
   const url=new URL(grant.body.upload_url);
-  const jar=whAdmin1.client.jar;
+  const jar=client.jar;
   const put=new Request(url,{method:"PUT",body:new Uint8Array(bytes),headers:{
     cookie:[...jar].map(([k,v])=>k+"="+v).join("; "),origin:appOrigin,"content-type":media.mime,
     "x-csrf-token":jar.get("qcw_csrf")!,
@@ -374,7 +374,7 @@ async function signatureUpload(p:Packed,scan:ReturnType<typeof pickupScan>,index
   const written=await handle(put,url.pathname.replace("/api/v1",""));
   assert.equal(written.status,200,await written.text());
   const mediaId=grant.body.media_id;
-  const ready=await whAdmin1.client.fetch("/media/"+mediaId+"/complete",{});
+  const ready=await client.fetch("/media/"+mediaId+"/complete",{});
   assert.equal(ready.body.status,"ready");
   assert.equal(ready.body.sha256,media.sha256);
   return {bytes,mediaId};
@@ -1935,6 +1935,93 @@ test("SHP-04: concurrent channel changes, cancellation after zero-price authoriz
   const custody=(await pool.query("SELECT id,custody_state FROM warehouse_items WHERE id=ANY($1::uuid[])",[paid.order.itemIds])).rows;
   assert.equal(custody.find(i=>i.id===paid.order.itemIds[0])?.custody_state,"outbound");
   assert.equal(custody.find(i=>i.id===paid.order.itemIds[1])?.custody_state,"stored");
+});
+
+test("SHP-04: scoped handover grant, not a preset upload role, controls a fresh pickup receipt after repack",async()=>{
+  const peer=await createStaff(["super_admin"],"w66-sign-off",[wh1Id,wh2Id]);
+  const rbac="/staff/admin/rbac";
+  const draft=(await superAdmin.client.fetch(rbac+"/roles",{
+    role_code:"pickup_operator_w66",display_name_zh:"指定仓取件交接",display_name_en:"Scoped Pickup Handover",
+    permissions:["logistics.handover"],
+  },"POST",201)).body;
+  await peer.client.fetch(rbac+"/roles/"+draft.id+"/publish",{reason:"Review scoped handover only"});
+  const operator=await createStaff(["support"],"w66-collector",[wh1Id]);
+  const elsewhere=await createStaff(["support"],"w66-elsewhere",[wh2Id]);
+  const grant=async(person:typeof operator,warehouse:string)=>{
+    await superAdmin.client.fetch(rbac+"/assignments",{user_id:person.userId,role_id:draft.id,warehouse_scope:[warehouse]});
+    const client=new Client();
+    await client.loginEmail(person.email);
+    const access=(await client.fetch("/staff/me/effective-permissions")).body;
+    assert.deepEqual(access.preset_roles,["support"]);
+    assert.ok(access.permissions.includes("logistics.handover"));
+    assert.deepEqual(access.allowed_warehouse_ids,[warehouse]);
+    return client;
+  };
+  const local=await grant(operator,wh1Id),remote=await grant(elsewhere,wh2Id);
+  const channels="/staff/warehouses/"+wh1Id+"/dispatch-channels";
+  await superAdmin.client.fetch(channels,{customer_self_pickup:true,reason:"Authorize synthetic pickup only"},"PUT");
+  const order=await createOrderWithItems({orgId:custA.orgId,userId:custA.userId,count:1,orderState:"report_ready",tag:"PRA"});
+  await pool.query("UPDATE warehouse_items SET location_id=$1 WHERE id=$2",[locWh2Id,order.itemIds[0]]);
+  try {
+    const blocked=await custA.client.fetch("/me/dispatch/consolidate",{
+      item_ids:order.itemIds,exit_channel:"customer_self_pickup",pickup_appointment:appointment("customer_self_pickup"),
+    },"POST",422);
+    assert.equal(blocked.body.error.code,"INVALID_REQUEST");
+    assert.equal((await pool.query("SELECT FROM dispatch_batch_items WHERE item_id=$1",[order.itemIds[0]])).rowCount,0);
+  } finally {
+    await pool.query("UPDATE warehouse_items SET location_id=$1 WHERE id=$2",[locA1Id,order.itemIds[0]]);
+  }
+  const p=await consolidateAndPackCartons({customer:custA,itemGroups:[order.itemIds],itemCodes:order.itemCodes,
+    exitChannel:"customer_self_pickup"});
+  await superAdmin.client.fetch(channels,{customer_self_pickup:false,reason:"Honor accepted booking only"},"PUT");
+  const old=await issuePickup(p),job="/staff/packing/jobs/"+p.jobId;
+  await whAdmin1.client.fetch(job+"/reopen-repack",{reason:"Pickup has no domestic destination",
+    new_address_book_id:forwarderBookId},"POST",409);
+  assert.equal((await custA.client.fetch(old.path)).body.code,old.code);
+  const repack=await whAdmin1.client.fetch(job+"/reopen-repack",{reason:"Use a smaller carton for collection"});
+  assert.equal(repack.body.job.status,"repack_required");
+  assert.equal(repack.body.cartons[0].status,"voided");
+  await custA.client.fetch(old.path,undefined,"GET",409);
+  const next=(await whAdmin1.client.fetch(job+"/cartons",{
+    carton_template_id:cartonTemplateId,item_ids:order.itemIds,actual_weight_g:1050,weigh_source:"electronic_scale",
+  },"POST",201)).body.carton;
+  const sealed=(await whAdmin1.client.fetch(job+"/cartons/"+next.id+"/seal",{})).body.carton;
+  const quote=(await whAdmin1.client.fetch(job+"/formal-quote",{template_id:freightTemplateId},"POST",201)).body;
+  await payObligationsViaStripe(custA.client,quote.receivables.map((r:{id:string})=>r.id));
+  assert.notEqual(sealed.id,p.cartons[0]!.id);
+  const current={...p,cartons:[sealed]};
+  const pass=await issuePickup(current);
+  await custA.client.fetch(old.path,undefined,"GET",409);
+  const scan=pickupScan(current,pass.code,"",order.itemCodes);
+  const {evidence_ids:ignored,...verification}=scan;
+  const route=job+"/cartons/"+sealed.id;
+  const media={kind:"dispatch",mime:"image/png",size_bytes:20,sha256:sha256("synthetic denied upload")};
+  const upload=route+"/pickup-evidence";
+  const handed=route+"/handover";
+  // The public upload endpoint must not acquire dispatch privileges.
+  await local.fetch("/media/upload-url",media,"POST",403);
+  await remote.fetch(upload,{media,verification},"POST",403);
+  assert.equal((await pool.query("SELECT FROM outbound_pickup_uploads WHERE pass_id=$1",[pass.passId])).rowCount,0);
+  const first=await signatureUpload(current,scan,0,undefined,local);
+  scan.evidence_ids=[first.mediaId];
+  await superAdmin.client.fetch(rbac+"/assignments",{user_id:operator.userId,role_id:draft.id},"DELETE");
+  await local.fetch(upload,{media,verification},"POST",401);
+  const removed=new Client();
+  await removed.loginEmail(operator.email);
+  await removed.fetch(upload,{media,verification},"POST",403);
+  await removed.fetch(handed,scan,"POST",403);
+  const renewed=await grant(operator,wh1Id);
+  await renewed.fetch(handed,scan,"POST",403);
+  assert.equal((await pool.query("SELECT FROM outbound_pickup_handoffs WHERE pass_id=$1",[pass.passId])).rowCount,0);
+  assert.equal((await custA.client.fetch(pass.path)).body.code,pass.code);
+  const signed=await signatureUpload(current,scan,0,undefined,renewed);
+  scan.evidence_ids=[signed.mediaId];
+  const completed=await renewed.fetch(handed,scan);
+  assert.equal(completed.body.batch_state,"completed");
+  const proof=await pool.query(`SELECT h.handed_by,x.issued_by,s.media_id FROM outbound_pickup_handoffs h
+    JOIN outbound_pickup_signatures s ON s.pass_id=h.pass_id
+    JOIN outbound_pickup_uploads x ON x.media_id=s.media_id AND x.pass_id=h.pass_id WHERE h.pass_id=$1`,[pass.passId]);
+  assert.deepEqual(proof.rows,[{handed_by:operator.userId,issued_by:operator.userId,media_id:signed.mediaId}]);
 });
 
 async function shipReturnFixture(tag: string, count = 1, storageSnapshot?: Record<string, unknown>, categorySlug?: string) {

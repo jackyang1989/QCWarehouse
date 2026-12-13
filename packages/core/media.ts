@@ -12,8 +12,9 @@ import { assertNoUnsafeLiveFallback, resolveConfiguredWriteProvider } from "./st
 import { detectMimeFromMagicBytes, getRuntimeObjectStorageProvider, resolveObjectStorageProviderForRead } from "./storage-service";
 import type { ObjectStorageProvider } from "./object-storage";
 import { readLegacyCompatibleBinary } from "./media-center";
-import { resolveScopedWarehouses } from "./label-templates";
-import { computeEffectiveStaffPermissions } from "./rbac-admin";
+import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
+import { computeEffectiveStaffPermissions, requireStaffPermission } from "./rbac-admin";
+import { requireLiveStaffSession } from "./staff-session-read";
 import { evaluateOutboundJobReleaseEligibility } from "./outbound-packing";
 
 export const mediaKindSchema = z.enum([
@@ -239,6 +240,41 @@ export async function createMediaUploadUrl(
   actor: Actor,
   input: z.infer<typeof uploadUrlInputSchema>
 ) {
+  return issueMediaUploadUrl(db,actor,input);
+}
+
+// Only called after live scan and credential verification. This is not an
+// option on the generic upload DTO. Derive scope from the specific current
+// pass, never a caller-supplied organization, warehouse or permission flag.
+export async function createPickupMediaUploadUrl(db:DB,actor:Actor,session:string,
+  scope:{jobId:string;cartonId:string;passId:string},input:z.infer<typeof uploadUrlInputSchema>) {
+  const image=uploadUrlInputSchema.pick({kind:true,mime:true,size_bytes:true,sha256:true}).strict().parse(input);
+  guard(actor.kind==="staff" && image.kind==="dispatch" && image.mime.startsWith("image/"),
+    "FORBIDDEN","A verified pickup image is required.",403);
+  const live=await requireLiveStaffSession(db,actor.id,session);
+  await requireStaffPermission(db,live,"logistics.handover");
+  const target=await one<{org_id:string;warehouse_id:string}>(db,`
+    SELECT j.org_id,j.warehouse_id FROM outbound_pickup_passes p
+    JOIN outbound_pickup_appointments a ON a.id=p.appointment_id AND a.job_id=p.job_id
+    JOIN outbound_pick_pack_jobs j ON j.id=p.job_id AND j.active_quote_version_id=p.quote_id
+      AND j.org_id=a.org_id AND j.warehouse_id=a.warehouse_id AND j.created_by=p.customer_id
+    JOIN outbound_pick_pack_cartons c ON c.id=p.carton_id AND c.job_id=j.id AND c.status='sealed'
+    WHERE p.id=$1 AND p.job_id=$2 AND p.carton_id=$3 AND p.action='issue'
+      AND a.starts_at<=clock_timestamp() AND a.expires_at>clock_timestamp()
+      AND NOT EXISTS(SELECT FROM outbound_pickup_appointments n WHERE n.job_id=j.id AND n.revision>a.revision)
+      AND NOT EXISTS(SELECT FROM outbound_pickup_passes n WHERE n.carton_id=c.id AND n.revision>p.revision)
+      AND NOT EXISTS(SELECT FROM outbound_pickup_handoffs h WHERE h.carton_id=c.id)`,
+    [scope.passId,scope.jobId,scope.cartonId]);
+  await assertWarehouseAccess(db,live,target.warehouse_id);
+  return issueMediaUploadUrl(db,live,image,target.org_id);
+}
+
+async function issueMediaUploadUrl(
+  db: DB,
+  actor: Actor,
+  input: z.infer<typeof uploadUrlInputSchema>,
+  verifiedPickupOrg?:string,
+) {
   await assertNoUnsafeLiveFallback(db);
   guard(input.mime !== "application/pdf" || input.kind === "attachment", "FILE_INVALID", "PDF uploads are only supported for attachments and purchase evidence.", 422);
   let org: string | null = actor.kind === "customer" ? organization(actor) : null;
@@ -254,7 +290,9 @@ export async function createMediaUploadUrl(
       guard(item.org_id === org, "NOT_FOUND", "Item not found.", 404);
     }
   } else {
-    if (input.kind === "attachment") {
+    if(verifiedPickupOrg) {
+      org=verifiedPickupOrg;
+    } else if (input.kind === "attachment") {
       role(actor, "receiver", "inspector", "warehouse_admin", "support", "finance", "super_admin");
     } else if (input.kind === "label_photo") {
       role(actor, "receiver", "inspector", "warehouse_admin", "support", "super_admin");

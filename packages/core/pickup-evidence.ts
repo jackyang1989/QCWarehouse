@@ -3,7 +3,7 @@ import {audit,guard,hash,lock,one,type Actor} from "./common";
 import {assertWarehouseAccess} from "./label-templates";
 import {requireStaffPermission} from "./rbac-admin";
 import {requireLiveStaffSession} from "./staff-session-read";
-import {createMediaUploadUrl,uploadUrlInputSchema} from "./media";
+import {createPickupMediaUploadUrl,uploadUrlInputSchema} from "./media";
 import {currentPickup,verifyPickup} from "./pickup-authorization";
 import {evaluateOutboundJobReleaseEligibility} from "./outbound-packing";
 import {z} from "zod";
@@ -42,8 +42,7 @@ export async function authorizeSignatureUpload(db:DB,actor:Actor,session:string,
   const pickup=await verifyPickup(db,jobId,cartonId,carton.codes.length,new Date(),scan);
   guard(pickup && JSON.stringify(carton.codes.slice().sort())===JSON.stringify(scan.scanned_item_codes?.map(s=>s.toUpperCase()).sort()),
     "PICKUP_AUTHORIZATION_REQUIRED",error,422);
-  const ticket=await createMediaUploadUrl(db,staff,image);
-  await db.query("UPDATE media_assets SET org_id=$2 WHERE id=$1",[ticket.media_id,a.org_id]);
+  const ticket=await createPickupMediaUploadUrl(db,staff,session,{jobId,cartonId,passId:pickup.id},image);
   await db.query(`INSERT INTO outbound_pickup_uploads(media_id,pass_id,carton_id,issued_by,session_digest)
      VALUES($1,$2,$3,$4,$5)`,[ticket.media_id,pickup.id,cartonId,staff.id,sessionDigest(session)]);
   await audit(db,staff,"authorize_pickup_receipt","media_assets",ticket.media_id,{job_id:jobId,carton_id:cartonId,pass_id:pickup.id});
