@@ -11,8 +11,23 @@ import {
 } from "../app/warehouse-inspection-queue";
 import { idempotent } from "../packages/core/common";
 import { autosaveWorkbenchSchema } from "../packages/core/inspection-workbench";
+import { legacySymmetricTolerance } from "../packages/core/inspection";
 import type { DB } from "../packages/db";
 import { evaluateBenchmarkMeasurement, parseMeasurementSelection } from "../packages/core/measurement-execution";
+
+test("RP-04: legacy PDF shows only exact symmetric measurement tolerances without floating-point tails", () => {
+  const label = (min: number, target: number, max: number, unit: string|null = "cm") =>
+    legacySymmetricTolerance({ tolerance_min:min, target, tolerance_max:max, unit });
+  assert.equal(label(52,52.1,52.2), " ±0.1 cm");
+  assert.equal(label(53.7,53.9,54.1), " ±0.2 cm");
+  assert.equal(label(52,52.5,53), " ±0.5 cm");
+  assert.equal(label(0.000001,0.000002,0.000003,"mm"), " ±0.000001 mm");
+  assert.equal(label(52,52.1,52.2000001), "");
+  assert.equal(label(52,52.1,52.3), "");
+  assert.equal(label(52,52,52), "");
+  assert.equal(label(52,52.5,53,null), "");
+  assert.equal(legacySymmetricTolerance({ tolerance_min:52, target:52.5, unit:"cm" }), "");
+});
 
 test("QC-AUD-010: archived methods and asymmetric limits determine the signed deviation in the actual unit", () => {
   const baseline = { value: 520, unit: "mm", method: "Relaxed flat tape", tolerance_plus: 5, tolerance_minus: 10 };

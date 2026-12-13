@@ -2305,6 +2305,20 @@ type Snapshot={
     results:ReportResult[];
   }[];
 };
+// Display-only: require a lossless conversion to the measurement contract's
+// six-decimal precision. Never round an asymmetric range into a ± claim.
+export function legacySymmetricTolerance(r: Pick<ReportResult,"target"|"tolerance_min"|"tolerance_max"|"unit">): string {
+  const { target, tolerance_min: min, tolerance_max: max, unit } = r;
+  if (!unit || typeof target!=="number" || typeof min!=="number" || typeof max!=="number") return "";
+  const scale = 1_000_000;
+  const values = [min, target, max];
+  const scaled = values.map(n => Math.round(n * scale));
+  if (!scaled.every((n,i) => Number.isSafeInteger(n) && n / scale === values[i])) return "";
+  const [lower, center, upper] = scaled;
+  const delta = center - lower;
+  return Number.isSafeInteger(delta) && delta > 0 && delta === upper - center ? ` ±${delta / scale} ${unit}` : "";
+}
+
 async function renderPDF(db:Pick<DB,"query">,org:string,snapshot:Snapshot,version:number,manifest:Record<string,string>,amendReason?:string) {
   const doc = await PDFDocument.create();
   doc.setTitle(`${BRAND_NAME} ${snapshot.report_no}`);
@@ -2534,12 +2548,7 @@ async function renderPDF(db:Pick<DB,"query">,org:string,snapshot:Snapshot,versio
     }
     for(const r of s.results) {
       const circ=typeof r.derived_circumference==="number"?` (Circumference: ${r.derived_circumference} cm)`:"";
-      // State ± only for genuinely symmetric, point-bound frozen limits.
-      // Never infer a tolerance from member notes or round unequal bounds.
-      const symmetric=typeof r.target==="number" && typeof r.tolerance_min==="number" &&
-        typeof r.tolerance_max==="number" && r.unit && r.target>r.tolerance_min &&
-        r.tolerance_max-r.target===r.target-r.tolerance_min
-        ?` ±${r.tolerance_max-r.target} ${r.unit}`:"";
+      const symmetric=legacySymmetricTolerance(r);
       const tolRange=(typeof r.tolerance_min==="number" || typeof r.tolerance_max==="number")
         ?` [Target ${r.target??"-"}${symmetric} | Range ${r.tolerance_min??"-"}-${r.tolerance_max??"-"} ${r.unit??""}${typeof r.deviation==="number"?` | Dev ${r.deviation>0?"+":""}${r.deviation}`:""}]`
         :"";
