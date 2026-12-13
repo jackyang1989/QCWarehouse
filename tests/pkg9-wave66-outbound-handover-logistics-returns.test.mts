@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
+import { assertCustomerPickupReceipt } from "./_helpers/customer-pickup-receipt";
 
 const target = process.env.TEST_DATABASE_URL;
 assert(target, "Set TEST_DATABASE_URL to an isolated qcw_test database.");
@@ -829,6 +830,10 @@ test("T66-1 (SHP-02 / UX-W10): Manual CaiNiao copy sheet, payment unlock gate, b
   const costPath = `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/actual-cost`;
   await whAdmin2.client.fetch(costPath, cost, "POST", 403);
   await inspectorStaff.client.fetch(costPath, cost, "POST", 403);
+  const ledgerBefore=await pool.query("SELECT id FROM finance_cost_ledger_entries WHERE external_ref=$1",[cost.external_ref]);
+  const rejectedCost=await whAdmin1.client.fetch(costPath,{...cost,external_channel:"authorized_pickup"},"POST",409);
+  assert.equal(rejectedCost.body.error.code,"PICKUP_AUTHORIZATION_REQUIRED");
+  assert.deepEqual((await pool.query("SELECT id FROM finance_cost_ledger_entries WHERE external_ref=$1",[cost.external_ref])).rows,ledgerBefore.rows);
   const key = randomUUID();
   await whAdmin1.client.fetch(costPath, cost, "POST", 201, key);
   await whAdmin1.client.fetch(costPath, cost, "POST", 201, key);
@@ -901,6 +906,13 @@ test("T66-2 (SHP-03 / UX-W10): Per-carton scan handover, partial batch handover,
     409,
   );
   assert.equal(wrongBarcode.body.error.code, "CARTON_SCAN_MISMATCH");
+  assert(!JSON.stringify(wrongBarcode.body).includes(packed.cartons[1]!.internal_label_code));
+  const wrongCartonLog=(await pool.query(`SELECT scanned_carton_code,scanned_waybill,note FROM outbound_handover_scan_logs
+    WHERE job_id=$1 AND carton_id=$2 AND event_type='handover_rejected_carton_mismatch' ORDER BY created_at DESC,id LIMIT 1`,
+    [packed.jobId,packed.cartons[0]!.id])).rows[0];
+  assert.equal(wrongCartonLog.scanned_carton_code,null);
+  assert.equal(wrongCartonLog.scanned_waybill,null);
+  assert(!wrongCartonLog.note.includes(packed.cartons[1]!.internal_label_code));
 
   // 2. Wrong waybill scan vs registered waybill -> 409 WAYBILL_SCAN_MISMATCH + persisted scan log
   const wrongWaybill = await whAdmin1.client.fetch(
@@ -1638,6 +1650,18 @@ test("T66-5 (RBAC / SHP-04 / DB-55000): Unauthorized role/warehouse blocks, disa
   const cancelItem=await createOrderWithItems({orgId:custA.orgId,userId:custA.userId,count:1,orderState:"report_ready",tag:"T5C"});
   const cancelBody={item_ids:cancelItem.itemIds,exit_channel:"customer_self_pickup",pickup_appointment:appointment("customer_self_pickup")};
   const cancelPlan=await custA.client.fetch("/me/dispatch/consolidate",cancelBody,"POST",201);
+  const batchId=cancelPlan.body.dispatch_batch_id;
+  const beforeQuote=(await pool.query("SELECT state,revision FROM dispatch_batches WHERE id=$1",[batchId])).rows[0];
+  const parcels=[{item_ids:cancelItem.itemIds,weight_g:800}];
+  const rate=(await pool.query("SELECT id FROM shipping_rate_versions WHERE effective_at<=now() ORDER BY version DESC LIMIT 1")).rows[0];
+  const legacyQuote=await superAdmin.client.fetch("/staff/dispatch-batches/"+batchId+"/manual-quote",
+    {revision:beforeQuote.revision,rate_version_id:rate.id,parcels},"POST",409);
+  const engineQuote=await superAdmin.client.fetch("/staff/freight/batches/"+batchId+"/quote",
+    {revision:beforeQuote.revision,province_id:szRegion.province_region_id,parcels},"POST",409);
+  assert.equal(legacyQuote.body.error.code,"PICKUP_AUTHORIZATION_REQUIRED");
+  assert.equal(engineQuote.body.error.code,"PICKUP_AUTHORIZATION_REQUIRED");
+  assert.equal((await pool.query("SELECT id FROM dispatch_quote_versions WHERE batch_id=$1",[batchId])).rowCount,0);
+  assert.deepEqual((await pool.query("SELECT state,revision FROM dispatch_batches WHERE id=$1",[batchId])).rows[0],beforeQuote);
   await superAdmin.client.fetch(channelRoute,{customer_self_pickup:false,reason:"Close self-pickup after acceptance"},"PUT",200);
   const progress=(await custA.client.fetch("/me/outbound-shipments")).body.items;
   const toCancel=progress.find((r:any)=>r.job.id===cancelPlan.body.job.id);
@@ -1688,6 +1712,7 @@ test("T66-5 (RBAC / SHP-04 / DB-55000): Unauthorized role/warehouse blocks, disa
   assert.equal(okPickup.body.carrier_code,null);
   assert.equal(okPickup.body.tracking_no,null);
   assert.equal((await whAdmin1.client.fetch(route,scan,"POST",200,key)).body.shipment_id,okPickup.body.shipment_id);
+  await assertCustomerPickupReceipt(custA.client,okPickup.body.shipment_id,oPick.orderId,"customer_self_pickup",other.client);
   await whAdmin1.client.fetch(route,scan,"POST",409);
   await custA.client.fetch(pass.path,undefined,"GET",404);
   const facts=(await pool.query(`SELECT s.tracking_norm,s.carrier_code,h.identity_checked,h.signature_confirmed,
@@ -1790,6 +1815,7 @@ test("SHP-04: three independent methods, renewal, expiry, quote-bound cartons an
   const firstOut=await whAdmin1.client.fetch(route+"/handover",firstScan);
   assert.equal(firstOut.body.remaining_unreleased_count,1);
   assert.equal(firstOut.body.tracking_id,null);
+  await assertCustomerPickupReceipt(custA.client,firstOut.body.shipment_id,order.orderId,"forwarder_pickup");
   await custA.client.fetch(a.path,undefined,"GET",409);
   const secondScan={...pickupScan(p,b.code,firstProof.mediaId,[order.itemCodes[1]!],1),pickup_forwarder_name:"Test consolidator"};
   const pda="/staff/mobile/inventory/handover";
@@ -1824,6 +1850,7 @@ test("SHP-04: three independent methods, renewal, expiry, quote-bound cartons an
   const delivered=await whAdmin1.client.fetch(out,actual);
   assert.ok(delivered.body.tracking_id);
   assert.equal(delivered.body.tracking_no,"ZTO66PKZ001");
+  await assertCustomerPickupReceipt(custA.client,delivered.body.shipment_id,courier.orderId,"customer_courier_pickup");
 });
 
 test("SHP-04: concurrent channel changes, cancellation after zero-price authorization or partial paid collection",async()=>{
