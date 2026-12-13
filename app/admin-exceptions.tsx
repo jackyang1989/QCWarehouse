@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { formatAiBillingMinor } from "./ai-billing-money";
 import { useLocale } from "./i18n-client";
 import { ErrorBlock, Field, Form, Panel, request, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
@@ -52,6 +52,16 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
   const storage = storageLoad.data;
   const profit = profitLoad.data;
   const aiExpenses = profit?.direct_variable_costs?.ai_services;
+  const aiMetricReady = typeof aiExpenses?.unknown_reservation_count === "number";
+  useEffect(() => {
+    if (!canProfit || !aiMetricReady || window.location.hash !== "#ai-profit-costs") return;
+    const frame = requestAnimationFrame(() => {
+      const metric = document.getElementById("ai-profit-costs");
+      metric?.focus({ preventScroll: true });
+      metric?.scrollIntoView({ block: "start" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [canProfit, aiMetricReady]);
 
   async function runTriage(dedupKey: string, body: Record<string, unknown>, label: string) {
     if (busyKey === dedupKey) return;
@@ -269,7 +279,6 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
         </Panel>
       )}
 
-      {canProfit && <div id="ai-profit-costs" />}
       {canProfit && (
         <Panel title="财务期间（UTC）">
           <Form label="应用期间" run={async (fields) => {
@@ -313,7 +322,7 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
                 </small>
               </div>
               {aiExpenses && typeof aiExpenses.unknown_reservation_count === "number" && (
-                <div className="metric">
+                <div className="metric" id="ai-profit-costs" tabIndex={-1} style={{ scrollMarginTop: 110 }}>
                   <span>{copy("Reconciled category translation expenses", "已核销的类目翻译费用")}</span>
                   <strong>{Object.keys(aiExpenses.reconciled_by_currency ?? {}).length
                     ? Object.entries(aiExpenses.reconciled_by_currency).map(([currency, amount]) =>
@@ -333,7 +342,7 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
                     `Unknown costs: ${aiExpenses.unknown_reservation_count} without a receipt · ${aiExpenses.unknown_invocation_count ?? 0} recorded ${aiExpenses.unknown_invocation_count === 1 ? "call" : "calls"}`,
                     `待核费用：${aiExpenses.unknown_reservation_count} 笔无回执预占 · ${aiExpenses.unknown_invocation_count ?? 0} 次已有调用记录`,
                   )}</small>
-                  <small><Link href="/admin/finance#ai-reservations">{copy("Review reservation billing records", "查看预占与核销明细")}</Link></small>
+                  <small><Link href="/admin/finance#ai-reservations" style={{ display: "inline-block", maxWidth: "100%", whiteSpace: "normal" }}>{copy("Review reservation billing records", "查看预占与核销明细")}</Link></small>
                 </div>
               )}
               <div className="metric">
