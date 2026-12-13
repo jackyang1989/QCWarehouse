@@ -80,6 +80,22 @@ class Client {
     assert.equal(res.status, expected, path + " " + JSON.stringify(data));
     return data;
   }
+  // Keep the old jar for post-rotation revocation assertions. Do not print
+  // credentials or cookies on failure or assume which racing request wins.
+  async changePassword(fields:Record<string,string>,withCsrf=true) {
+    const path="/staff/me/password";
+    const response=await handle(new Request(origin+"/api/v1"+path,{
+      method:"POST",headers:{origin,"content-type":"application/json",
+        cookie:[...this.jar].map(([k,v])=>k+"="+v).join("; "),
+        ...(withCsrf?{"x-csrf-token":this.jar.get("qcw_csrf")??""}:{}),
+      },body:JSON.stringify(fields),
+    }),path);
+    if(response.ok) {
+      assert(response.headers.getSetCookie().some(c=>c.startsWith("session=;")&&c.includes("Max-Age=0")));
+      assert(response.headers.getSetCookie().some(c=>c.startsWith("qcw_csrf=;")&&c.includes("Max-Age=0")));
+    } else assert.equal(response.headers.getSetCookie().length,0);
+    return {status:response.status,body:await response.json()};
+  }
   async loginOtp(email: string) {
     const otp = await this.fetch("/auth/otp/request", { email }, "POST", 202);
     return this.fetch("/auth/otp/verify", { challenge_id: otp.challenge_id, code: otp.demo_code });
@@ -1175,4 +1191,123 @@ test("T78-6: invited staff can use a recovery code once with password, never aft
     select $1,'denied',gen_random_uuid() from generate_series(1,8)`,[hash("staff:"+limited)]);
   assert.equal((await login({email:limited,...code})).status,429);
   assert.equal((await login({email:limited,otp:"000000"})).status,429);
+});
+
+test("T78-7: employee password rotation requires both current credentials and atomically revokes personal control",async()=>{
+  const {hash}=await import("../packages/core/common");
+  const {client:admin,userId:owner}=await createSuperAdmin("rotate-owner");
+  const email="rotate-"+randomUUID()+"@qcw.test", password="Before-78!"+randomUUID(), next="After-78!"+randomUUID();
+  const invited=await admin.fetch("/staff/admin/employees",{
+    display_name:"Rotation inspector",work_email:email,roles:["inspector","receiver"],
+  },"POST",201);
+  const id=invited.user_id, token=invited.activation_token;
+  const first=new Client(),second=new Client();
+  const setup=await first.fetch("/staff/invitations/start-mfa",{token});
+  const enrolled=generateTotp(setup.totp_secret_hex,-30);
+  const {recovery_codes_once:codes}=await first.fetch("/staff/invitations/accept",{token,password,totp_code:enrolled});
+  const login="/staff/auth/login",me="/staff/me/effective-permissions";
+  for(const [index,client] of [first,second].entries()) {
+    await client.fetch(login,{email,password,recovery_code:codes[index]});
+    assert((await client.fetch(me)).permissions.includes("qc.execute"));
+  }
+  // Only equipment and the site are synthetic setup. The staff account,
+  // task, pairing, lease, mobile session and queued original use real APIs.
+  const site=randomUUID(),station=randomUUID(),device=randomUUID();
+  await pool.query(`insert into warehouses(id,warehouse_code,name_zh,name_en,status,allow_fulfillment,allow_dispatch)
+    values ($1,'WH78-ROT','改密仓','Rotation site','active',true,true)`,[site]);
+  await pool.query(`insert into workstations(id,warehouse_id,station_code,station_type,name_zh,name_en,required_device_roles,status)
+    values ($1,$2,'W78-ROT-B','B_inspection_shoot','检查台','Inspection',array['camera'],'active')`,[station,site]);
+  await pool.query(`insert into warehouse_devices(id,device_code,warehouse_id,workstation_id,device_role,ownership_type,
+    hardware_fingerprint_hash,approval_status,online_status,registered_by,approved_by,approved_at)
+    values ($1,'W78-ROT-CAM',$2,$3,'camera','warehouse_owned',$4,'approved','online',$5,$6,now())`,
+    [device,site,station,hash(device),id,owner]);
+  const dispatch="/staff/dispatch/work-items";
+  const wi=(await admin.fetch(dispatch,{warehouse_id:site,task_domain:"receiving",source_entity_id:"W78-ROT-RECEIPT",
+    required_role:"receiver"},"POST",201)).work_item;
+  await admin.fetch(dispatch+"/"+wi.id+"/assign",{assignee_id:id,reason:"Controlled staff change fixture"});
+  const taskLease=await first.fetch(dispatch+"/"+wi.id+"/leases",{duration_minutes:60},"POST",201);
+  const pairing="/staff/capture/pairing-challenges";
+  const challenge=await first.fetch(pairing,{warehouse_id:site,workstation_id:station,camera_role:"A_overhead"},"POST",201);
+  await first.fetch(pairing+"/claim",{device_id:device,challenge_token:challenge.qr_payload.token});
+  const paired=await first.fetch(pairing+"/"+challenge.challenge.id+"/confirm",{});
+  const pending=await first.fetch(pairing,{warehouse_id:site,workstation_id:station,camera_role:"B_detail_macro"},"POST",201);
+  const queued=(await first.fetch("/staff/capture/local-queue",{
+    session_id:paired.session.id,capture_key:"CAP78-ROT-"+randomUUID(),local_storage_backend:"indexeddb",
+    capture_source_kind:"sensor_still_image_capture",file_kind:"photo",mime_type:"image/jpeg",
+    file_size_bytes:2048,expected_sha256:hash("synthetic local original"),
+  },"POST",201)).item;
+  const mobile=(await first.fetch("/staff/mobile/mode-switch",{
+    mode:"fixed_capture_station",warehouse_id:site,device_id:device,
+  })).session;
+  assert.equal(mobile.active_lease_id,paired.control_lease.id);
+  const snapshot=async()=>(await pool.query(`select u.auth_version,u.password_hash,u.mfa_secret_enc,
+      p.recovery_code_hashes,p.mfa_enrolled_at,p.employment_status,
+      (select count(*)::int from sessions s where s.user_id=u.id and s.revoked_at is null) active_sessions,
+      (select status from mobile_terminal_sessions where id=$2) mobile,
+      (select status from device_control_leases where id=$3) device_lease,
+      (select status from task_execution_leases where id=$4) task_lease,
+      (select session_status from capture_control_sessions where id=$5) control,
+      (select status from capture_device_pairings where id=$6) pairing,
+      (select status from capture_pairing_challenges where id=$7) challenge,
+      (select jsonb_build_array(current_assignee_id,dispatch_status,execution_generation) from dispatch_work_items where id=$8) duty,
+      (select to_jsonb(q) from capture_local_upload_queue_items q where q.id=$9) original,
+      (select jsonb_build_array(approval_status,auth_generation) from warehouse_devices where id=$10) hardware
+      from users u join staff_profiles p on p.user_id=u.id where u.id=$1`,[id,mobile.id,paired.control_lease.id,
+      taskLease.lease.id,paired.session.id,paired.pairing.id,pending.challenge.id,wi.id,queued.id,device])).rows[0];
+  const before=await snapshot();
+  assert.equal(before.active_sessions,2);
+  assert.equal(before.original.created_by,id);
+  for(const k of ["task_lease","device_lease","mobile","control","pairing"]) assert.equal(before[k],"active");
+  const request={current_password:password,new_password:next,totp_code:generateTotp(setup.totp_secret_hex)};
+  const noCsrf=await first.changePassword(request,false);
+  assert.equal(noCsrf.body.error.code,"CSRF_INVALID");
+  const customer=new Client();
+  await customer.loginOtp("customer@qcw.test");
+  assert.equal((await customer.changePassword(request)).status,403);
+  assert.equal((await first.changePassword({...request,user_id:owner})).status,422);
+  assert.equal((await first.changePassword({...request,new_password:password})).status,422);
+  assert.equal((await first.changePassword({...request,new_password:"short"})).status,422);
+  assert.equal((await first.changePassword({current_password:password,new_password:next,recovery_code:codes[2]})).status,422);
+  const wrong=await first.changePassword({...request,current_password:password+"-incorrect"});
+  assert.equal(wrong.status,403);
+  assert.equal(wrong.body.error.code,"STAFF_PASSWORD_VERIFICATION_FAILED");
+  const replay=await first.changePassword({...request,totp_code:enrolled});
+  assert.deepEqual(replay,wrong);
+  assert.deepEqual(await snapshot(),before);
+  const results=await Promise.all([first.changePassword(request),second.changePassword(request)]);
+  assert.deepEqual(results.map(r=>r.status).sort(),[200,401]);
+  assert.deepEqual(results.find(r=>r.status===200)?.body,{changed:true,sign_in_required:true});
+  const after=await snapshot();
+  assert.equal(after.auth_version,before.auth_version+1);
+  assert(after.password_hash!==before.password_hash && after.password_hash!==next);
+  for(const k of ["mfa_secret_enc","recovery_code_hashes","mfa_enrolled_at","employment_status","duty","original","hardware"])
+    assert.deepEqual(after[k],before[k]);
+  assert.equal(after.active_sessions,0);
+  for(const k of ["task_lease","device_lease","mobile","control","pairing"]) assert.equal(after[k],"revoked");
+  assert.equal(after.challenge,"cancelled");
+  for(const old of [first,second]) {
+    await old.fetch(me,undefined,"GET",401);
+    assert.equal((await old.changePassword(request)).status,401);
+  }
+  const fresh=new Client(), nextOtp=generateTotp(setup.totp_secret_hex,30);
+  await fresh.fetch(login,{email,password,otp:nextOtp},"POST",401);
+  await fresh.fetch(login,{email,password:next,otp:request.totp_code},"POST",401);
+  await fresh.fetch(login,{email,password:next,otp:nextOtp});
+  assert((await fresh.fetch(me)).permissions.includes("qc.execute"));
+  await fresh.fetch("/staff/capture/sessions/reconnect",{pairing_id:paired.pairing.id},"POST",403);
+  const events=await pool.query("select 1 from account_security_events where user_id=$1 and kind='staff_password_changed' and outcome='succeeded'",[id]);
+  assert.equal(events.rowCount,1);
+  const notices=await pool.query(`select recipient_user_id,channel from notification_channel_deliveries
+    where template_code='staff.password_changed'`);
+  assert.deepEqual(notices.rows,[{recipient_user_id:id,channel:"in_app"}]);
+  const audits=await pool.query(`select to_jsonb(a)::text record from audit_events a where entity_id=$1 and action='staff_password_changed'`,[id]);
+  assert.equal(audits.rowCount,1);
+  const traces=await pool.query(`select to_jsonb(a)::text record from audit_events a where entity_id=$1 or actor_id=$1
+    union all select to_jsonb(n)::text from notifications n where n.user_id=$1
+    union all select to_jsonb(e)::text from account_security_events e where e.user_id=$1
+    union all select to_jsonb(k)::text from idempotency_keys k where scope like '%/staff/me/password%'`,[id]);
+  const retained=JSON.stringify(traces.rows);
+  for(const secret of [password,next,before.password_hash,after.password_hash,setup.totp_secret_hex,...codes])
+    assert(!retained.includes(secret));
+  assert.equal((await pool.query("select 1 from idempotency_keys where scope like '%/staff/me/password%'")).rowCount,0);
 });

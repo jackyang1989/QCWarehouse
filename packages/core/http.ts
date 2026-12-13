@@ -18,6 +18,7 @@ import { adminCommunicationHistoryQuerySchema, getAdminCommunicationDetail, getC
 import { completeOwnerSetup, finishOwnerSchema, startOwnerSchema, startOwnerSetup } from "./owner-bootstrap";
 import { openingSetup } from "./opening-setup";
 import { activateLegalEntity, createLegalEntityDraft, createMerchantInstance, evaluateOpeningReadinessMatrix, legalEntityCreateSchema, listLegalEntities, listMerchantInstances, merchantInstanceCreateSchema, merchantInstanceStatusSchema, retireLegalEntity, transitionMerchantInstanceStatus } from "./legal-merchants";
+import { changeStaffPassword, staffPasswordChangeSchema } from "./staff-password";
 import { acceptStaffInvitation, createAndInviteStaff, getStaffDetail, listStaffDirectory, offboardStaffAccount, previewStaffInvitation, resendStaffInvitation, revokeAllStaffSessions, revokeStaffInvitation, staffAcceptInviteSchema, staffInviteSchema, staffOffboardSchema, startStaffInvitationMfa } from "./staff-lifecycle";
 import { archiveRbacRole, assignCustomRoleToStaff, computeEffectiveStaffPermissions, createCustomRbacRoleDraft, listRbacRoles, previewRbacRoleImpact, publishRbacRole, rbacAssignmentSchema, rbacRoleDraftSchema, removeCustomRoleFromStaff } from "./rbac-admin";
 import { createAddressSnapshot, createAddressSnapshotSchema, createRegionAlias, getActiveRegionOverview, getAddressSnapshot, getRegionDetail, importRegionDatasetDraft, listRegionChildren, listRegionDatasetVersions, parseChineseAddress, parseChineseAddressSchema, publishRegionDatasetVersion, regionAliasCreateSchema, regionChildrenQuerySchema, admitRegionImport, readRegionImport, regionPathValidateSchema, regionSearchQuerySchema, revokeRegionAlias, rollbackRegionDatasetVersion, searchRegions, validateRegionPath } from "./regions";
@@ -6623,6 +6624,17 @@ export async function handle(req:Request,path:string) {
   let actor:Actor|null=null;
   try {
     actor=await actorFrom(req);
+    if(req.method==="POST" && path==="/staff/me/password") {
+      csrf(req);
+      const who=actorRequired(actor);
+      guard(who.kind==="staff","FORBIDDEN","Staff session required.",403);
+      // Never replay a successful credential change from the general write cache
+      // or store a fingerprint of a password-bearing request.
+      const data=staffPasswordChangeSchema.parse(await input(req));
+      const changed=await transaction(db=>changeStaffPassword(db,who,data,hash(getCookie(req,"session"))));
+      guard(changed,"STAFF_PASSWORD_VERIFICATION_FAILED","Check your current password and a fresh authenticator code.",403);
+      return privateJson({changed:true,sign_in_required:true},200,[cookie("session","",0),csrfCookie("",0)]);
+    }
     const entry=operations.find(e=>e.method===req.method && e.re.test(path));
     if(!entry) {
       const response=await extras(req,path,actor);

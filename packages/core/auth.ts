@@ -515,13 +515,27 @@ export function passwordHash(password:string) {
   const salt=token();
   return salt+":"+scryptSync(password,salt,64).toString("hex");
 }
+export function verifyStaffPassword(storedHash:string|null|undefined,password:string) {
+  const stored=/^([^:]+):([0-9a-f]{128})$/i.exec(storedHash??"");
+  const verified=timingSafeEqual(scryptSync(password,stored?.[1]??"invalid",64),
+    stored?Buffer.from(stored[2],"hex"):Buffer.alloc(64));
+  return verified&&Boolean(stored);
+}
+
+// Password changes and sign-in share the same lock, denial count and window.
+export async function staffCredentialThrottle(db:DB,email:string) {
+  const key="staff:"+email.toLowerCase();
+  await lock(db,key);
+  const bucket=hash(key);
+  const recent=await one<{n:number}>(db,"select count(*)::int n from account_security_events where kind=$1 and occurred_at>now()-interval '15 minutes'",[bucket]);
+  guard(recent.n<8,"RATE_LIMITED","Too many sign-in attempts.",429);
+  return bucket;
+}
+
 export async function staffSignIn(email:string,password:string,factor:string|{recovery_code:string}) {
   return transaction(async db=>{
     const address=email.toLowerCase();
-    const key="staff:"+address;
-    await lock(db,key);
-    const recent=await one<{n:number}>(db,"select count(*)::int n from account_security_events where kind=$1 and occurred_at>now()-interval '15 minutes'",[hash(key)]);
-    guard(recent.n<8,"RATE_LIMITED","Too many sign-in attempts.",429);
+    const bucket=await staffCredentialThrottle(db,address);
     const prior=(await db.query<{id:string;password_hash:string|null;auth_version:number}>(`
       select u.id,u.password_hash,u.auth_version from users u join user_emails e on e.user_id=u.id
        where e.normalized_email=$1 and e.login_enabled and e.verified_at is not null and u.status='active'
@@ -529,14 +543,11 @@ export async function staffSignIn(email:string,password:string,factor:string|{re
     const deny=async()=>{
       // Commit failures under the same throttle for both methods. Never include
       // submitted material or the reason for rejection in the response/audit.
-      await db.query("insert into account_security_events(user_id,kind,outcome,request_id) values($1,$2,'denied',$3)",[prior?.id??null,hash(key),uuid()]);
+      await db.query("insert into account_security_events(user_id,kind,outcome,request_id) values($1,$2,'denied',$3)",[prior?.id??null,bucket,uuid()]);
       if(typeof factor!=="string") await audit(db,null,"staff_recovery_login_denied","users",prior?.id??null);
       return null;
     };
-    const stored=/^([^:]+):([0-9a-f]{128})$/i.exec(prior?.password_hash??"");
-    const verified=timingSafeEqual(scryptSync(password,stored?.[1]??"invalid",64),
-      stored?Buffer.from(stored[2],"hex"):Buffer.alloc(64));
-    if(!verified || !stored || !prior) return deny();
+    if(!verifyStaffPassword(prior?.password_hash,password) || !prior) return deny();
 
     // Serialize with emergency disable and departure. A disable/restore or role
     // change while verifying the password cannot revive an older login attempt.

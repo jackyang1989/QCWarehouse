@@ -44,6 +44,7 @@ import { AdminDispositionReview, AdminDisposalDetail, AdminIncidentDetail, Admin
 import { AdminMediaCenterDesk, AdminMediaDetailDesk } from "./admin-media";
 import { AdminOrderDetailWorkbench } from "./admin-orders";
 import { Tag, useLoad, WorkspaceTimeZone } from "./ui";
+import { StaffPassword } from "./staff-password";
 import { Brand, InternalWorkspaceFooter, PublicFooter, PublicHeader, QuickSwitch, SignOut, SiteFooter, switchDemoPortal, WorkspaceNavigation, workspacePosition } from "./chrome";
 import { useMobileNavigation } from "./mobile-navigation";
 import { FAQ } from "./faq";
@@ -323,6 +324,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
           <span className="workspace-security-full">{t(locale,"workspace.securityLink")}</span>
           <span className="workspace-security-short">{t(locale,"workspace.securityShort")}</span>
         </Link>}
+        {isStaff && a.kind==="staff" && <StaffPassword locale={locale}/>}
         {isStaff && staffRoleSummary && <Tag tone="blue">{t(locale,"workspace.rolePrefix",{roles:staffRoleSummary})}</Tag>}
         {!mobileNavOpen && workspaceSwitch}
         {demo&&isStaff&&<Tag tone="outline">{t(locale,"workspace.demoBadge")}</Tag>}

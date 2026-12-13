@@ -257,6 +257,7 @@ export function buildInAppTitle(template: string, locale: EnabledLocale, orderPu
     "staff.invited": "员工激活邀请已发出",
     "staff.activated": "员工账号已完成 MFA 激活",
     "staff.sessions_revoked": "员工在线会话已吊销",
+    "staff.password_changed": "员工密码已更改，原会话已撤销。如非本人操作，请立即联系管理员。",
     "staff.offboarded": "员工离职与交接已生效",
     "staff.handover_assigned": "收到新的离职工作交接",
     "staff.role_changed": "员工岗位权限已变更",
@@ -308,6 +309,7 @@ export function buildInAppTitle(template: string, locale: EnabledLocale, orderPu
     "staff.invited": "Staff activation invitation sent",
     "staff.activated": "Staff account activated with MFA",
     "staff.sessions_revoked": "All active staff sessions revoked",
+    "staff.password_changed": "Your staff password changed and all previous sessions ended. Contact an administrator immediately if this was not you.",
     "staff.offboarded": "Staff offboarding completed",
     "staff.handover_assigned": "Offboarding handover assigned",
     "staff.role_changed": "Staff role permissions updated",
@@ -1121,7 +1123,7 @@ export async function backfillLegacyNotifications(db: DB) {
      )
      select
        case
-         when n.template in ('email.delivery_failed', 'email.channel_degraded', 'account.security_alert', 'staff.sessions_revoked') then 'security_alert'
+         when n.template in ('email.delivery_failed', 'email.channel_degraded', 'account.security_alert', 'staff.password_changed', 'staff.sessions_revoked') then 'security_alert'
          else 'auto_event'
        end,
        n.template,
@@ -1172,7 +1174,7 @@ export async function backfillLegacyNotifications(db: DB) {
          when n.template like 'package.%' or n.template like 'tracking.%' or n.template like 'shipment.%' or n.template in ('reference.sealed', 'golden.custody_frozen', 'golden.custody_retired') then 'parcels'
          when n.template like 'payment.%' or n.template like 'billing.%' or n.template like 'refund.%' or n.template like '%.quoted' or n.template in ('quote.offered', 'golden.custody_activated', 'golden.custody_reminder', 'golden.custody_expired') then 'billing'
          when n.template like 'ticket.%' or n.template like 'incident.%' or n.template in ('email.delivery_failed', 'account.registered') then 'support'
-         when n.template in ('email.channel_degraded', 'staff.sessions_revoked', 'account.security_alert', 'staff.invited', 'staff.activated', 'staff.offboarded', 'staff.role_changed') then 'security'
+         when n.template in ('email.channel_degraded', 'staff.sessions_revoked', 'staff.password_changed', 'account.security_alert', 'staff.invited', 'staff.activated', 'staff.offboarded', 'staff.role_changed') then 'security'
          else 'system'
        end,
        case when n.locale in ('zh-CN', 'zh') then 'zh-CN' else 'en-US' end,
@@ -1385,7 +1387,7 @@ export async function listStaffInbox(
          coalesce(nr.locale, n.locale) as locale,
          coalesce(nr.category,
            case
-             when n.template in ('email.channel_degraded', 'staff.sessions_revoked', 'account.security_alert', 'staff.invited', 'staff.activated', 'staff.offboarded', 'staff.role_changed') then 'security'
+             when n.template in ('email.channel_degraded', 'staff.sessions_revoked', 'staff.password_changed', 'account.security_alert', 'staff.invited', 'staff.activated', 'staff.offboarded', 'staff.role_changed') then 'security'
              when n.template like 'ticket.%' or n.template like 'incident.%' then 'support'
              when n.template like 'order.%' then 'orders'
              when n.template like 'report.%' then 'reports'
