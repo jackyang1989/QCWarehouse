@@ -535,6 +535,16 @@ async function assertDispatchGatesOpen(
   }
 }
 
+async function assertDispatchPaidScope(db:DB,taskId:string) {
+  const scope = await one<Record<string,unknown>>(db,
+    `select t.order_line_id,t.compiled_modules,l.attributes as line_attributes,
+            o.commerce_cart_id,o.commercial_snapshot,o.paid_at
+     from inspection_tasks t join order_lines l on l.id=t.order_line_id
+     join orders o on o.id=l.order_id and o.org_id=l.org_id
+     where t.id=$1 for update of t`, [taskId]);
+  await hydratePaidTask(db,scope,true);
+}
+
 // A direct claim in the warehouse queue must meet the same staffing and
 // facility checks as a supervisor assignment; it does not manufacture a lease.
 export async function requireReinspectionDispatch(db:DB,taskId:string,actor:Actor) {
@@ -1079,9 +1089,11 @@ export async function initiateTaskHandover(
     "HANDOVER_SNAPSHOT_STALE","交接前任务已变化，请刷新后重新核对。",409);
   // Only the new reinspection path needs the live case here. Preserve legacy
   // handover recovery and check all paths again at acceptance.
-  if(wi.inspection_task_id && (await db.query(
-    "select 1 from report_reinspection_tasks where task_id=$1",[wi.inspection_task_id])).rowCount)
-    await assertDispatchGatesOpen(db,wi.warehouse_id,wi.inspection_task_id,undefined,input.to_user_id);
+  if (wi.inspection_task_id) {
+    const reinspection = await db.query("select 1 from report_reinspection_tasks where task_id=$1",[wi.inspection_task_id]);
+    if (reinspection.rowCount) await assertDispatchGatesOpen(db,wi.warehouse_id,wi.inspection_task_id,undefined,input.to_user_id);
+    else await assertDispatchPaidScope(db,wi.inspection_task_id);
+  }
   await assertWorkstationActiveInWarehouse(db, input.to_workstation_id ?? wi.workstation_id, wi.warehouse_id, wi.task_domain);
   await assertAssigneeEligible(db, {
     userId: input.to_user_id,
@@ -1586,13 +1598,7 @@ export async function submitEvidenceWithLease(
       // A previously valid lease is not evidence that its purchase decision
       // survived a later withdrawal or revocation. Check only paid scope
       // here; the established stale-lease quarantine path remains unchanged.
-      const scope = await one<Record<string,unknown>>(db,
-        `select t.order_line_id,t.compiled_modules,l.attributes as line_attributes,
-                o.commerce_cart_id,o.commercial_snapshot,o.paid_at
-         from inspection_tasks t join order_lines l on l.id=t.order_line_id
-         join orders o on o.id=l.order_id and o.org_id=l.org_id
-         where t.id=$1 for update of t`, [wi.inspection_task_id]);
-      await hydratePaidTask(db,scope,true);
+      await assertDispatchPaidScope(db,wi.inspection_task_id);
     }
     return {
       accepted: true,
