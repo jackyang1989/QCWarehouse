@@ -740,6 +740,15 @@ async function syncInspectionTaskDispatch(
   );
 }
 
+async function requireCanonicalInspectionWork(db:DB, wi:{id:string;inspection_task_id:string|null}) {
+  if(!wi.inspection_task_id) return;
+  const valid=await db.query(
+    `select 1 from dispatch_work_items where id=$1 and inspection_task_id=$2
+       and task_domain='inspection' and lower(source_entity_id)=$2::uuid::text`,[wi.id,wi.inspection_task_id]);
+  guard(valid.rowCount===1,"INSPECTION_CUSTODY_DOMAIN_MISMATCH",
+    "Ask a supervisor to verify the inspection's dispatch record.",409);
+}
+
 export async function assignWorkItem(
   db: DB,
   actor: Actor,
@@ -770,6 +779,7 @@ export async function assignWorkItem(
     [workItemId],
   );
   await requireHandoverScope(db,actor,wi);
+  await requireCanonicalInspectionWork(db,wi);
   guard(
     !["completed", "cancelled", "handover_pending"].includes(wi.dispatch_status),
     "WORK_ITEM_NOT_ASSIGNABLE",
@@ -894,6 +904,7 @@ export async function claimTaskLease(
     [workItemId],
   );
   await requireHandoverScope(db,actor,wi);
+  await requireCanonicalInspectionWork(db,wi);
   guard(
     !["paused", "handover_pending", "completed", "cancelled"].includes(wi.dispatch_status),
     "WORK_ITEM_NOT_CLAIMABLE",
@@ -990,6 +1001,7 @@ export async function pauseWorkItem(
     [workItemId],
   );
   await requireHandoverScope(db,actor,wi);
+  await requireCanonicalInspectionWork(db,wi);
   const isAdmin = ADMIN_ROLES.some((r) => actor.roles.includes(r));
   guard(isAdmin || wi.current_assignee_id === actor.id, "FORBIDDEN", "Only supervisor or assignee can pause this work item.", 403);
   guard(!["paused", "completed", "cancelled"].includes(wi.dispatch_status), "WORK_ITEM_NOT_PAUSABLE", "Work item is already paused or terminal.", 409);
@@ -1054,6 +1066,7 @@ export async function resumeWorkItem(db: DB, actor: Actor, workItemId: string) {
     [workItemId],
   );
   await requireHandoverScope(db,actor,wi);
+  await requireCanonicalInspectionWork(db,wi);
   const isAdmin = ADMIN_ROLES.some((r) => actor.roles.includes(r));
   guard(isAdmin || wi.current_assignee_id === actor.id, "FORBIDDEN", "Only supervisor or assignee can resume this work item.", 403);
   guard(wi.current_assignee_id===snapshot.current_assignee_id,"ASSIGNEE_CHANGED","Recheck the work item after its assignment changed.",409);
@@ -1119,6 +1132,7 @@ export async function initiateTaskHandover(
     [workItemId],
   );
   await requireHandoverScope(db,actor,wi);
+  await requireCanonicalInspectionWork(db,wi);
   const isAdmin = ADMIN_ROLES.some((r) => actor.roles.includes(r));
   guard(
     isAdmin || (input.handover_type === "relay" && wi.current_assignee_id === actor.id),
@@ -1272,6 +1286,7 @@ export async function acceptTaskHandover(
     [snap.work_item_id],
   );
   await requireHandoverScope(db,actor,wi);
+  await requireCanonicalInspectionWork(db,wi);
   const ho = await one<{
     id: string;
     from_user_id: string | null;
@@ -1411,6 +1426,7 @@ export async function cancelTaskHandover(
     [snap.work_item_id],
   );
   await requireHandoverScope(db,actor,wi);
+  await requireCanonicalInspectionWork(db,wi);
   const ho = await one<{
     id: string;
     from_user_id: string | null;
@@ -1533,7 +1549,10 @@ export async function revokeStaffActiveLeases(
       current_assignee_id: string | null;
     }>(
       db,
-      "select id, inspection_task_id, dispatch_status, execution_generation, current_assignee_id from dispatch_work_items where id = $1 for update",
+      `select id, case when task_domain='inspection' and lower(source_entity_id)=inspection_task_id::text
+                       then inspection_task_id end as inspection_task_id,
+              dispatch_status, execution_generation, current_assignee_id
+         from dispatch_work_items where id=$1 for update`,
       [row.work_item_id],
     );
 
@@ -1685,6 +1704,7 @@ export async function submitEvidenceWithLease(
     input.execution_generation === wi.execution_generation;
 
   if (isCurrentActive) {
+    await requireCanonicalInspectionWork(db,wi);
     if (wi.inspection_task_id) {
       // A previously valid lease is not evidence that its purchase decision
       // survived a later withdrawal or revocation. Check only paid scope
@@ -1796,6 +1816,7 @@ export async function resolveQuarantinedEvidence(
     [quarantineId],
   );
   await requireHandoverScope(db,actor,{...existing,id:existing.work_item_id});
+  if(input.resolution!=="rejected_reshoot") await requireCanonicalInspectionWork(db,{...existing,id:existing.work_item_id});
   guard(!existing.media,"MEDIA_REVIEW_REQUIRED","媒体原件必须通过证据隔离复核，不能只处理交接摘要。",409);
   guard(existing.task_consistent || input.resolution === "rejected_reshoot",
     "WORK_ITEM_TASK_MISMATCH", "原派工任务不一致，不能采纳。", 409);

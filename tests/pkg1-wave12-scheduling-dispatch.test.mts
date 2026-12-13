@@ -803,6 +803,27 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
   assert.equal(reattached.current_assignee_id,inspector1Id);
   assert.equal(reattached.dispatch_status,"in_progress");
   assert.equal((await pool.query("select 1 from task_execution_leases where work_item_id=$1",[reattached.id])).rowCount,0);
+
+  // Historical bad data, not a new QA path: an old dispatcher could attach
+  // a QA row to a staffed inspection. The source and labor remain legitimate.
+  const legacy = await createReadyInspectionTask(customer,receiver);
+  await inspector1.fetch(`/staff/inspection-tasks/${legacy.taskId}/start`,{revision:legacy.taskRevision});
+  const legacyLink = (await admin.fetch("/staff/dispatch/work-items", {
+    warehouse_id:wh.id,task_domain:"inspection",source_entity_id:legacy.taskId,required_role:"inspector",
+  },"POST",201)).work_item;
+  await pool.query("update dispatch_work_items set task_domain='qa_review' where id=$1",[legacyLink.id]);
+  const snapshotOfLegacy = async () => (await pool.query(
+    "select assignee_id,revision,paused_at,execution_generation from inspection_tasks where id=$1",[legacy.taskId])).rows;
+  const legacyTaskBefore=await snapshotOfLegacy();
+  const legacyLabor = async () => (await pool.query(
+    "select id, operator_id, status from labor_time_events where inspection_task_id=$1 order by id",[legacy.taskId])).rows;
+  const legacyLaborBefore=await legacyLabor();
+  assert(legacyLaborBefore.some(e=>e.status==="active" && e.operator_id===inspector1Id));
+  const legacyRejected=await admin.fetch(`/staff/dispatch/work-items/${legacyLink.id}/pause`,
+    {reason:"Attempt to pause an old unrelated QA link"},"POST",409);
+  assert.equal(legacyRejected.error.code,"INSPECTION_CUSTODY_DOMAIN_MISMATCH");
+  assert.deepEqual(await snapshotOfLegacy(),legacyTaskBefore);
+  assert.deepEqual(await legacyLabor(),legacyLaborBefore);
   await admin.fetch(`/staff/users/${inspector1Id}/roles`, {roles:[],reason:"Duties removed while custody remains"});
   assert.equal((await pool.query("select 1 from staff_roles where user_id=$1",[inspector1Id])).rowCount,0);
   await admin.fetch(`/staff/users/${inspector1Id}/status`, {status:"disabled",reason:"Synthetic custody escalation"});
@@ -812,4 +833,7 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
   assert.equal(handoverAfterRoles.pause_reason,"staff_security_disabled");
   const retained = (await admin.fetch(queue+"&dispatch_status=paused")).work_items.find((entry:{id:string})=>entry.id===reattached.id);
   assert.equal(retained.current_assignee_id,inspector1Id);
+  assert.equal((await pool.query("select dispatch_status from dispatch_work_items where id=$1",[legacyLink.id])).rows[0].dispatch_status,"paused");
+  assert.deepEqual(await snapshotOfLegacy(),legacyTaskBefore,"Emergency disable can pause the old QA work without rewriting the original task.");
+  assert.deepEqual(await legacyLabor(),legacyLaborBefore,"Emergency disable must not infer inspection labor from an unrelated work link.");
 });
