@@ -2429,3 +2429,11 @@ test("QC-AUD-029: archived paid scope, independent recovery, revocation, immutab
   await exercisePaidScopeHistory({ newClient: () => new Client(), customerB: archiveOwner, tShirtId, admin: adminClient,
     reviewer: reviewerClient, insertWarehouseItem });
 });
+
+test("QC-AUD-029: paid historical M10 compilation, receipt, scope conflicts and authorized internal review", async () => {
+  const { exerciseArchivedVideo } = await import("./_helpers/paid-scope-history");
+  const owner=await createIsolatedCustomer(`archive-video-${randomUUID().slice(0,8)}@qcw.test`,"Video archive",
+    "QCW-AV-"+randomUUID().slice(0,6).toUpperCase());
+  await exerciseArchivedVideo({newClient:()=>new Client(),customerB:owner,tShirtId,admin:adminClient,
+    reviewer:reviewerClient,insertWarehouseItem,merchantInstanceId,legalEntityId});
+});

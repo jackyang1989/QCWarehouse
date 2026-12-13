@@ -1,7 +1,8 @@
 "use client";
 
 import { useState } from "react";
-import { Action, Empty, ErrorBlock, Field, Form, Panel, request, Select, Table, Tag, text, useLoad, type Row } from "./ui";
+import Link from "next/link";
+import { Action, Empty, ErrorBlock, Field, Form, Panel, request, RequestError, Select, Table, Tag, text, useLoad, type Row } from "./ui";
 import { useLocale } from "./locale-context";
 import { StatusBanner } from "./admin-labels";
 import type { Actor } from "../packages/core/common";
@@ -16,6 +17,14 @@ export function WarehouseSamplingSection({ packageId, actor }: { packageId: stri
   const [reconcileData, setReconcileData] = useState<Row | null>(null);
   const [samplingMsg, setSamplingMsg] = useState("");
   const [samplingErr, setSamplingErr] = useState("");
+  const [videoHold,setVideoHold] = useState<{plan:string;task?:string;review?:Row}|null>(null);
+  const current = !!ctxLoad.data && !ctxLoad.refreshing && !ctxLoad.error && !ctxLoad.denied && !ctxLoad.interrupted;
+  const canReview = current && actor.roles.some(r=>r==="warehouse_admin" || r==="super_admin");
+  const say = (cn:string,en:string)=>zh ? cn : en;
+  const caseLabel:Record<string,string> = {
+    open:say("已打开","Open"), waiting_internal:say("待内部核对","Under internal review"),
+    waiting_customer:say("待客户回复","Awaiting customer reply"), resolved:say("已解决","Resolved"), closed:say("已关闭","Closed"),
+  };
 
   const canWrite = actor.roles.some((r) => ["receiver", "warehouse_admin", "super_admin"].includes(r));
   const lines: Row[] = (ctxLoad.data as Row | undefined)?.lines ?? [];
@@ -26,7 +35,8 @@ export function WarehouseSamplingSection({ packageId, actor }: { packageId: stri
       title="物理实体选样计划与分批任务编译 (TASK-210 / §109.2)"
       subtitle="严格区分购买检测范围与整批在库保管件；支持指定样品、按 SKU、百分比、固定种子抽样、合规替换、比较组齐套门槛与分批 SLA 编译。"
     >
-      {ctxLoad.error && <ErrorBlock error={ctxLoad.error} />}
+      {ctxLoad.error && <><ErrorBlock error={ctxLoad.error} /><button type="button" className="button sm" onClick={ctxLoad.reload}>
+        {say("重新读取选样计划","Reload sampling plans")}</button></>}
       {samplingErr && (
         <StatusBanner tone="error" title="选样 / 编译被门禁拦截">
           {samplingErr}
@@ -38,6 +48,25 @@ export function WarehouseSamplingSection({ packageId, actor }: { packageId: stri
         </StatusBanner>
       )}
 
+      {current && videoHold && activeLine?.plans?.some((p:Row)=>p.id===videoHold.plan &&
+        (videoHold.task ? p.status==="compiled" : canReview && p.video_scope_pending===true)) &&
+        (videoHold.task || videoHold.review) && <div className="notice warning" role="status">
+        {videoHold.task ? <>
+          {say("已生成待补证任务，未获准开检。原录像范围须由仓管提交、另一位复核员审批。",
+            "A task was created on hold. Inspection cannot start until a supervisor submits the original video records and a second person approves them.")}
+          {canReview && <>{" "}<Link className="button sm" href={"/wh/task/"+videoHold.task}>
+            {say("核对原始范围","Check original scope")}
+          </Link></>}
+        </> : videoHold.review && <>
+          <strong>{say("原单核查","Original order review")} · {videoHold.review.ticket_no}</strong>
+          {" · "}{caseLabel[videoHold.review.state]??say("待核实","Check status")}
+          <p>{videoHold.review.reason==="station_unavailable"
+            ? say("须核实原收货仓录像工位资质。","Check the approved video station at the original receiving warehouse.")
+            : say("须核对原始逐段录像委托凭证。","Verify the original instructions for each clip.")}
+            {" "}{say("未编译任务。工单关闭不代表批准，请在原问题解决后重新编译。",
+              "No tasks were compiled. Closing a case is not approval. Retry compilation after the original issue is resolved.")}</p>
+        </>}
+      </div>}
       {lines.length === 0 ? (
         <Empty>当前包裹尚无关联的已付款委托行可供选样编译。</Empty>
       ) : (
@@ -70,6 +99,8 @@ export function WarehouseSamplingSection({ packageId, actor }: { packageId: stri
                   className={activeLine?.order_line_id === ln.order_line_id ? "button sm primary" : "button sm"}
                   onClick={() => {
                     setSelectedOrderLineId(String(ln.order_line_id));
+                    setVideoHold(null);
+                    setSamplingMsg("");
                     setPreviewData(null);
                     setCartonTask(null);
                     setSamplingErr("");
@@ -208,13 +239,19 @@ export function WarehouseSamplingSection({ packageId, actor }: { packageId: stri
                             run={async () => {
                               setSamplingErr("");
                               setSamplingMsg("");
+                              setVideoHold(null);
                               try {
                                 const res = (await request(`/staff/sampling-plans/${p.id}/compile`, "POST", {})) as Row;
-                                setSamplingMsg(
+                                if (res.paid_scope_hold?.task_id) setVideoHold({plan:p.id,task:res.paid_scope_hold.task_id});
+                                else setSamplingMsg(
                                   `已编译批次 ${res.compiled_batch?.batch_code}（共 ${res.tasks?.length ?? 0} 条质检任务）。`,
                                 );
                                 ctxLoad.reload();
                               } catch (err) {
+                                if (canReview && p.video_scope_pending===true && err instanceof RequestError &&
+                                    ["PAID_SCOPE_EVIDENCE_REQUIRED","COMMERCIAL_VIDEO_STATION_REQUIRED"].includes(err.code??"")) {
+                                  setVideoHold({plan:p.id});
+                                }
                                 setSamplingErr(err instanceof Error ? err.message : "任务编译失败");
                               }
                             }}
@@ -222,6 +259,17 @@ export function WarehouseSamplingSection({ packageId, actor }: { packageId: stri
                             编译质检任务
                           </Action>
                         )}
+                        {canReview && p.status==="locked" && p.video_scope_pending===true &&
+                          videoHold && videoHold.plan===p.id && !videoHold.task && !videoHold.review &&
+                          <Action key={p.id} sm idempotent run={async key=>{
+                            const result = await request(`/staff/sampling-plans/${p.id}/compile`,"POST",{escalate_video_scope:true},key);
+                            if (!result?.paid_scope_review?.ticket_no || result.paid_scope_review.plan_id!==p.id)
+                              throw new Error(say("未收到原单号，请重新核对。","No case number was confirmed. Check the original order."));
+                            setSamplingMsg("");
+                            setSamplingErr("");
+                            setVideoHold({plan:p.id,review:result.paid_scope_review});
+                            ctxLoad.reload();
+                          }}>{say("转售后核对原录像委托","Refer original video request to support")}</Action>}
                         {(p.status === "locked" || p.status === "compiled") && (
                           <Action
                             sm
@@ -231,6 +279,7 @@ export function WarehouseSamplingSection({ packageId, actor }: { packageId: stri
                                 await request(`/staff/sampling-plans/${p.id}/cancel`, "POST", {
                                   reason: "仓库主管撤销未开始选样计划",
                                 });
+                                setVideoHold(null);
                                 ctxLoad.reload();
                               } catch (err) {
                                 setSamplingErr(err instanceof Error ? err.message : "撤销选样计划被拦截");

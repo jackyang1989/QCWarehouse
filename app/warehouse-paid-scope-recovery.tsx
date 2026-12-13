@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 import { useLocale } from "./locale-context";
 import { Action, ErrorBlock, Panel, request, Tag, useLoad, type Row } from "./ui";
@@ -36,6 +37,12 @@ export function PaidScopeRecovery({ taskId, refresh }: { taskId: string; refresh
           <strong>{data.public_no} · {code === "M02" ? copy("量测点位","Measurements") : copy("视频片段","Video clips")}</strong>
           <Tag tone={item.status === "approved" ? "green" : "yellow"}>{states[item.status]}</Tag>
         </div>
+        {item.source_task_id && <p>
+          {copy("这笔申请来自同一委托的另一项任务。请回原任务处理。","This request belongs to another task for the same purchase. Review it on the original task.")}
+          {" "}<Link className="button sm" href={"/wh/task/"+item.source_task_id}>
+            {copy("打开原补证任务","Open original review task")}
+          </Link>
+        </p>}
         {evidence?.scope ? <>
           <p>{copy("实付","Paid")} USD {(evidence.paid_cents/100).toFixed(2)} · {copy("本加项","This add-on")} USD {(evidence.module_cents/100).toFixed(2)}</p>
           <ol>{code === "M02" ? evidence.scope.points.map((pt:Row) =>

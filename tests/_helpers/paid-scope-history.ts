@@ -210,3 +210,190 @@ export async function exercisePaidScopeHistory({newClient,customerB,tShirtId,adm
     assert.deepEqual(record.original,await record.financial());
   }
 }
+
+// Recreate a historical *unpaid* video quote in the disposable W32 database.
+// The archived hash is a pure contract fixture. No camera, station, verification
+// record or approver is installed. Only the existing demo handlers can settle it.
+export async function exerciseArchivedVideo({newClient,customerB,tShirtId,admin,insertWarehouseItem,
+  merchantInstanceId,legalEntityId}:Fixture & {merchantInstanceId:string;legalEntityId:string}) {
+  const { qualifyVideoRoute, matchingVideoStation, freezeCommercialVideos }=await import("../../packages/core/commercial-video");
+  const { resolveOfferTemplateForGroup }=await import("../../packages/core/commerce-checkout");
+  const { orderCode }=await import("../../packages/core/common");
+  const { readyOrder }=await import("../../packages/core/orders");
+  const customer=newClient(), inspector=newClient();
+  await customer.loginWithMfa(customerB.email);
+  await inspector.loginWithMfa("inspector@qcw.test");
+  const {orgId,userId}=customerB;
+  const addressId=randomUUID();
+  await pool.query(`INSERT INTO warehouse_addresses(id,address_zh,address_en,contact_name,contact_phone)
+    VALUES($1,'录像原收货仓','Archive intake','Test','00000000')`,[addressId]);
+  const wh=(await pool.query(`INSERT INTO warehouses
+    (warehouse_code,name_zh,name_en,status,allow_fulfillment,accept_new_orders,accept_inbound_transit,legacy_warehouse_address_id)
+    VALUES($1,'录像原收货仓','Archive intake','active',true,true,true,$2) RETURNING id`,["A"+randomUUID().slice(0,6).toUpperCase(),addressId])).rows[0];
+  const product=(await pool.query("SELECT code,group_code FROM catalog_product_types WHERE id=$1",[tShirtId])).rows[0];
+  const tpl=await transaction(db=>resolveOfferTemplateForGroup(db,tShirtId,"inspection"));
+  const kinds=["archived","contradiction","unallocated","intact","uncompiled"] as const;
+  for(const kind of kinds) {
+    const {body:{cart}}=await customer.fetch("/me/commerce/carts",{},"POST",201);
+    const {body:{service_group:g}}=await customer.fetch(`/me/commerce/carts/${cart.id}/service-groups`,{
+      service_type:"inspection",catalog_product_type_id:tShirtId,preset:"basic",
+      expected_inbound_qty:1,purchased_base_inspection_qty:1,module_coverages:[],
+    },"POST",201);
+    const book=(await pool.query(`SELECT b.id,b.effective_snapshot->'module_rates'->'M10'->'options'->'up_to_30s' tier
+      FROM commerce_service_groups g JOIN pricing_book_versions b ON b.id=g.pricing_book_version_id
+      WHERE g.id=$1 AND g.converted_order_id IS NULL`,[g.id])).rows[0];
+    assert.equal(book.tier.unit_cents,800);
+    const station={warehouse_id:wh.id,workstation_id:randomUUID(),device_id:randomUUID(),auth_generation:4,
+      verification_id:randomUUID(),original_sha256:"a".repeat(64),width:1920,height:1080,duration_ms:30000,size_bytes:900000};
+    const route=qualifyVideoRoute({warehouse_id:wh.id,warehouse_address_id:addressId},product.group_code,book.tier.video_spec,[station]);
+    assert.ok(route);
+    const notes=["Inspect the side seam from hem to sleeve","Turn the neckline to show the label"];
+    const clips=freezeCommercialVideos(book.tier.video_spec,2,notes,route);
+    assert.equal(matchingVideoStation(clips[0],[station],wh.id),station);
+    assert.equal(matchingVideoStation(clips[0],[{...station,auth_generation:5}],wh.id),undefined);
+    const coverage={module_code:"M10",coverage_qty:2,billing_unit:"per_video_duration_tier",overlap_mode:"allow_overlap",
+      option_code:"up_to_30s",unit_cents:book.tier.unit_cents,subtotal_cents:2*book.tier.unit_cents};
+    const pricing={option_code:coverage.option_code,book_version_id:book.id,video_requests:notes,
+      commercial_video_spec:clips.map(({demonstration:_,...spec})=>spec)};
+    const total=g.quoted_total_cents+coverage.subtotal_cents;
+    assert.equal(total,2100);
+    const quoteGroup={group_id:g.id,group_label:g.group_label,service_type:g.service_type,catalog_code:product.code,
+      subtotal_cents:total,purchased_base_inspection_qty:1,expected_inbound_qty:1,commercial_videos:clips,
+      line_items:[{module_code:"base_inspection",quantity:1,unit_cents:g.quoted_total_cents,amount_cents:g.quoted_total_cents},
+        {module_code:"M10",quantity:2,unit_cents:coverage.unit_cents,amount_cents:coverage.subtotal_cents,
+          billing_unit:coverage.billing_unit,option_code:coverage.option_code}]};
+    const quote={cart_id:cart.id,book_version_id:book.id,currency:"USD",total_cents:total,groups:[quoteGroup]};
+    const orderSnapshot=kind==="contradiction"?{...quote,groups:[{...quoteGroup,
+      commercial_videos:[{...clips[0],demonstration:"A different request"}]}]}:quote;
+    const orderId=randomUUID();
+    const {lineId,chargeId}=await transaction(async db=>{
+      await db.query(`INSERT INTO commerce_group_module_coverages(service_group_id,org_id,module_code,coverage_qty,
+          overlap_mode,unit_cents,subtotal_cents,pricing_snapshot)
+        VALUES($1,$2,'M10',2,'allow_overlap',$3,$4,$5)`,[g.id,orgId,coverage.unit_cents,coverage.subtotal_cents,pricing]);
+      await db.query(`INSERT INTO orders(id,public_no,org_id,created_by,state,is_test,price_cents,currency,commerce_cart_id,
+          legal_entity_id,merchant_instance_id,commercial_snapshot)
+        VALUES($1,$2,$3,$4,'awaiting_payment',true,$5,'USD',$6,$7,$8,$9)`,
+        [orderId,orderCode(),orgId,userId,total,cart.id,legalEntityId,merchantInstanceId,orderSnapshot]);
+      const attributes={service_group_id:g.id,expected_inbound_qty:1,purchased_base_inspection_qty:1,
+        module_coverages:[coverage],...(kind==="intact"?{commercial_videos:clips}:{})};
+      const lineId=(await db.query(`INSERT INTO order_lines(order_id,org_id,offer_id,category_id,template_version_id,
+          quantity,options,attributes,draft_items) VALUES($1,$2,$3,$4,$5,1,$6,$7,$8) RETURNING id`,
+        [orderId,orgId,tpl.offer_id,tpl.category_id,tpl.template_version_id,{service_group_id:g.id},attributes,
+          JSON.stringify([{position:1,sample_code:"G1-P01",service_group_id:g.id,name:g.group_label}])])).rows[0].id;
+      const lines=[{order_line_id:lineId,service_group_id:g.id,offer_id:tpl.offer_id,category_id:tpl.category_id,
+        template_version_id:tpl.template_version_id,business_days:tpl.business_days,quantity:1,amount_cents:total}];
+      await db.query("UPDATE commerce_service_groups SET converted_order_id=$1,quoted_total_cents=$2 WHERE id=$3",
+        [orderId,total,g.id]);
+      const quoteId=(await db.query(`INSERT INTO inspection_quotes(order_id,revision,line_snapshot,terms_snapshot,
+          amount_cents,currency,expires_at,accepted_at) VALUES($1,1,$2,$3,$4,'USD',now()+interval '1 hour',now()) RETURNING id`,
+        [orderId,JSON.stringify(lines),{commerce_cart_id:cart.id},total])).rows[0].id;
+      await db.query("UPDATE orders SET submission_snapshot=$2 WHERE id=$1",[orderId,{quote_id:quoteId,lines}]);
+      const snapshot={channel:"stripe",order_id:orderId,commerce_cart_id:cart.id,quote_revision:1,book_version_id:book.id,
+        legal_entity_id:legalEntityId,merchant_instance_id:merchantInstanceId,
+        allocation_plan:kind==="unallocated"?[]:[{allocation_key:"group:"+g.id,allocation_kind:"service_group",
+          service_group_id:g.id,group_label:g.group_label,service_type:g.service_type,allocated_cents:total}]};
+      const chargeId=(await db.query(`INSERT INTO charge_items(org_id,purpose,inspection_quote_id,amount_cents,
+          currency,legal_entity_id,merchant_instance_id,snapshot) VALUES($1,'inspection',$2,$3,'USD',$4,$5,$6) RETURNING id`,
+        [orgId,quoteId,total,legalEntityId,merchantInstanceId,snapshot])).rows[0].id;
+      await db.query(`INSERT INTO commerce_quote_receivable_links(org_id,cart_id,order_id,charge_item_id,legal_entity_id,
+          merchant_instance_id,report_locale_set,primary_report_locale,amount_cents,currency,frozen_snapshot,status,created_by)
+        SELECT org_id,id,$2,$3,$4,$5,report_locale_set,primary_report_locale,$6,'USD',$7,'linked',$8 FROM commerce_carts WHERE id=$1`,
+        [cart.id,orderId,chargeId,legalEntityId,merchantInstanceId,total,quote,userId]);
+      await db.query(`UPDATE commerce_carts SET status='quoted',converted_order_id=$2,active_charge_item_id=$3,
+          selected_legal_entity_id=$4,selected_merchant_instance_id=$5,frozen_quote_snapshot=$6,frozen_at=now(),
+          expires_at=now()+interval '1 hour' WHERE id=$1`,[cart.id,orderId,chargeId,legalEntityId,merchantInstanceId,quote]);
+      return {lineId,chargeId};
+    });
+    const {body:checkout}=await customer.fetch("/charges/"+chargeId+"/checkout",{quote_revision:1});
+    await customer.fetch("/checkout/demo/"+checkout.attempt_id,{});
+    const financial=async()=>(await pool.query(`SELECT o.commercial_snapshot,o.submission_snapshot,o.paid_at,o.price_cents,
+        l.attributes,c.frozen_quote_snapshot,ci.snapshot,p.id payment_id,p.amount_cents,a.service_group_id,
+        a.id allocation_id,a.allocated_cents,r.status,r.frozen_snapshot
+      FROM orders o JOIN order_lines l ON l.order_id=o.id JOIN commerce_carts c ON c.id=o.commerce_cart_id
+      JOIN payment_allocations a ON a.order_id=o.id JOIN payments p ON p.id=a.payment_id AND p.state='succeeded'
+      JOIN charge_items ci ON ci.id=p.charge_item_id JOIN commerce_quote_receivable_links r ON r.charge_item_id=ci.id
+      WHERE o.id=$1`,[orderId])).rows;
+    const original=await financial();
+    assert.equal(original.length,1);
+    assert.ok(original[0].paid_at);
+    assert.equal(original[0].status,"paid");
+    assert.equal(original[0].service_group_id,kind==="unallocated"?null:g.id);
+    assert.equal(original[0].amount_cents,total);
+    const item=await insertWarehouseItem(orgId,userId,"S-"+randomUUID().slice(0,6).toUpperCase());
+    const parcel=(await pool.query(`UPDATE packages p SET warehouse_id=$1 FROM warehouse_items w
+      WHERE w.id=$2 AND p.id=w.package_id RETURNING p.*`,[wh.id,item])).rows[0];
+    await admin.fetch(`/staff/packages/${parcel.id}/identify`,{
+      revision:parcel.revision,mode:"same_scope_batch",item_ids:[item],order_line_id:lineId,
+      auto_create_print_job:false,require_label_readback:false,
+    });
+    if(kind==="uncompiled") {
+      // The earlier intake path legitimately queues a full ready order without
+      // compiling any modules first. A missing paid M10 must still block work.
+      await transaction(db=>readyOrder(db,orderId));
+      const task=(await pool.query(`SELECT t.* FROM inspection_tasks t WHERE t.order_line_id=$1`,[lineId])).rows[0];
+      assert.ok(task);
+      assert.deepEqual(task.compiled_modules,[]);
+      const path="/staff/inspection-tasks/"+task.id;
+      const detail=(await inspector.fetch(path)).body;
+      assert.deepEqual(detail.line_attributes.paid_scope_blocked,["M10"]);
+      assert.ok(!detail.line_attributes.commercial_videos);
+      assert.equal((await inspector.fetch(path+"/start",{revision:detail.revision},"POST",409)).body.error.code,
+        "PAID_SCOPE_EVIDENCE_REQUIRED");
+      for (const row of [detail,...await Promise.all(["/staff/queue","/staff/desk"].map(async url=>
+        (await inspector.fetch(url)).body.tasks.find((t:any)=>t.id===task.id)))]) {
+        assert.equal(row.paid_scope_blocked,true);
+        assert.equal(row.can_claim,false);
+      }
+    }
+    const {body:{plan}}=await admin.fetch("/staff/sampling-plans/lock",{
+      order_id:orderId,order_line_id:lineId,selection_method:"designated_samples",designated_item_ids:[item],allow_partial_batch:true,
+    },"POST",201);
+    const path=`/staff/sampling-plans/${plan.id}/compile`, escalate={escalate_video_scope:true};
+    const before=async()=>(await pool.query(`SELECT id,state,assignee_id,compiled_modules,revision,compiled_batch_id
+      FROM inspection_tasks WHERE order_line_id=$1 ORDER BY id`,[lineId])).rows;
+    const held=await before();
+    const compile=(await admin.fetch(path,{},"POST",409)).body;
+    assert.equal(compile.error.code,["contradiction","unallocated"].includes(kind)?
+      "PAID_SCOPE_EVIDENCE_REQUIRED":"COMMERCIAL_VIDEO_STATION_REQUIRED",kind);
+    const flag=async(user:Client)=>(await user.fetch("/staff/sampling-plans/context?package_id="+parcel.id)).body
+      .lines.find((l:any)=>l.order_line_id===lineId)?.plans.find((p:any)=>p.id===plan.id)?.video_scope_pending;
+    assert.equal(await flag(admin),kind==="intact"?undefined:true);
+    assert.equal(await flag(inspector),undefined);
+    await inspector.fetch(path,escalate,"POST",403);
+    await admin.fetch(path,{...escalate,warehouse_id:wh.id},"POST",422);
+    await admin.fetch(path,{...escalate,commercial_videos:clips},"POST",422);
+    const tickets=async()=>(await pool.query(`SELECT id,public_no,warehouse_id,state FROM tickets
+      WHERE org_id=$1 AND order_id=$2 AND details->>'video_scope_plan_id'=$3`,[orgId,orderId,plan.id])).rows;
+    assert.deepEqual(await tickets(),[]);
+    if(kind==="unallocated" || kind==="intact") {
+      assert.equal((await admin.fetch(path,escalate,"POST",409)).body.error.code,
+        kind==="unallocated"?"PAID_SCOPE_EVIDENCE_REQUIRED":"PAID_SCOPE_REVIEW_CONFLICT");
+      assert.deepEqual(await tickets(),[]);
+    } else {
+      const key=randomUUID();
+      const {body:result}=await admin.fetch(path,escalate,"POST",200,key);
+      assert.deepEqual((await admin.fetch(path,escalate,"POST",200,key)).body,result);
+      const {ticket_no}=result.paid_scope_review;
+      assert.ok(ticket_no);
+      assert.deepEqual(result,{paid_scope_review:{plan_id:plan.id,module_code:"M10",ticket_no,state:"waiting_internal",
+        reused:false,reason:kind==="contradiction"?"scope_unverified":"station_unavailable"}});
+      assert.deepEqual((await admin.fetch(path,escalate)).body.paid_scope_review,{...result.paid_scope_review,reused:true});
+      const cases=await tickets();
+      assert.equal(cases.length,1);
+      assert.equal(cases[0].public_no,ticket_no);
+      assert.equal(cases[0].warehouse_id,wh.id);
+      assert.deepEqual((await pool.query("SELECT kind,visibility FROM ticket_events WHERE ticket_id=$1",[cases[0].id])).rows,
+        [{kind:"internal_note",visibility:"internal"}]);
+      const {body:customerCase}=await customer.fetch("/cases/"+cases[0].id);
+      assert.equal(customerCase.state,"waiting_internal");
+      assert.deepEqual(customerCase.events,[]);
+      for(const hidden of [plan.id,lineId,notes[0],result.paid_scope_review.reason,"video_scope_"])
+        assert.ok(!JSON.stringify(customerCase).includes(hidden));
+    }
+    assert.deepEqual(await before(),held);
+    assert.equal((await pool.query("SELECT 1 FROM compiled_task_batches WHERE plan_version_id=$1",[plan.id])).rowCount,0);
+    assert.equal((await pool.query("SELECT 1 FROM paid_scope_recovery_events WHERE order_line_id=$1",[lineId])).rowCount,0);
+    assert.equal((await pool.query("SELECT 1 FROM capture_tech_verification_runs WHERE warehouse_id=$1",[wh.id])).rowCount,0);
+    assert.deepEqual(await financial(),original);
+  }
+}

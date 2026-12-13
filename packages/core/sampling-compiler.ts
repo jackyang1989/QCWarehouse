@@ -5,11 +5,11 @@ import { audit, code, event, guard, one, organization, role, uuid, type Actor } 
 import { hasDeclaredVariant, matchesDeclaredVariant, type VariantAllocations } from "./commerce-variants";
 import { assertBenchmarkCallableForMatching, type GoldenBenchmarkContract } from "./golden-sample-contract";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
-import { queuePaidScopeGaps } from "./paid-scope-recovery";
+import { applyPaidScope, preflightArchivedVideo, queuePaidScopeGaps } from "./paid-scope-recovery";
 import { inspectionWarehouseAllowed, inspectionWarehouseJoin, queueAction, queueOrderSql, queueStateSql } from "./inspection-queue";
 import { businessDeadline, parseDateList } from "./orders";
-import { applyPaidScope } from "./paid-scope-recovery";
 import { requireVideoTaskRoute } from "./commercial-video";
+import { computeEffectiveStaffPermissions } from "./rbac-admin";
 import { purchasedWeighing } from "./weighing-execution";
 
 export const SAMPLING_METHODS = [
@@ -67,12 +67,18 @@ export const cancelSamplingPlanSchema = z.object({
   reason: z.string().trim().min(4).max(1000),
 });
 
-export const compileSamplingBatchSchema = z.object({
+const normalCompile = z.object({
+  escalate_video_scope: z.never().optional(),
   warehouse_id: z.string().uuid().optional(),
   enforce_calibration_gate: z.boolean().default(false),
   enforce_skill_gate: z.boolean().default(false),
   notes: z.string().trim().max(1000).optional(),
 });
+
+export const compileSamplingBatchSchema = z.union([
+  z.object({ escalate_video_scope: z.literal(true) }).strict(),
+  normalCompile,
+]);
 
 export const staffQueueQuerySchema = z.object({
   warehouse_id: z.string().uuid().optional(),
@@ -276,6 +282,11 @@ async function loadLineScopeContext(
       overlap_mode: r.overlap_mode === "dedicated_sample" ? "dedicated_sample" : "allow_overlap",
       unit_cents: Number(r.unit_cents ?? 0),
       subtotal_cents: Number(r.subtotal_cents ?? 0),
+      // A clip tier covers one sample, not one sample per purchased clip.
+      ...(r.module_code==="M10" && Array.isArray(frozenCoverages) && frozenCoverages.some(m =>
+        m.module_code===r.module_code && m.billing_unit==="per_video_duration_tier" &&
+        m.coverage_qty===r.coverage_qty && m.overlap_mode===r.overlap_mode && m.subtotal_cents===r.subtotal_cents)
+        ? {billing_unit:"per_video_duration_tier"} : {}),
     }));
   } else if (Array.isArray(line.options?.modules)) {
     moduleCoverages = (line.options.modules as any[]).map((m) => ({
@@ -779,6 +790,8 @@ export async function getSamplingContext(db: DB, actor: Actor, rawQuery: unknown
   role(actor, "receiver", "warehouse_admin", "inspector", "reviewer", "support", "super_admin");
   const query = samplingContextQuerySchema.parse(rawQuery);
   const scoped = await resolveScopedWarehouses(db, actor);
+  const canReviewVideo=actor.roles.some(r=>r==="warehouse_admin" || r==="super_admin") &&
+    (await computeEffectiveStaffPermissions(db,actor)).permissions.includes("qc.exception_manage");
 
   let targetOrderIds: string[] = [];
   if (query.order_id) {
@@ -851,6 +864,20 @@ export async function getSamplingContext(db: DB, actor: Actor, rawQuery: unknown
             [ln.id],
           )
         ).rows;
+        if (canReviewVideo && ctx.moduleCoverages.some(m=>m.module_code==="M10")) {
+          const pending = plans.filter(plan => plan.status==="locked" && plan.warehouse_id &&
+            plan.warehouse_id===ctx.effectiveWarehouseId && plan.service_group_id===ctx.effectiveGroupId);
+          if (pending.length) {
+            const rows = (await db.query(`SELECT DISTINCT plan_version_id FROM sampling_plan_items
+              WHERE plan_version_id=ANY($1::uuid[]) AND org_id=$2 AND order_line_id=$3
+                AND selection_role IN ('selected_for_inspection','replacement_in') AND 'M10'=ANY(assigned_modules)`,
+              [pending.map(plan=>plan.id),ctx.order.org_id,ctx.line.id])).rows;
+            const gaps = await queuePaidScopeGaps(db,[{order_line_id:ctx.line.id,compiled_modules:["M10"]}]);
+            if (gaps.get(ctx.line.id)?.includes("M10")) {
+              for (const plan of pending) if (rows.some(row=>row.plan_version_id===plan.id)) plan.video_scope_pending=true;
+            }
+          }
+        }
         const skuSummaryMap = new Map<string, { sku_key: string; identified_ready: number; selected: number; uninspected: number }>();
         for (const it of ctx.allItems.filter((x) => x.identity_state === "identified")) {
           const entry = skuSummaryMap.get(it.sku_key) ?? {
@@ -1291,12 +1318,16 @@ export async function getSamplingPlanDetail(db: DB, actor: Actor, planId: string
       ).rows
     : [];
 
+  const pending = tasks.some(t=>t.state!=="VOID" && t.compiled_modules?.includes("M10")) &&
+    (await queuePaidScopeGaps(db,tasks)).get(plan.order_line_id)?.includes("M10");
+  const held = pending && tasks.find(t=>t.state!=="VOID" && t.compiled_modules?.includes("M10"));
   return {
     plan,
     items,
     replacements,
     compiled_batch: compiledBatch,
     tasks,
+    ...(held ? {paid_scope_hold:{module_code:"M10",task_id:held.id}} : {}),
   };
 }
 
@@ -1829,16 +1860,19 @@ export async function compileSamplingPlanBatch(
   rawInput: unknown,
 ) {
   role(actor, "receiver", "warehouse_admin", "super_admin");
-  const input = compileSamplingBatchSchema.parse(rawInput ?? {});
+  const command = compileSamplingBatchSchema.parse(rawInput ?? {});
+  const escalate = command.escalate_video_scope === true;
+  if (escalate) role(actor,"warehouse_admin","super_admin");
+  const input = escalate ? normalCompile.parse({}) : command;
 
   const plan = await one<Record<string, any>>(
     db,
-    `SELECT spv.*, o.state AS order_state, o.submission_snapshot,
+    `SELECT spv.*, o.state AS order_state, o.submission_snapshot, o.commercial_snapshot, o.commerce_cart_id, o.paid_at,
             ol.template_version_id, ol.options AS line_options, ol.attributes AS line_attributes,
             st.code AS service_type, c.slug AS category_code
      FROM sampling_plan_versions spv
-     JOIN orders o ON o.id = spv.order_id
-     JOIN order_lines ol ON ol.id = spv.order_line_id
+     JOIN orders o ON o.id = spv.order_id AND o.org_id=spv.org_id
+     JOIN order_lines ol ON ol.id = spv.order_line_id AND ol.order_id=o.id AND ol.org_id=o.org_id
      JOIN service_offers so ON so.id = ol.offer_id
      JOIN service_types st ON st.id = so.service_type_id
      JOIN categories c ON c.id = ol.category_id
@@ -1848,8 +1882,8 @@ export async function compileSamplingPlanBatch(
   const warehouseId = input.warehouse_id ?? plan.warehouse_id ?? null;
   await assertWarehouseAccess(db, actor, warehouseId);
 
-  // Idempotent replay when already compiled
-  if (plan.status === "compiled") {
+  // Escalation never compiles a batch, even if the original gap has since been resolved.
+  if (!escalate && plan.status === "compiled") {
     return getSamplingPlanDetail(db, actor, planId);
   }
   guard(
@@ -1979,11 +2013,40 @@ export async function compileSamplingPlanBatch(
     for (const mod of sit.assigned_modules ?? []) allModules.add(String(mod));
   }
   if (allModules.has("M10")) {
-    const itemIds = selectedPlanItems.filter(sit => sit.assigned_modules?.includes("M10")).map(sit => String(sit.warehouse_item_id));
-    const original = await one<Record<string,any>>(db,"SELECT commercial_snapshot FROM orders WHERE id=$1",[plan.order_id]);
-    const attrs = await applyPaidScope(db,plan.order_line_id,plan.line_attributes,original.commercial_snapshot);
-    await requireVideoTaskRoute(db, attrs, warehouseId, itemIds, plan.order_line_id);
+    const videoItems = selectedPlanItems.filter(sit => sit.assigned_modules?.includes("M10"));
+    const attrs = await applyPaidScope(db,plan.order_line_id,plan.line_attributes,plan.commercial_snapshot);
+    if (attrs.paid_scope_blocked?.includes("M10")) {
+      const sample=videoItems[0];
+      guard(videoItems.length===1 && plan.paid_at && plan.commerce_cart_id &&
+        ["awaiting_samples","queued","inspecting"].includes(plan.order_state) && plan.service_type==="inspection" &&
+        warehouseId && warehouseId===plan.warehouse_id && plan.service_group_id &&
+        plan.service_group_id===plan.line_attributes.service_group_id && plan.service_group_id===plan.line_options.service_group_id &&
+        sample.org_id===plan.org_id && sample.order_line_id===plan.order_line_id &&
+        sample.sku_key===deriveSkuKey(sample.actual_attributes,sample.declared_fields),
+        "PAID_SCOPE_EVIDENCE_REQUIRED","Check the original video order, warehouse and selected sample.",409);
+      const physical = await db.query(`SELECT 1 FROM warehouse_items w JOIN packages p ON p.id=w.package_id AND p.org_id=w.org_id
+          LEFT JOIN storage_locations sl ON sl.id=w.location_id
+          LEFT JOIN order_line_item_links a ON a.item_id=w.id AND a.unlinked_at IS NULL
+          LEFT JOIN expected_items e ON e.id=a.expected_item_id AND e.order_line_id=a.order_line_id
+        WHERE w.id=$1 AND w.org_id=$2 AND w.parent_item_id IS NULL AND w.sampling_plan_version_id=$3
+          AND w.sampling_disposition='selected_for_inspection' AND coalesce(sl.warehouse_id,p.warehouse_id)=$4
+          AND (p.warehouse_id IS NULL OR p.warehouse_id=$4)
+          AND (w.service_group_id IS NULL OR w.service_group_id=$5)
+          AND ((a.id=$6 AND a.order_line_id=$7 AND a.org_id=w.org_id AND a.expected_item_id=$8 AND e.in_scope)
+            OR (a.id IS NULL AND $6::uuid IS NULL AND w.service_group_id=$5))
+        FOR SHARE OF p`,[sample.warehouse_item_id,plan.org_id,planId,warehouseId,plan.service_group_id,
+          sample.assignment_id,plan.order_line_id,sample.expected_item_id]);
+      guard(physical.rowCount===1,"PAID_SCOPE_EVIDENCE_REQUIRED","Verify the original paid sample and warehouse.",409);
+      const review = await preflightArchivedVideo(db,actor,{
+        order_line_id:plan.order_line_id,org_id:plan.org_id,order_id:plan.order_id,service_group_id:plan.service_group_id,
+        attributes:plan.line_attributes,commercial_snapshot:plan.commercial_snapshot,paid_at:plan.paid_at,warehouse_id:warehouseId,
+      },planId,sample.warehouse_item_id,escalate);
+      if (review) return review;
+    } else if (!escalate) {
+      await requireVideoTaskRoute(db, attrs, warehouseId, videoItems.map(sit=>String(sit.warehouse_item_id)), plan.order_line_id);
+    }
   }
+  guard(!escalate,"PAID_SCOPE_REVIEW_CONFLICT","This plan does not need paid video scope recovery.",409);
   const hasMeasurement = [...allModules].some((m) => /measure|dimension|weight/i.test(m));
   const requiredDeviceRoles = hasMeasurement || allModules.has("M05") ? ["scanner", "camera", "scale"] : ["scanner", "camera"];
   const requiredSkillCode = `${plan.category_code}:${plan.service_type}`;

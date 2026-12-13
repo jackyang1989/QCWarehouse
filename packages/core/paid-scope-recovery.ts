@@ -1,12 +1,13 @@
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { DB } from "../db";
-import { audit, guard, hash, lock, one, role, type Actor } from "./common";
+import { audit, code as publicCode, guard, hash, lock, one, Problem, role, type Actor } from "./common";
 import { requireStaffMfa } from "./auth";
 import { requireStaffPermission } from "./rbac-admin";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { frozenModuleCoverage } from "./measurement-execution";
-import { commercialVideoSpecSchema } from "./commercial-video";
+import { commercialVideoSpecSchema, requireVideoTaskRoute } from "./commercial-video";
+import { inspectionWarehouseJoin } from "./inspection-queue";
 
 const modules = ["M02", "M10"] as const;
 type Module = typeof modules[number];
@@ -115,9 +116,14 @@ async function originForTask(db: DB, actor: Actor, taskId: string, writing: bool
 
 // Read only original, exactly linked sales and fulfilment records. Never accept point names,
 // clip instructions, prices, replacement template versions, or original document ids from the request.
-async function recoverable(db: DB, origin: Origin, code: Module): Promise<Data | null> {
+type SaleOrigin = Pick<Origin, "order_line_id"|"org_id"|"order_id"|"service_group_id"|"attributes"|"commercial_snapshot"|"paid_at"|"warehouse_id">;
+async function paidSale(db: DB, origin: SaleOrigin, code: Module) {
   const { rows } = await db.query<Data>(`SELECT c.id cart_id,c.frozen_quote_snapshot quote,iq.id quote_id,
       g.id group_id,g.quoted_total_cents,mc.pricing_snapshot,mc.coverage_qty,mc.subtotal_cents,
+      g.pricing_book_version_id,ci.snapshot->>'book_version_id' charge_book_id,mc.unit_cents,mc.overlap_mode,
+      g.service_type,pt.code catalog_code,pt.group_code product_group,
+      book.effective_snapshot->'module_rates'->'M10' video_rate,
+      scoped.id linked_receivable,scoped.frozen_snapshot original_scope,
       p.id payment_id,p.amount_cents,pa.id allocation_id,pa.allocated_cents,ci.id charge_id,
       v.effective_snapshot->'points' archived_points,v.content_hash template_hash,
       pq.id pricing_quote_id,pq.compiled_task_plan->'measurement_execution' quoted_measurement
@@ -132,6 +138,10 @@ async function recoverable(db: DB, origin: Origin, code: Module): Promise<Data |
       AND p.amount_cents=ci.amount_cents AND p.currency=ci.currency
     JOIN inspection_quotes iq ON iq.id=ci.inspection_quote_id AND iq.order_id=o.id AND iq.accepted_at IS NOT NULL
       AND iq.amount_cents=ci.amount_cents AND iq.currency=ci.currency AND iq.id::text=o.submission_snapshot->>'quote_id'
+    LEFT JOIN pricing_book_versions book ON $4='M10' AND book.id=g.pricing_book_version_id
+    LEFT JOIN catalog_product_types pt ON $4='M10' AND pt.id=g.catalog_product_type_id
+    LEFT JOIN commerce_quote_receivable_links scoped ON $4='M10' AND scoped.charge_item_id=ci.id AND scoped.status='paid'
+      AND scoped.org_id=o.org_id AND scoped.cart_id=c.id AND scoped.order_id=o.id
     LEFT JOIN measurement_template_versions v ON v.id::text=mc.pricing_snapshot->>'measurement_template_version_id'
     LEFT JOIN pricing_quotes pq ON pq.id::text=mc.pricing_snapshot->>'pricing_quote_id' AND pq.org_id=o.org_id
       AND pq.book_version_id=g.pricing_book_version_id AND pq.currency=o.currency AND NOT pq.manual_quote_required
@@ -159,7 +169,21 @@ async function recoverable(db: DB, origin: Origin, code: Module): Promise<Data |
   const billed = ordered.line_items.filter((item: Data) => item.module_code === code);
   if (billed.reduce((sum: number,item: Data) => sum + item.amount_cents,0) !== src.subtotal_cents ||
       !billed.some((item: Data) => item.option_code === cov.option_code && item.quantity === cov.coverage_qty)) return null;
+  return { src, order, cart, ordered, quoted, pricing, cov, billed };
+}
+
+function recoverableScope(origin: SaleOrigin, code: Module, sale: NonNullable<Awaited<ReturnType<typeof paidSale>>>): Data | null {
+  const { src, order, cart, ordered, quoted, pricing, cov } = sale;
   const scopes = [origin.attributes[field(code)], ordered[field(code)], quoted[field(code)]];
+  if (code === "M10" && src.linked_receivable) {
+    const linked = groupOf(src.original_scope, src.group_id);
+    if (!linked || !isDeepStrictEqual(linked.line_items,ordered.line_items) ||
+        src.original_scope.book_version_id !== order?.book_version_id ||
+        src.original_scope.cart_id !== src.cart_id || src.original_scope.total_cents !== src.amount_cents) return null;
+    // Another signed record may contradict a reconstruction, but never makes it sufficient by itself.
+    if (linked.commercial_videos && !scopes.some(s => complete(code,s,cov))) return null;
+    scopes.push(linked.commercial_videos);
+  }
   if (code === "M02" && pricing.pricing_quote_id) {
     if (!src.pricing_quote_id || !src.quoted_measurement) return null;
     scopes.push(src.quoted_measurement);
@@ -188,6 +212,87 @@ async function recoverable(db: DB, origin: Origin, code: Module): Promise<Data |
     paid_cents:src.amount_cents, allocated_cents:src.allocated_cents, module_cents:src.subtotal_cents, currency:"USD",
     paid_at:origin.paid_at, template_hash:src.template_hash, order_hash:digest(order), quote_hash:digest(cart),
     line_hash:digest(origin.attributes), coverage_hash:digest(pricing) };
+}
+
+async function recoverable(db: DB, origin: Origin, code: Module) {
+  const sale = await paidSale(db,origin,code);
+  return sale && recoverableScope(origin,code,sale);
+}
+
+// A paid line may have lost its per-clip instructions before it ever had a
+// compiled task. A recovered candidate can qualify the ORIGINAL station only.
+// It is not an approval, is never persisted here and cannot reach the operator.
+async function checkArchivedVideoRoute(db:DB, origin:SaleOrigin, itemId:string) {
+  const sale = await paidSale(db,origin,"M10");
+  guard(sale && missing(origin.attributes,origin.commercial_snapshot,"M10") && origin.warehouse_id,
+    "PAID_SCOPE_EVIDENCE_REQUIRED",evidenceProblem,409);
+  const { src, order, ordered, quoted, cov, billed } = sale;
+  guard(src.service_type === "inspection" && src.catalog_code && src.catalog_code === ordered.catalog_code &&
+    src.catalog_code === quoted.catalog_code && ordered.service_type === "inspection" && quoted.service_type === "inspection" &&
+    src.pricing_book_version_id === order?.book_version_id && src.charge_book_id === src.pricing_book_version_id &&
+    src.overlap_mode === "allow_overlap" && cov.overlap_mode === src.overlap_mode && cov.unit_cents === src.unit_cents &&
+    src.unit_cents > 0 && src.unit_cents * src.coverage_qty === src.subtotal_cents && billed.length === 1 &&
+    billed[0].billing_unit === "per_video_duration_tier" && billed[0].unit_cents === src.unit_cents &&
+    origin.attributes.module_coverages.filter((entry:Data)=>entry?.module_code==="M10").length === 1,
+    "PAID_SCOPE_EVIDENCE_REQUIRED", evidenceProblem,409);
+  const verified = recoverableScope(origin,"M10",sale);
+  const tier = src.video_rate?.options?.[cov.option_code]?.video_spec;
+  const route = verified?.scope[0]?.route;
+  if (!verified || !route || !tier || route.product_group !== src.product_group ||
+      verified.scope.some(({code: _code, demonstration: _note, route: r, ...spec}:Data) =>
+        !isDeepStrictEqual(spec,tier) || !isDeepStrictEqual(r,route))) return "scope_unverified";
+  const sameRoute = await db.query(`SELECT 1 FROM warehouses wh JOIN warehouse_addresses a
+      ON a.id=wh.legacy_warehouse_address_id AND (a.warehouse_id IS NULL OR a.warehouse_id=wh.id)
+    WHERE wh.id=$1 AND a.id=$2 FOR SHARE OF wh,a`,[origin.warehouse_id,route.warehouse_address_id]);
+  if (!sameRoute.rowCount) return "scope_unverified";
+  try {
+    await requireVideoTaskRoute(db,{commercial_videos:verified.scope},origin.warehouse_id,[itemId],origin.order_line_id);
+  } catch (error) {
+    if (error instanceof Problem && error.code === "COMMERCIAL_VIDEO_STATION_REQUIRED") return "station_unavailable";
+    throw error;
+  }
+  return null;
+}
+
+// The caller holds the original plan and order locks. A resolved case still
+// belongs to that plan; reopening or transferring it is a support decision.
+export async function preflightArchivedVideo(db:DB,actor:Actor,origin:SaleOrigin,planId:string,itemId:string,escalate:boolean) {
+  if (escalate) {
+    role(actor,"warehouse_admin","super_admin");
+    await requireStaffPermission(db,actor,"qc.exception_manage");
+  }
+  guard(origin.warehouse_id,"WAREHOUSE_SCOPE_DENIED","A verified warehouse is required for this review.",403);
+  await assertWarehouseAccess(db,actor,origin.warehouse_id);
+  const reason = await checkArchivedVideoRoute(db,origin,itemId);
+  if (!escalate) {
+    guard(reason !== "scope_unverified","PAID_SCOPE_EVIDENCE_REQUIRED",evidenceProblem,409);
+    guard(reason !== "station_unavailable","COMMERCIAL_VIDEO_STATION_REQUIRED",
+      "Restore a qualified camera and station for this paid video tier before compiling the work.",409);
+    return;
+  }
+  guard(reason,"PAID_SCOPE_REVIEW_CONFLICT",reviewProblem,409);
+  const previous = (await db.query<{ticket_no:string;state:string;reason:string}>(`SELECT t.public_no ticket_no,t.state,
+      t.details->>'video_scope_reason' reason FROM tickets t
+     WHERE t.org_id=$1 AND t.order_id=$2 AND t.details->>'video_scope_plan_id'=$3
+       AND t.details->>'video_scope_line_id'=$4 AND t.details->>'video_scope_warehouse_id'=$5
+     ORDER BY t.created_at,t.id LIMIT 1 FOR UPDATE`,
+    [origin.org_id,origin.order_id,planId,origin.order_line_id,origin.warehouse_id])).rows[0];
+  const review = {plan_id:planId,module_code:"M10"};
+  if (previous) return {paid_scope_review:{...review,...previous,reused:true}};
+  const ticket = await one<{id:string;ticket_no:string;state:string}>(db,`INSERT INTO tickets
+      (id,public_no,org_id,order_id,category,subject,state,details,next_action_at,source_channel,taxonomy_code,support_team,warehouse_id)
+      VALUES(gen_random_uuid(),$1,$2,$3,'measurement_dispute','Review original video request','waiting_internal',$4,
+        now()+interval '24 hours','staff_portal','inspection_retest','qc_qa',$5)
+      RETURNING id,public_no ticket_no,state`,
+    [publicCode("WEX-",8),origin.org_id,origin.order_id,{video_scope_plan_id:planId,video_scope_line_id:origin.order_line_id,
+      video_scope_warehouse_id:origin.warehouse_id,video_scope_reason:reason},origin.warehouse_id]);
+  await db.query(`INSERT INTO ticket_events(id,ticket_id,actor_type,actor_id,kind,visibility,source_channel,body,media_ids)
+      VALUES(gen_random_uuid(),$1,'staff',$2,'internal_note','internal','staff_portal',$3,ARRAY[]::uuid[])`,
+    [ticket.id,actor.id,"M10 · "+planId+" · "+(reason==="scope_unverified" ?
+      "核查原已付录像逐段凭证及收货仓，不可按现行模板替代。" : "核查原收货仓获批录像工位资质，不可替换承诺仓。")]);
+  await audit(db,actor,"paid_video_scope_escalated","sampling_plan_versions",planId,
+    {ticket_id:ticket.id,order_line_id:origin.order_line_id,reason});
+  return {paid_scope_review:{...review,reason,ticket_no:ticket.ticket_no,state:ticket.state,reused:false}};
 }
 
 async function history(db: DB, lineId: string, code: Module) {
@@ -294,7 +399,14 @@ export async function getPaidScopeRecovery(db: DB, actor: Actor, taskId: string)
     const evidence = latest?.action === "propose" || latest?.action === "approve" ? latest.evidence : candidate;
     const current = candidate && evidence && digest(candidate) === digest(evidence);
     const allowed = rights(actor,origin,latest);
+    const source = latest && ["propose","approve"].includes(latest.action) && latest.task_id !== taskId &&
+      origin.warehouse_id && latest.warehouse_id === origin.warehouse_id &&
+      (await db.query(`SELECT 1 FROM inspection_tasks t ${inspectionWarehouseJoin()}
+         WHERE t.id=$1 AND t.order_line_id=$2 AND t.state<>'VOID' AND $3=ANY(t.compiled_modules)
+           AND NOT task_scope.conflicting AND task_scope.warehouse_id=$4`,
+        [latest.task_id,origin.order_line_id,code,origin.warehouse_id])).rowCount;
     items.push({
+      ...(source ? {source_task_id:latest.task_id} : {}),
       module_code: code, status: active ? "approved" : latest?.action === "propose" ? "pending" : candidate ? "recoverable" : "unverified",
       evidence, previous_id: latest?.id ?? null, expected_hash: digest(evidence ?? {}),
       allowed: { ...allowed, propose: allowed.propose && !!current, approve: allowed.approve && !!current },
