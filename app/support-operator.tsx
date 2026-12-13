@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import {inquiryHref} from "./inquiry-reference";
 import {useState} from "react";
 import {useLocale} from "./locale-context";
 import {Action, ErrorBlock, Field, Form, Panel, Select, Table, Tag, checked, request, text, useLoad, useWorkspaceStamp, type Row} from "./ui";
@@ -223,6 +224,7 @@ function Governance({data:d,l,refresh}:{data:Row;l:Language;refresh:()=>void}) {
 function CustomerContext({data,l}:{data:Row;l:Language}) {
   const stamp=useWorkspaceStamp();
   const ctx=data.customer_360;
+  const inquiryLink=data.inquiry && inquiryHref(data.public_no,data.id);
   return <Panel title={l("客户与关联业务","Customer and related work")}>
     {data.customer?.user_id ? <Link href={"/admin/customers/"+data.customer.user_id}>
       {data.customer.receiving_code} · {data.customer.display_name||data.customer.email}</Link> :
@@ -240,7 +242,8 @@ function CustomerContext({data,l}:{data:Row;l:Language}) {
     {data.source?.statement_no && <p>{l("关联账单","Linked bill")} · {data.source.statement_no}</p>}
     {data.incident?.id && <p><Link href={"/admin/incidents/"+data.incident.id}>{l("库存事故","Incident")} · {data.incident.item_code}</Link> · {data.incident.status}</p>}
     {data.order_instruction && <p><Link href="/admin/instructions">{l("追加指令与授权","Additional instructions")} · {data.linked_instruction?.public_no}</Link> {data.linked_instruction?.status}</p>}
-    {data.inquiry && <p><Link href="/admin/inquiries">{l("咨询与报价","Inquiries and quotes")}</Link></p>}
+    {data.inquiry && <p>{inquiryLink ? <Link href={inquiryLink}>{l("咨询与报价","Inquiries and quotes")}</Link>
+      : l("无法确认关联咨询。","The linked inquiry could not be verified.")}</p>}
     {ctx && <>
       {ctx.whatsapp && <p>WhatsApp · {ctx.whatsapp.masked_phone} ({ctx.whatsapp.verification_status} / {ctx.whatsapp.consent_status})</p>}
       <p>{l("在库实物","In custody")} · {ctx.active_items_count}</p>

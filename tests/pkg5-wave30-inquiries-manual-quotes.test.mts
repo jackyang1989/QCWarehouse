@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { inquiryHref, inquirySource, linkedInquiry, sameInquiry } from "../app/inquiry-reference";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
 
 const target = process.env.TEST_DATABASE_URL;
@@ -19,13 +22,15 @@ assert.notEqual(
 
 process.env.DATABASE_URL = target;
 process.env.QCW_DEMO = "1";
-process.env.NODE_ENV = "test";
+Object.assign(process.env, { NODE_ENV: "test" });
 const appOrigin = new URL(process.env.APP_URL ?? "http://localhost:3000").origin;
 
 const { handle } = await import("../packages/core/http");
 const { pool } = await import("../packages/db");
 const { canOpenStaffPage, resolvePortalRoute, staffTabs } = await import("../packages/core/portal-routes");
 const { default: robots } = await import("../app/robots");
+const { ReadOnlyQuoteTerms } = await import("../app/admin-inquiries");
+const { LocaleContext } = await import("../app/locale-context");
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -258,6 +263,27 @@ test("2. PAGE-M49 RBAC, structured manual quote lifecycle, non-author SoD + MFA 
   const { body: adminDetail } = await admin.fetch(`/staff/admin/inquiries/${targetInquiry.id}`);
   assert.equal(adminDetail.inquiry.contact_email, "buyer.custom@example.com");
 
+  // A case link must resolve by both identifiers, not a similar subject, contact or first result.
+  const { body: sourceCase } = await admin.fetch(`/staff/support/tickets/${targetInquiry.ticket_id}`);
+  assert(sourceCase.inquiry);
+  const href = inquiryHref(sourceCase.public_no, sourceCase.id);
+  assert(href);
+  const params = new URL(href, appOrigin).searchParams;
+  const source = inquirySource(params);
+  assert(source);
+  const { body: hits } = await admin.fetch("/staff/admin/inquiries?q=" + source.ticket_public_no);
+  const row = linkedInquiry(hits.inquiries, source);
+  assert(row && sameInquiry(row, adminDetail.inquiry));
+  const unrelated = { ...row, ticket_id: randomUUID(), ticket_public_no: "C-OTHER", id: randomUUID(), public_no: "INQ-OTHER", subject: source.ticket_public_no };
+  assert.equal(linkedInquiry([unrelated, row], source), row);
+  assert.equal(linkedInquiry([unrelated], source), null);
+  assert.equal(linkedInquiry([row, { ...row }], source), null);
+  assert.equal(linkedInquiry([row], { ...source, ticket_id: randomUUID() }), null);
+  assert.equal(sameInquiry(row, { ...row, id: randomUUID() }), false);
+  assert.equal(inquirySource(new URLSearchParams("ticket=C-12345")), false);
+  params.append("ticket", source.ticket_public_no);
+  assert.equal(inquirySource(params), false);
+
   const futureValidUntil = new Date(Date.now() + 7 * 86_400_000).toISOString();
 
   // Reject XSS, bad line math, and past valid_until with 422
@@ -382,6 +408,21 @@ test("2. PAGE-M49 RBAC, structured manual quote lifecycle, non-author SoD + MFA 
     200,
   );
   assert.equal(q1Sub.quote.status, "in_review");
+  const { body: review } = await reviewer.fetch(`/staff/admin/inquiries/${targetInquiry.id}`);
+  const submitted = review.quotes.find((q: { id: string }) => q.id === q1Draft.quote.id);
+  assert.equal(submitted.revision, q1Sub.quote.revision);
+  function renderTerms(quote: Parameters<typeof ReadOnlyQuoteTerms>[0]["quote"], locale: "en-US" | "zh-CN") {
+    return renderToStaticMarkup(createElement(LocaleContext.Provider, {
+      value: { locale, saving: false, switchLocale: async () => {} },
+    }, createElement(ReadOnlyQuoteTerms, { quote })));
+  }
+  const originalTerms = renderTerms(submitted, "en-US");
+  for (const text of ["Quantity: 150", "Unit price: $22.00 USD", "Line total: $3300.00 USD", "Discount: $100.00 USD",
+    "Total: $3200.00 USD", "Turnaround (business days): 5", "羽绒服逐件检验（150 件）", "Piece-by-Piece Down Jacket Inspection",
+    submitted.scope_summary_en, submitted.scope_summary_zh, submitted.exclusions_en, submitted.exclusions_zh,
+    submitted.terms_conditions_en, submitted.terms_conditions_zh]) assert(originalTerms.includes(text), text);
+  assert.doesNotMatch(originalTerms, /SECRET_INTERNAL_BENCH_COST|<input|<button|<textarea/);
+  assert.match(renderTerms(submitted, "zh-CN"), /交期（工作日）: 5/);
 
   // Non-author SoD: admin cannot self-approve & send (403)
   await admin.fetch(
@@ -410,6 +451,10 @@ test("2. PAGE-M49 RBAC, structured manual quote lifecycle, non-author SoD + MFA 
   assert(q1Sent.guest_view_token && q1Sent.guest_view_token.length >= 32);
   assert(q1Sent.guest_view_path.startsWith("/quotes/manual/"));
   assert(q1Sent.version_snapshot.snapshot_hash);
+  const { body: issued } = await reviewer.fetch(`/staff/admin/inquiries/${targetInquiry.id}`);
+  const version = issued.versions.find((v: {id: string}) => v.id === q1Sent.version_snapshot.id);
+  assert.equal(version.snapshot_hash, q1Sent.version_snapshot.snapshot_hash);
+  assert.equal(renderTerms(version.snapshot, "en-US"), originalTerms);
 
   // DB Immutability Trigger: UPDATE or DELETE on structured_manual_quote_versions MUST fail!
   await assert.rejects(
