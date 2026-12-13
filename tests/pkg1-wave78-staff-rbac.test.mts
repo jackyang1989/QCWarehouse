@@ -891,6 +891,7 @@ test("T78-5: real direct inspection start blocks departure until dispatch regist
         values ($1,$2,$3,$4,$5,now())`,[assignment,org,line,expected,item]);
       await db.query(`insert into inspection_tasks(id,order_line_id,assignment_id,template_version_id,state,assignee_id)
         values ($1,$2,$3,$4,$5,$6)`,[taskId,line,assignment,tpl,i?"SUBMITTED":"READY",i?id:null]);
+      if (!i) await db.query("update inspection_tasks set priority=42 where id=$1",[taskId]);
     }
   });
   await delegate.loginOtp(email);
@@ -901,17 +902,20 @@ test("T78-5: real direct inspection start blocks departure until dispatch regist
   const active=await admin.fetch(path);
   assert.equal(active.open_work.length,0);
   assert.deepEqual(active.unlinked_inspections,[{id:task,state:"IN_PROGRESS",warehouse_id:site,
-    name_zh:"质检仓",name_en:"QC",warehouse_code:"WH78-QC"}]);
+    name_zh:"质检仓",name_en:"QC",warehouse_code:"WH78-QC",priority:42,required_skill_code:null}]);
   assert.equal((await admin.fetch(exit,{reason},"POST",409)).error.code,"INSPECTION_HANDOVER_REQUIRED");
   await departing.fetch("/staff/me/effective-permissions");
   await admin.fetch("/staff/users/"+id+"/roles",{roles:[],reason:"Access removed with ongoing work"});
   assert.equal((await admin.fetch(exit,{reason,handover_items:[{
     entity_type:"inspection_task",entity_id:task,to_user_id:successor,
   }]},"POST",409)).error.code,"INSPECTION_HANDOVER_REQUIRED");
+  const source=active.unlinked_inspections[0];
   const wi=(await admin.fetch("/staff/dispatch/work-items",{
-    warehouse_id:site,task_domain:"inspection",source_entity_id:task,inspection_task_id:task,required_role:"inspector",
+    warehouse_id:source.warehouse_id,task_domain:"inspection",source_entity_id:source.id,inspection_task_id:source.id,
+    required_role:"inspector",priority:source.priority,
   },"POST",201)).work_item;
   assert.equal(wi.current_assignee_id,id);
+  assert.equal(wi.priority,42);
   const bound=await admin.fetch(path);
   assert.deepEqual(bound.unlinked_inspections,[]);
   assert.deepEqual(bound.open_work.map((w:{id:string})=>w.id),[wi.id]);
