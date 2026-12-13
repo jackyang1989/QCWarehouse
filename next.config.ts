@@ -5,6 +5,14 @@ import { execFileSync } from "node:child_process";
 
 const config:NextConfig={
   devIndicators:false,
+  // The report API reads these subset sources via fs, not module imports.
+  outputFileTracingIncludes: {
+    "/api/v1/**": [
+      "./node_modules/@reogrid/font-sc/NotoSansSC-Regular.ttf",
+      "./node_modules/@reogrid/font-sc/NotoSansSC-Bold.ttf",
+      "./node_modules/next/dist/compiled/@vercel/og/Geist-Regular.ttf",
+    ],
+  },
   logging:{incomingRequests:{ignore:[
     /^\/r\//,
     /^\/pay\//,

@@ -1,3 +1,24 @@
+import { existsSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+
+const files = {
+  regular: "NotoSansSC-Regular.ttf",
+  bold: "NotoSansSC-Bold.ttf",
+  latin: "dist/compiled/@vercel/og/Geist-Regular.ttf",
+} as const;
+
+// These are runtime assets, not JavaScript modules. The API's file trace
+// includes the three files at exactly these paths under its deployment root.
+// Workers invoked from a different cwd can resolve the package, never the TTF.
+export function readReportFont(face: keyof typeof files): Buffer {
+  const installed = path.join(process.cwd(), "node_modules", face === "latin" ? "next" : "@reogrid/font-sc", files[face]);
+  if (existsSync(installed)) return wordAlignReportFont(readFileSync(installed));
+  const local = createRequire(import.meta.url);
+  const manifest = face === "latin" ? local.resolve("next/package.json") : local.resolve("@reogrid/font-sc/package.json");
+  return wordAlignReportFont(readFileSync(path.join(path.dirname(manifest), files[face])));
+}
+
 // Fontkit compacts a small subset's loca offsets into *two-byte units*.
 // Noto Sans SC's long loca table permits odd offsets. Rounding those down
 // silently replaces valid outlines with blank glyphs in PDFium and Quartz.

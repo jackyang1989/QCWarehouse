@@ -1,11 +1,10 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import fontkit from "@pdf-lib/fontkit";
 import { PDFDocument, PDFString, PDFHexString, PDFName, rgb, beginText, endText, setFillingColor, setFontAndSize, setTextMatrix, showText, type PDFFont, type PDFPage } from "pdf-lib";
 import sharp from "sharp";
-import { wordAlignReportFont } from "./report-font";
+import { readReportFont } from "./report-font";
 import { BRAND_ASSETS } from "./brand";
 import { reportMediaSource } from "./report-evidence";
 import { validateAndSanitizeSvg } from "./svg-sanitizer";
@@ -41,19 +40,11 @@ import { getRuntimeObjectStorageProvider, resolveObjectStorageProviderForRead } 
 
 export const REPORT_RENDERER_VERSION = "qcw-a4-same-source/1.2.1";
 
-const nodeRequire = createRequire(import.meta.url);
 let cachedCjkFontBytes: { regular: Buffer; bold: Buffer } | null = null;
 
 function loadCjkFontBytes(): { regular: Buffer; bold: Buffer } {
   if (!cachedCjkFontBytes) {
-    const cwdDir = path.join(process.cwd(), "node_modules", "@reogrid", "font-sc");
-    const fontDir = existsSync(path.join(cwdDir, "NotoSansSC-Regular.ttf"))
-      ? cwdDir
-      : path.dirname(nodeRequire.resolve("@reogrid/font-sc/package.json"));
-    cachedCjkFontBytes = {
-      regular: wordAlignReportFont(readFileSync(path.join(fontDir, "NotoSansSC-Regular.ttf"))),
-      bold: wordAlignReportFont(readFileSync(path.join(fontDir, "NotoSansSC-Bold.ttf"))),
-    };
+    cachedCjkFontBytes = { regular: readReportFont("regular"), bold: readReportFont("bold") };
   }
   return cachedCjkFontBytes;
 }
@@ -1689,10 +1680,7 @@ export async function renderReportPdf(
   for (const ch of JSON.stringify(doc)) {
     const cp = ch.codePointAt(0)!;
     if (cp < 128 || regularCodepoints.has(cp) && boldCodepoints.has(cp)) continue;
-    const local = path.join(process.cwd(), "node_modules/next/dist/compiled/@vercel/og/Geist-Regular.ttf");
-    const bytes = wordAlignReportFont(readFileSync(existsSync(local) ? local :
-      nodeRequire.resolve("next/dist/compiled/@vercel/og/Geist-Regular.ttf")));
-    fallback = await pdf.embedFont(bytes, { subset: true });
+    fallback = await pdf.embedFont(readReportFont("latin"), { subset: true });
     break;
   }
   const fallbackCodepoints = new Set(fallback?.getCharacterSet());

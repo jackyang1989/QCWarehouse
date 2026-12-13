@@ -7,8 +7,7 @@ import path from "node:path";
 import { conditionMatches } from "./template-conditions";
 import { PDFDocument, PDFHexString, PDFName, rgb, type PDFFont, type PDFPage } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
-import { createRequire } from "node:module";
-import { wordAlignReportFont } from "./report-font";
+import { readReportFont } from "./report-font";
 import sharp from "sharp";
 import { BRAND_ASSETS, BRAND_NAME, BRAND_UPPERCASE } from "./brand";
 import { z } from "zod";
@@ -2313,13 +2312,11 @@ async function renderPDF(db:Pick<DB,"query">,org:string,snapshot:Snapshot,versio
   doc.registerFontkit(fontkit);
   // The archived order contract is independent of the language-variant
   // renderer. Both use the same bundled OFL faces and TrueType alignment.
-  const local = createRequire(import.meta.url);
-  const embed = (filename: string) => doc.embedFont(wordAlignReportFont(fs.readFileSync(filename)), { subset: true });
-  const font = await embed(local.resolve("@reogrid/font-sc/NotoSansSC-Regular.ttf"));
-  const bold = await embed(local.resolve("@reogrid/font-sc/NotoSansSC-Bold.ttf"));
+  const font = await doc.embedFont(readReportFont("regular"), { subset: true });
+  const bold = await doc.embedFont(readReportFont("bold"), { subset: true });
   const normalSet = new Set(font.getCharacterSet()), boldSet = new Set(bold.getCharacterSet());
   const needsLatin = /[\u0080-\u024f\u2000-\u214f]/u.test(JSON.stringify([snapshot,amendReason]));
-  const latin = needsLatin ? await embed(local.resolve("next/dist/compiled/@vercel/og/Geist-Regular.ttf")) : null;
+  const latin = needsLatin ? await doc.embedFont(readReportFont("latin"), { subset: true }) : null;
   const latinSet = new Set(latin?.getCharacterSet());
   const face = (ch: string, strong: boolean) => {
     const cp = ch.codePointAt(0)!;
