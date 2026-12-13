@@ -1177,3 +1177,111 @@ for i,page in enumerate(doc):
     }
   }
 });
+
+test("T54-8: RP-04 item assignments, findings, long notes and embedded section destinations share the frozen source", async () => {
+  const { getDefaultReportTemplateSpecs } = await import("../packages/core/report-templates");
+  const { buildCanonicalRenderDocument, renderReportHtml, renderReportPdf } = await import("../packages/core/report-renderer");
+  const template = {
+    ...getDefaultReportTemplateSpecs().find(s => s.template_kind === "product_inspection")!,
+    version_id: randomUUID(), version_no: 1, semantic_version: "rp04-test", config_hash: sha256("rp04-test"),
+  };
+  const tasks = Array.from({length:100}, (_, i) => ({
+    id: "task-" + i, item_code: "UNIT-" + String(i+1).padStart(3, "0"),
+    compiled_modules: i === 0 ? ["measurements","visual"] : ["measurements"],
+    declared_variant: { sku_code: i % 2 ? "NAVY-XL" : "GREY-S", size: i % 2 ? "XL" : "S" },
+  }));
+  for (const locale of ["zh-CN", "en-US"] as const) {
+    const zh = locale === "zh-CN";
+    const note = "START49 Ø ±0.5 cm, 3 × 4, 20°. " + (zh
+      ? "这件样品的原始照片与读数均已核对。".repeat(20)
+      : "Keep the photograph and measurement together for this garment. ".repeat(15)) + " END49";
+    const inspection_results = tasks.map((t,i) => ({
+      id:"r"+i, task_id:t.id, item_key: i === 1 ? "shoulder_width" : "chest_width",
+      component:"measurement", status:"RECORDED", unit:"cm", typed_value:i === 1 ? 45 : i < 40 ? 56 : 54,
+      tolerance: i === 1 ? null : { customer_supplied:true, target:54, plus:1, minus:1,
+        deviation:i < 40 ? 2 : 0, within_customer_tolerance:i >= 40 },
+      reason:i === 48 ? note : null,
+    }));
+    const facts = {
+      report_kind:"product_inspection", business_report_code:"RP-04-TEST",
+      scope:{ order_public_no:"BATCH-TEST" },
+      sampling_disclosure:{ selected_for_inspection_qty:100, arrived_physical_qty:105, declared_qty:105,
+        uninspected_custody_only_qty:5, inspected_item_codes:tasks.map(t => t.item_code) },
+      tasks, inspection_results,
+      defects:[{ defect_no:"D01", inspection_task_id:tasks[0].id, quantity:2, title_en:"Seam width", title_zh:"缝宽" }],
+    };
+    const render = (input: typeof facts | Record<string, unknown>) => buildCanonicalRenderDocument({
+      template, locale, facts:input, factVersionId:null, factVersion:1, factHash:sha256(JSON.stringify(input)),
+    });
+    const { document, source_document_hash } = render(facts);
+    const html = renderReportHtml(document, source_document_hash).html;
+    assert(html.includes(source_document_hash));
+    assert.equal(document.measurements.length, 100);
+    assert.equal(document.tolerance_stats.evaluated_count, 99);
+    const summary = html.split('<section data-section="summary">')[1].split("</section>")[0];
+    const results = html.split('<section data-section="item_measurements">')[1].split("</section>")[0];
+    const visual = html.split('<section data-section="visual_workmanship">')[1].split("</section>")[0];
+    assert.equal(summary.match(/<td>UNIT-\d{3}<\/td>/g)?.length, 100);
+    assert.equal(results.match(/<td>UNIT-\d{3}<\/td>/g)?.length, 100);
+    assert(results.includes('<tr class="measurement-note"><td colspan="6"><strong>UNIT-049'));
+    assert(results.includes(note));
+    assert(!visual.includes("UNIT-"));
+    assert(visual.includes(zh ? "本节无逐件外观检查记录" : "No item-level visual check results"));
+    const withCheck = render({ ...facts, inspection_results:[...inspection_results,
+      { id:"check", task_id:tasks[0].id, component:"visual", item_key:"appearance", status:"RECORDED", typed_value:"OBSERVED" }] });
+    const one = renderReportHtml(withCheck.document, withCheck.source_document_hash).html
+      .split('<section data-section="visual_workmanship">')[1].split("</section>")[0];
+    assert(one.includes("UNIT-001") && one.includes("OBSERVED") && !one.includes("UNIT-002"));
+
+    const photos = render({ ...facts,
+      evidence_index: [0,1,2].map(i => ({ evidence_id:"photo-" + i, media_kind:"photo",
+        evidence_purpose:"inspection_measurement", task_id:tasks[i].id,
+        capture_key:i === 1 ? "shoulder_width" : "task-capture", original_sha256:sha256("photo" + i) })),
+      inspection_results: [...inspection_results,
+        { ...inspection_results[2], id:"r-extra", item_key:"body_length", typed_value:67, tolerance:null }],
+    });
+    const captions = renderReportHtml(photos.document, photos.source_document_hash).html
+      .split("<figcaption><strong>").slice(1).map(s => s.split("</strong>")[0]);
+    const unlinked = zh ? "照片未绑定测点" : "Point not linked";
+    assert(captions[0].includes(unlinked) && captions[0].includes(zh ? "同件记录：胸宽: 56 cm" : "Item record: Chest width: 56 cm"));
+    assert(!captions[1].includes(unlinked) && captions[1].includes(zh ? "肩宽: 45 cm" : "Shoulder width: 45 cm"));
+    assert(captions[2].includes(unlinked) && !captions[2].includes(" cm"));
+    const { bytes } = await renderReportPdf(document, source_document_hash);
+    const texts: string[] = JSON.parse(await inspectPdf(bytes, `
+import sys, io, json
+from pypdf import PdfReader
+r = PdfReader(io.BytesIO(sys.stdin.buffer.read()))
+assert len(r.outline) == int(sys.argv[1])
+links = []
+for page in r.pages:
+    for ref in page.get("/Annots", []):
+        link = ref.get_object()
+        if "/Dest" in link:
+            links.append(link["/Dest"])
+    for ref in page["/Resources"]["/Font"].values():
+        font = ref.get_object()
+        assert font["/ToUnicode"].get_data()
+        desc = font["/DescendantFonts"][0].get_object()["/FontDescriptor"]
+        assert 0 < len(desc["/FontFile2"].get_data()) < 500000
+assert len(links) == len(r.outline)
+for link, bookmark in zip(links, r.outline):
+    assert link[1] == "/XYZ" and link[3] == bookmark.top
+    assert link[0] == r.pages[r.get_destination_page_number(bookmark)].indirect_reference
+print(json.dumps([p.extract_text() for p in r.pages]))
+`, String(document.sections.length)));
+    const first = texts[0];
+    for (const label of zh
+      ? ["超差测量点：39","适用客户公差：99","D01 · UNIT-001 · 缝宽","涉及实物：1","本次实检：100","在库未检：5"]
+      : ["Points outside tolerance: 39","customer tolerances: 99","D01 · UNIT-001 · Seam width","Affected samples: 1","Inspected: 100","Uninspected Custody: 5"]) {
+      assert(first.includes(label) && summary.includes(label), label);
+    }
+    const assignmentPages = texts.filter(page => /UNIT-\d{3} (NAVY-XL|GREY-S)/.test(page));
+    assert(assignmentPages.length >= 3);
+    for (const page of assignmentPages) assert(page.includes(zh ? "加项分配" : "Assigned add-ons"));
+    const text = texts.join("\n");
+    assert(text.includes("START49 Ø ±0.5 cm, 3 × 4, 20°.") && text.includes("END49"));
+    if (!zh) assert.equal(text.match(/\bphotograph\b/g)?.length, 15);
+    assert(!text.includes("UNIT-002 · Visual"));
+    assert.equal(source_document_hash, render(facts).source_document_hash);
+  }
+});
