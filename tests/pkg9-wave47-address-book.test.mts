@@ -722,17 +722,19 @@ test("T47-3 (ADR-02/REG12): immutable dispatch/quote snapshots on address edit, 
   const acceptedQuote = await custA.client.fetch(`/quotes/${q2Row.rows[0].id}/accept`, {
     revision: q2Row.rows[0].revision,
   });
-  const payId = randomUUID();
-  await pool.query(
-    `INSERT INTO payments (id, charge_item_id, provider, provider_ref, amount_cents, currency, state, idempotency_key)
-     VALUES ($1, $2, 'stripe', $3, $4, 'USD', 'succeeded', $5)`,
-    [payId, acceptedQuote.body.charge_item_id, `pi_w47_${payId.slice(0, 8)}`, acceptedQuote.body.amount_cents, `ik_${payId}`],
-  );
-  await pool.query(
-    `UPDATE charge_items SET applied_payment_id = $2 WHERE id = $1 AND voided_at IS NULL`,
-    [acceptedQuote.body.charge_item_id, payId],
-  );
-  await pool.query(`UPDATE dispatch_batches SET state = 'paid' WHERE id = $1`, [batch.body.batch_id]);
+  const checkout = await custA.client.fetch(`/charges/${acceptedQuote.body.charge_item_id}/checkout`, {
+    quote_revision: q2Row.rows[0].revision,
+  });
+  await custA.client.fetch(`/checkout/demo/${checkout.body.attempt_id}`, {});
+  const settled = (await pool.query(
+    `SELECT p.id, p.state, p.funds_received_at, b.state batch_state FROM charge_items c
+     JOIN payments p ON p.id=c.applied_payment_id AND p.charge_item_id=c.id
+     JOIN dispatch_quote_versions q ON q.id=c.dispatch_quote_id JOIN dispatch_batches b ON b.id=q.batch_id
+     WHERE c.id=$1 AND b.id=$2`, [acceptedQuote.body.charge_item_id,batch.body.batch_id],
+  )).rows[0];
+  assert.equal(settled?.state,"succeeded");
+  assert(settled.funds_received_at instanceof Date);
+  assert.equal(settled.batch_state,"paid");
 
   const paidAmended = await custA.client.fetch(`/dispatch-batches/${batch.body.batch_id}/amend`, {
     revision: reQuoted.body.revision,
@@ -747,6 +749,7 @@ test("T47-3 (ADR-02/REG12): immutable dispatch/quote snapshots on address edit, 
     )
   ).rows[0];
   assert.equal(ticketRow.details.destination_changed, true);
+  assert.equal((await pool.query("select applied_payment_id from charge_items where id=$1",[acceptedQuote.body.charge_item_id])).rows[0].applied_payment_id,settled.id);
 
   // Handover guard: once a shipment on the batch is handed over, destination amendments are rejected (409)
   const shipId = randomUUID();
