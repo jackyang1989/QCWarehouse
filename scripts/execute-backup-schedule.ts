@@ -23,13 +23,82 @@ const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex
 const getPolicy = (db: DB) => one<Policy>(db,
   "SELECT *, clock_timestamp() AS tick FROM backup_policies WHERE policy_key = 'primary_system_backup' FOR SHARE");
 
+// execution_format predates the per-run lock. Only our immutable, transactional
+// claim marker proves that losing the lock before upload is an interruption.
+const captureProtocol = "capture-session-v1";
+const captureKey = (id: string) => `backup:capture:${id}`;
+async function captureMarker(db: DB, id: string, action: "claim_controlled_backup" | "controlled_backup_upload_intent", scheduled?: boolean) {
+  const marker = await one<{ written: boolean }>(db,
+    `INSERT INTO audit_events(actor_type, action, entity_type, entity_id, after)
+     VALUES ('system', $2, 'backup_runs', $1, $3)
+     RETURNING entity_id=$1 AND entity_type='backup_runs' AND actor_type='system' AND actor_id IS NULL
+       AND action=$2 AND after->>'capture_protocol'=$4 AS written`,
+    [id, action, { capture_protocol: captureProtocol, scheduled }, captureProtocol]);
+  guard(marker.written, "BACKUP_CAPTURE_MARKER_REQUIRED", "Missing capture marker.", 409);
+}
+
+async function reconcileInterruptedClaims(db: DB, requestedRunId?: string) {
+  // Lock first, then read committed intent in a *new* statement. A writer still
+  // committing is skipped, and a late writer must recheck the locked status.
+  const { rows } = await db.query<{ id: string }>(
+    `SELECT b.id FROM backup_runs b WHERE b.policy_key='primary_system_backup' AND b.status='queued'
+       AND ($1::uuid IS NULL OR b.id=$1) AND b.execution_format='aes256gcm-v1'
+       AND b.manifest_sha256 IS NULL AND b.manifest_json='{}'::jsonb AND b.db_dump_sha256 IS NULL
+       AND b.db_dump_bytes IS NULL AND b.db_dump_uri IS NULL AND NOT b.independent_copy_verified
+       AND b.object_manifest_count=0 AND b.missing_objects_count=0 AND b.finished_at IS NULL
+       AND NOT EXISTS (SELECT 1 FROM restore_verification_runs v WHERE v.backup_run_id=b.id)
+     ORDER BY b.id FOR UPDATE OF b SKIP LOCKED`, [requestedRunId ?? null]);
+  if (!rows.length) return false;
+  const candidates = await db.query<{ id: string }>(
+    `SELECT entity_id AS id FROM audit_events WHERE entity_type='backup_runs' AND entity_id=ANY($1::uuid[])
+       AND action IN ('claim_controlled_backup','controlled_backup_upload_intent','upload_controlled_backup')
+     GROUP BY entity_id HAVING count(*)=1 AND bool_and(action='claim_controlled_backup'
+       AND actor_type='system' AND actor_id IS NULL AND after->>'capture_protocol'=$2)`,
+    [rows.map(r => r.id), captureProtocol]);
+  let recovered = false;
+  for (const { id } of candidates.rows) {
+    const lock = await one<{ capture: boolean; verify: boolean }>(db,
+      `SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS capture,
+              pg_try_advisory_xact_lock(hashtextextended($2,0)) AS verify`,
+      [captureKey(id), `backup:verify:${id}`]);
+    if (!lock.capture || !lock.verify) continue;
+    await one(db, `UPDATE backup_runs SET status='failed', error_code='BACKUP_CAPTURE_INTERRUPTED', finished_at=now()
+      WHERE id=$1 AND status='queued' AND manifest_sha256 IS NULL RETURNING id`, [id]);
+    await audit(db, null, "recover_interrupted_backup", "backup_runs", id, { capture_protocol: captureProtocol });
+    recovered = true;
+  }
+  if (recovered) await recordBackupProbe(db);
+  return recovered;
+}
+
+async function commitUploadIntent(pool: pg.Pool, id: string) {
+  // The exported snapshot must stay open. Only this short write uses a second
+  // source session; a missing/ambiguous acknowledgement must never permit PUT.
+  const gate = await pool.connect();
+  try {
+    await gate.query("BEGIN");
+    await gate.query("SET LOCAL synchronous_commit = on");
+    await one(gate, `SELECT id FROM backup_runs WHERE id=$1 AND status='queued'
+      AND execution_format='aes256gcm-v1' AND manifest_sha256 IS NULL
+      AND NOT pg_try_advisory_xact_lock(hashtextextended($2,0)) FOR UPDATE`, [id, captureKey(id)]);
+    await captureMarker(gate, id, "controlled_backup_upload_intent");
+    const ack = await gate.query("COMMIT");
+    guard(ack.command === "COMMIT", "BACKUP_UPLOAD_INTENT_UNCONFIRMED", "Upload intent not confirmed.", 409);
+  } catch {
+    await gate.query("ROLLBACK").catch(() => undefined);
+    throw new Error("BACKUP_UPLOAD_INTENT_UNCONFIRMED");
+  } finally {
+    gate.release(true);
+  }
+}
+
 async function claimRun(db: DB, policy: Policy, requestedRunId?: string) {
   if (requestedRunId) {
     return one<Registration>(db,
       `UPDATE backup_runs SET execution_format = 'aes256gcm-v1', started_at = now()
        WHERE id = $1 AND status = 'queued' AND policy_key = $2 AND execution_format IS NULL
          AND triggered_by IS NOT NULL AND trigger_kind <> 'scheduled' RETURNING *`,
-      [z.string().uuid().parse(requestedRunId), policy.policy_key]);
+      [requestedRunId, policy.policy_key]);
   }
   if (!policy.enabled) return null;
   const slot = backupScheduleSlot(policy.schedule_cron, policy.timezone, policy.tick);
@@ -44,7 +113,7 @@ async function claimRun(db: DB, policy: Policy, requestedRunId?: string) {
   )).rows[0] ?? null;
 }
 
-async function archive(db: DB, run: Registration, source: URL) {
+async function archive(db: DB, run: Registration, source: URL, pool: pg.Pool) {
   // Share-lock the policy through capture/upload. One exported PostgreSQL snapshot
   // binds the dump to every watermark and object locator used in the manifest.
   await db.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
@@ -72,7 +141,14 @@ async function archive(db: DB, run: Registration, source: URL) {
   const prefix = [storage.key_prefix?.replace(/\/+$/, ""), "backups", run.id].filter(Boolean).join("/");
   async function put(name: string, bytes: Buffer) {
     const path = `${prefix}/${name}`;
-    await target!.provider.putObject(path, envelope.encrypt(path, bytes), "application/octet-stream");
+    const encrypted = envelope.encrypt(path, bytes);
+    // Recheck the actual lock owner after encryption and immediately before PUT.
+    const owner = await one<{ held: boolean }>(db,
+      `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype='advisory' AND granted
+        AND pid=pg_backend_pid() AND objsubid=1 AND mode='ExclusiveLock'
+        AND ((classid::bigint << 32) | objid::bigint)=hashtextextended($1,0)) AS held`, [captureKey(run.id)]);
+    guard(owner.held, "BACKUP_CAPTURE_LOCK_LOST", "Capture lock lost.", 409);
+    await target!.provider.putObject(path, encrypted, "application/octet-stream");
   }
   const snap = await one<{ token: string; archived_at: Date }>(db,
     "SELECT pg_export_snapshot() AS token, transaction_timestamp() AS archived_at");
@@ -83,6 +159,7 @@ async function archive(db: DB, run: Registration, source: URL) {
       PGPASSWORD: decodeURIComponent(source.password), PGSSLMODE: source.searchParams.get("sslmode") ?? undefined },
     timeout: 3_600_000, maxBuffer: archiveLimit, stdio: "pipe",
   });
+  await commitUploadIntent(pool, run.id);
   await put("database.dump", dump);
   let cursor: string | null = null;
   for (;;) {
@@ -129,27 +206,45 @@ export async function runDueBackup(requestedRunId?: string) {
   guard([source, admin].every(u => ["postgres:", "postgresql:"].includes(u.protocol) && u.hostname && u.username)
     && admin.pathname === "/postgres" && source.pathname.length > 1 && source.pathname !== "/postgres",
     "RECOVERY_NOT_ISOLATED", "Explicit source and recovery admin connections are required.", 409);
-  const pool = new pg.Pool({ connectionString: source.href, max: 1 });
+  if (requestedRunId !== undefined) requestedRunId = z.string().uuid().parse(requestedRunId);
+  const pool = new pg.Pool({ connectionString: source.href, max: 2 });
   const db = await pool.connect();
   let claimed: Registration | null = null;
   try {
     const lock = await one<{ acquired: boolean }>(db, "SELECT pg_try_advisory_lock(hashtextextended('backup:execute',0)) AS acquired");
     if (!lock.acquired) return { status: "busy" as const };
+    await db.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+    const interrupted = await reconcileInterruptedClaims(db, requestedRunId);
+    const recoveryAck = await db.query("COMMIT");
+    guard(recoveryAck.command === "COMMIT", "BACKUP_RECOVERY_UNCONFIRMED", "Reconciliation not confirmed.", 409);
+    if (interrupted && requestedRunId) throw new Error("BACKUP_CAPTURE_INTERRUPTED");
     await db.query("BEGIN");
     const run = await claimRun(db, await getPolicy(db), requestedRunId);
-    if (run) await audit(db, null, "claim_controlled_backup", "backup_runs", run.id, { scheduled: !requestedRunId });
-    await db.query("COMMIT");
+    if (run) {
+      await db.query("SET LOCAL synchronous_commit = on");
+      const capture = await one<{ acquired: boolean }>(db,
+        "SELECT pg_try_advisory_lock(hashtextextended($1,0)) AS acquired", [captureKey(run.id)]);
+      guard(capture.acquired, "BACKUP_CAPTURE_BUSY", "Backup capture is busy.", 409);
+      await captureMarker(db, run.id, "claim_controlled_backup", !requestedRunId);
+    }
+    const claimedAck = await db.query("COMMIT");
+    guard(claimedAck.command === "COMMIT", "BACKUP_CLAIM_UNCONFIRMED", "Claim not confirmed.", 409);
     if (!run) return { status: "idle" as const };
     claimed = run;
-    const manifest = await archive(db, run, source);
+    const manifest = await archive(db, run, source, pool);
     const verified = await verifyControlledBackup(run.id, manifest);
     return { status: "restore_verified" as const, ...verified, objective: await recoveryObjective(db, false) };
   } catch (error) {
     await db.query("ROLLBACK").catch(() => undefined);
     const code = error instanceof Error && "code" in error && typeof error.code === "string" && /^[A-Z0-9_]{2,80}$/.test(error.code)
       ? error.code : error instanceof Error && /^BACKUP_[A-Z_]+$/.test(error.message) ? error.message : "BACKUP_EXECUTION_FAILED";
-    if (claimed) await db.query(
-      "UPDATE backup_runs SET status='failed', error_code=$2, finished_at=now() WHERE id=$1 AND status='queued'",
+    // An incomplete or uncertain upload requires reconciliation, not a retry
+    // or an inferred failure. A definitive integrity verdict belongs to verify.
+    if (claimed && code !== "BACKUP_UPLOAD_INTENT_UNCONFIRMED") await db.query(
+      `UPDATE backup_runs SET status='failed', error_code=$2, finished_at=now()
+       WHERE id=$1 AND status='queued' AND manifest_sha256 IS NULL
+       AND NOT EXISTS (SELECT 1 FROM audit_events WHERE entity_type='backup_runs' AND entity_id=$1
+         AND action IN ('controlled_backup_upload_intent','upload_controlled_backup'))`,
       [claimed.id, code]);
     throw new Error(code);
   } finally {

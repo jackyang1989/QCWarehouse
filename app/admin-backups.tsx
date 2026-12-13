@@ -62,6 +62,13 @@ export function BackupOverviewPanel({ overview }: { overview: ReturnType<typeof 
     const label = BACKUP_STATUS[code ?? ""];
     return label ? copy(...label) : copy("状态未确认", "Status not confirmed");
   };
+  const runStatus = (b: Row) => {
+    if (b.status === "failed" && b.error_code === "BACKUP_CAPTURE_INTERRUPTED") return copy("归档中断", "Capture interrupted");
+    if (b.status !== "queued" || !b.execution_format) return statusText(b.status);
+    return b.manifest_sha256
+      ? copy("已上传，待隔离验证", "Upload recorded; isolated verification pending")
+      : copy("已领取，归档未确认", "Claimed; archive not confirmed");
+  };
   const seconds = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? `${value} ${copy("秒", "s")}` : "—";
   const millis = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? `${value} ${copy("毫秒", "ms")}` : "—";
   // The shared read hook may retain a response after an interruption, denial,
@@ -90,6 +97,7 @@ export function BackupOverviewPanel({ overview }: { overview: ReturnType<typeof 
       setWriting(false);
     }
   };
+  const latest = d?.backup_runs?.[0];
   const objective = d?.recovery_objective;
   const receipts: Row[] = d?.reviewed_recovery_receipts ?? [];
 
@@ -122,7 +130,10 @@ export function BackupOverviewPanel({ overview }: { overview: ReturnType<typeof 
           <div className="metric-strip" aria-label={copy("备份与防复活真实态势", "Backup and revocation recovery status")}>
             <div className="metric">
               <span>{copy("最近一次备份", "Latest backup")}</span>
-              <strong><Tag tone={BACKUP_STATUS_TONE(d.honest_status)}>{statusText(d.honest_status)}</Tag></strong>
+              <strong><Tag tone={BACKUP_STATUS_TONE(d.honest_status)}>{
+                d.honest_status === "awaiting_restore_drill" && latest?.status === "queued" && latest.execution_format
+                  ? runStatus(latest) : statusText(d.honest_status)
+              }</Tag></strong>
               <small>{copy("须核验独立副本、隔离恢复及时效目标", "Requires proof of a separate copy, isolated recovery, and recovery targets")}</small>
             </div>
             <div className="metric">
@@ -257,7 +268,7 @@ export function BackupOverviewPanel({ overview }: { overview: ReturnType<typeof 
             {(d.backup_runs ?? []).map((b: Row) => (
               <details className="card" key={b.id}>
                 <summary>
-                  <span className="code">{b.run_code}</span> · <Tag tone={BACKUP_STATUS_TONE(b.status)}>{statusText(b.status)}</Tag> · {copy("独立副本", "Separate copy")} {b.independent_copy_verified ? copy("已核验", "verified") : copy("待核验", "not verified")} · {copy("迁移数", "Migrations")} {b.migrations_count ?? "—"} · {stamp(b.created_at)}
+                  <span className="code">{b.run_code}</span> · <Tag tone={BACKUP_STATUS_TONE(b.status)}>{runStatus(b)}</Tag> · {copy("独立副本", "Separate copy")} {b.independent_copy_verified ? copy("已核验", "verified") : copy("待核验", "not verified")} · {copy("迁移数", "Migrations")} {b.migrations_count ?? "—"} · {stamp(b.created_at)}
                 </summary>
                 <p>
                   {b.schedule_slot ? `${copy("计划时段", "Scheduled slot")} ${b.schedule_slot.replace("T", " ")}` : copy("运维登记", "Registered by operations")}
@@ -276,8 +287,16 @@ export function BackupOverviewPanel({ overview }: { overview: ReturnType<typeof 
                     b.error_code ? `${b.error_code}: ${b.error_summary ?? ""}` : "—",
                   ]]}
                 />
-                {b.status === "queued" && (
-                  <p>{copy("在隔离运维执行器验证此批次。批次 ID：", "Verify this batch on the isolated operations runner. Batch ID: ")}<code>{b.id}</code></p>
+                {b.status === "queued" && <p>
+                  {!b.execution_format
+                    ? copy("在隔离运维执行器验证此批次。", "Verify this batch on the isolated operations runner.")
+                    : b.manifest_sha256
+                      ? copy("请运维核对清单摘要和隔离验证进度，不要重新上传。", "Have operations check the manifest digest and isolated verification. Do not upload again.")
+                      : copy("请运维核对执行进程和可能已写入的副本，不要重跑此批次或覆盖原路径。", "Have operations check the runner and any partial copies. Do not rerun this batch or overwrite its files.")}
+                  {" "}{copy("批次 ID：", "Batch ID: ")}<code>{b.id}</code>
+                </p>}
+                {b.status === "failed" && b.error_code === "BACKUP_CAPTURE_INTERRUPTED" && (
+                  <p>{copy("请运维先核查残留副本。如需重新备份，请通过多因素验证后登记新批次，不要复用此批次。", "Have operations check for partial copies. For another backup, register a new batch with MFA. Do not reuse this batch.")}</p>
                 )}
                 {b.independent_copy_verified && !b.eligible_for_review && <p>{copy("历史演练已通过，但当前目标或时效条件未满足；不能凭此批次签收或申请恢复。", "A historical drill passed, but the current target or freshness requirement is not met. This run cannot be acknowledged or used to request recovery.")}</p>}
                 {b.eligible_for_review && !receipts.some(r => r.backup_run_id === b.id) && (

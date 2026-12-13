@@ -631,12 +631,24 @@ test("T74-6 controlled schedule captures an encrypted independent dump and media
   await policy({ schedule_cron: "0 25 * * *" }, 422);
   await policy({ timezone: "Unknown/Nowhere" }, 422);
   const store = new Map<string, Buffer>();
+  const firstWriteGuards: boolean[] = [];
   const media = Buffer.from("independent media fixture");
   let corruptRead = false;
   const server = createServer(async (req, res) => {
     const key = decodeURIComponent(req.url?.split("?")[0] ?? "");
     if (!req.headers.authorization) return res.writeHead(403).end();
     if (req.method === "PUT" && key.startsWith("/qcw-dr-offsite-74/backups/")) {
+      if (key.endsWith("/database.dump")) {
+        const id = key.split("/")[3];
+        const proof = await pool.query(
+          `SELECT NOT pg_try_advisory_xact_lock(hashtextextended('backup:execute',0))
+             AND NOT pg_try_advisory_xact_lock(hashtextextended($2,0))
+             AND (SELECT count(DISTINCT action)=2 FROM audit_events WHERE entity_type='backup_runs' AND entity_id=$1
+               AND actor_type='system' AND actor_id IS NULL AND after->>'capture_protocol'='capture-session-v1'
+               AND action IN ('claim_controlled_backup','controlled_backup_upload_intent')) AS ready`,
+          [id, `backup:capture:${id}`]);
+        firstWriteGuards.push(proof.rows[0].ready);
+      }
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       store.set(key, Buffer.concat(chunks));
@@ -689,6 +701,7 @@ test("T74-6 controlled schedule captures an encrypted independent dump and media
     assert(success && success.objective?.meets_target);
     assert.equal(results.filter(r => r.status === "restore_verified").length, 1);
     assert.equal(store.size, 3);
+    assert.deepEqual(firstWriteGuards, [true], "Both locks and committed intent must precede the first PUT");
     for (const bytes of store.values()) {
       assert.equal(bytes.subarray(0,7).toString(), "QCWBA01");
       assert(!bytes.includes(media) && !bytes.includes("PGDMP") && !bytes.includes("backup_run_id"));
@@ -728,6 +741,34 @@ test("T74-6 controlled schedule captures an encrypted independent dump and media
     assert.equal(after.backup_runs[0].status, "failed");
     assert.equal(after.backup_runs[0].independent_copy_verified, false);
     assert.equal((await pool.query("SELECT id FROM monitoring_alerts WHERE dedup_key='backup_recovery:BACKUP_RUN_FAILED' AND status='open'")).rowCount, 1);
+    // A missing intent acknowledgement cannot authorize even one PUT. Simulate
+    // a committed write whose reply was lost, using this test's loopback only.
+    const uncertain = await manual();
+    const { default: pg } = await import("pg");
+    const originalQuery = pg.Client.prototype.query;
+    let intentClient: InstanceType<typeof pg.Client> | undefined;
+    let lostAck = false;
+    const writes = firstWriteGuards.length;
+    try {
+      pg.Client.prototype.query = function (this: InstanceType<typeof pg.Client>, ...args: unknown[]) {
+        const result = Reflect.apply(originalQuery, this, args);
+        if (Array.isArray(args[1]) && args[1][0] === uncertain && args[1][1] === "controlled_backup_upload_intent") intentClient = this;
+        if (intentClient === this && args[0] === "COMMIT") return Promise.resolve(result).then(() => {
+          lostAck = true;
+          throw new Error("lost acknowledgement");
+        });
+        return result;
+      } as typeof originalQuery;
+      await assert.rejects(runDueBackup(uncertain), /BACKUP_UPLOAD_INTENT_UNCONFIRMED/);
+    } finally {
+      pg.Client.prototype.query = originalQuery;
+    }
+    assert(lostAck);
+    assert.equal(firstWriteGuards.length, writes);
+    assert.equal((await pool.query("SELECT status FROM backup_runs WHERE id=$1", [uncertain])).rows[0].status, "queued");
+    await assert.rejects(runDueBackup(uncertain), /NOT_FOUND/);
+    assert.equal((await pool.query("SELECT status FROM backup_runs WHERE id=$1", [uncertain])).rows[0].status, "queued");
+    assert.equal(firstWriteGuards.length, writes);
     delete process.env.QCW_BACKUP_KEY_BASE64;
     const size = store.size;
     const missingKey = await manual();
@@ -770,6 +811,24 @@ test("T74-7 PAGE-M28 shows only current verified recovery evidence and does not 
   assert.doesNotMatch(configured, /Approve recovery runbook/);
   assert.match(configured, /candidate-recovery-verified-step/);
 
+  const captured = { status: "queued", execution_format: "aes256gcm-v1", created_at: "2026-12-01T10:00:00Z" };
+  const states = { data: { ...data, backup_runs: [
+    { ...captured, id: "legacy", run_code: "BKP-legacy" },
+    { ...captured, id: "uploaded", run_code: "BKP-uploaded", manifest_sha256: "b".repeat(64) },
+    { ...captured, id: "interrupted", run_code: "BKP-interrupted", status: "failed", error_code: "BACKUP_CAPTURE_INTERRUPTED" },
+  ] } };
+  const en = render("en-US", states);
+  assert.match(en, /Claimed; archive not confirmed/);
+  assert.match(en, /Do not rerun this batch/);
+  assert.match(en, /Upload recorded; isolated verification pending/);
+  assert.match(en, /register a new batch with MFA/);
+  assert.doesNotMatch(en, />Queued<|>Running<|Current copy verified|Awaiting an isolated drill/);
+  const zh = render("zh-CN", states);
+  assert.match(zh, /已领取，归档未确认/);
+  assert.match(zh, /已上传，待隔离验证/);
+  assert.match(zh, /归档中断/);
+  assert.match(zh, /多因素验证后登记新批次/);
+
   for (const override of [{ error: "403", denied: true }, { error: "interrupted", interrupted: true }, { refreshing: true }]) {
     const hidden = render("zh-CN", override);
     assert.doesNotMatch(hidden, /candidate-recovery-verified-step|safe-test-target|双人批准 Runbook|生产恢复双人审批/);
@@ -796,10 +855,113 @@ test("T74-7 PAGE-M28 shows only current verified recovery evidence and does not 
   }
   writes.length = 0;
   await settleBackupOverviewWrite(async () => { throw new RequestError("Missing reason", "VALIDATION_FAILED", 422); }, reload);
-  assert.deepEqual(writes, [], "Validation must not erase entered fields by reloading the overview");
+  assert.deepEqual(writes, [] as string[], "Validation must not erase entered fields by reloading the overview");
   await settleBackupOverviewWrite(async () => { throw new RequestError("Backup target changed", "BACKUP_TARGET_SAME_AS_PRIMARY", 422); }, reload, false);
   assert.deepEqual(writes, ["reload"], "Registration has no target field; a rejected saved target must refresh current eligibility");
   writes.length = 0;
   assert.deepEqual(await settleBackupOverviewWrite(async () => { writes.push("write succeeded"); }, reload), { ok: true });
   assert.deepEqual(writes, ["write succeeded", "reload"]);
+});
+
+test("T74-8 controlled capture loss: recover only an unlocked pre-upload claim, never replay a batch", async () => {
+  const { runDueBackup } = await import("../scripts/execute-backup-schedule");
+  const { setTimeout: sleep } = await import("node:timers/promises");
+  const admin = new URL(target!);
+  admin.pathname = "/postgres";
+  const overrides = {
+    SOURCE_DATABASE_URL: target!, RECOVERY_ISOLATED_ADMIN_URL: admin.href,
+    QCW_BACKUP_KEY_BASE64: randomBytes(32).toString("base64"), QCW_BACKUP_KEY_VERSION: "wave74-interrupt",
+  };
+  const previous = new Map(Object.keys(overrides).map(k => [k, process.env[k]]));
+  const barrier = await pool.connect();
+  Object.assign(process.env, overrides);
+  try {
+    await superAdmin1.client.fetch("/staff/admin/backups/policy", {
+      enabled: false, backup_target_instance_id: distinctBackupStorageId, db_backup_mode: "logical_pg_dump",
+      encryption_key_version: overrides.QCW_BACKUP_KEY_VERSION,
+    }, "PUT");
+    // Even if the child escapes the barrier, this isolated fixture cannot write.
+    await pool.query("UPDATE storage_instances SET allow_new_writes=false WHERE id=$1", [distinctBackupStorageId]);
+    const register = async (): Promise<string> => (await superAdmin1.client.fetch("/staff/admin/backups/runs", {
+      trigger_kind: "manual",
+    }, "POST", 201)).body.backup_run.id;
+    const state = async (id: string) => (await pool.query(
+      "SELECT status, error_code, independent_copy_verified, manifest_sha256 FROM backup_runs WHERE id=$1", [id])).rows[0];
+    const manual = await register(), legacy = await register(), uploaded = await register(), pending = await register();
+    for (const id of [legacy, uploaded, pending]) {
+      await pool.query("UPDATE backup_runs SET execution_format='aes256gcm-v1', manifest_sha256=$2 WHERE id=$1",
+        [id, id === uploaded ? sha256("manifest fixture") : null]);
+      await pool.query(`INSERT INTO audit_events(actor_type,action,entity_type,entity_id,after)
+        VALUES ('system','claim_controlled_backup','backup_runs',$1,$2)`,
+        [id, id === legacy ? { scheduled: false } : { scheduled: false, capture_protocol: "capture-session-v1" }]);
+    }
+    const victim = await register();
+    // Stop the real CLI between claim COMMIT and provider resolution, without
+    // modifying its code, calling an object store, or touching another process.
+    await barrier.query("BEGIN");
+    await barrier.query("LOCK TABLE storage_instances IN ACCESS EXCLUSIVE MODE");
+    const runner = spawn(process.execPath, ["--import", "tsx", "scripts/run-backup-schedule.mts", "--run-id", victim], { stdio: "ignore" });
+    const closed = once(runner, "close");
+    try {
+      const deadline = Date.now() + 15_000;
+      while (!(await pool.query(`SELECT id FROM audit_events WHERE entity_type='backup_runs' AND entity_id=$1
+        AND action='claim_controlled_backup' AND after->>'capture_protocol'='capture-session-v1'`, [victim])).rowCount) {
+        assert(runner.exitCode === null && Date.now() < deadline, "CLI did not commit its claim");
+        await sleep(25);
+      }
+      assert.equal((await pool.query("SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS free",
+        [`backup:capture:${victim}`])).rows[0].free, false);
+      assert.equal((await runDueBackup()).status, "busy");
+    } finally {
+      if (runner.exitCode === null && runner.signalCode === null) runner.kill("SIGKILL");
+      await closed;
+      await barrier.query("ROLLBACK");
+    }
+    // The server may need a moment to notice the child disconnected.
+    const deadline = Date.now() + 10_000;
+    while (!(await barrier.query("SELECT pg_try_advisory_lock(hashtextextended($1,0)) AS held",
+      [`backup:capture:${victim}`])).rows[0].held) {
+      assert(Date.now() < deadline, "CLI did not release its session lock");
+      await sleep(25);
+    }
+    // Race the reconciler with a separate intent transaction. The locked row
+    // must be skipped now and the committed intent must protect it thereafter.
+    await barrier.query("BEGIN");
+    await barrier.query("SELECT id FROM backup_runs WHERE id=$1 FOR UPDATE", [pending]);
+    await barrier.query(`INSERT INTO audit_events(actor_type,action,entity_type,entity_id,after)
+      VALUES ('system','controlled_backup_upload_intent','backup_runs',$1,$2)`, [pending, { capture_protocol: "capture-session-v1" }]);
+    assert.equal((await runDueBackup()).status, "idle");
+    assert.equal((await state(victim)).status, "queued", "a live capture lock must prevent recovery");
+    assert.equal((await state(pending)).status, "queued");
+    await barrier.query("COMMIT");
+    await barrier.query("SELECT pg_advisory_unlock(hashtextextended($1,0))", [`backup:capture:${victim}`]);
+    await barrier.query("SELECT pg_advisory_lock(hashtextextended($1,0))", [`backup:verify:${victim}`]);
+    assert.equal((await runDueBackup()).status, "idle");
+    assert.equal((await state(victim)).status, "queued", "a verifier must not be interrupted");
+    await barrier.query("SELECT pg_advisory_unlock(hashtextextended($1,0))", [`backup:verify:${victim}`]);
+    assert.equal((await runDueBackup()).status, "idle");
+    assert.deepEqual(await state(victim), {
+      status: "failed", error_code: "BACKUP_CAPTURE_INTERRUPTED", independent_copy_verified: false, manifest_sha256: null,
+    });
+    assert.equal((await runDueBackup()).status, "idle");
+    await assert.rejects(runDueBackup(victim), /NOT_FOUND/);
+    assert.equal((await pool.query(`SELECT action FROM audit_events WHERE entity_type='backup_runs' AND entity_id=$1
+      AND action IN ('recover_interrupted_backup','controlled_backup_upload_intent','upload_controlled_backup')`, [victim])).rows
+      .map(r => r.action).join(","), "recover_interrupted_backup");
+    assert.equal((await pool.query("SELECT id FROM restore_verification_runs WHERE backup_run_id=$1", [victim])).rowCount, 0);
+    assert.equal((await pool.query(`SELECT id FROM monitoring_probe_snapshots WHERE domain_key='backup_recovery'
+      AND metrics_json->>'latest_id'=$1 AND error_code='BACKUP_RUN_FAILED'`, [victim])).rowCount, 1);
+    for (const id of [legacy, uploaded, pending, manual]) assert.equal((await state(id)).status, "queued");
+    assert.equal((await state(uploaded)).manifest_sha256, sha256("manifest fixture"));
+    const overview = (await superAdmin1.client.fetch("/staff/admin/backups/overview")).body;
+    assert.equal(overview.honest_status, "degraded");
+    assert.equal(overview.backup_runs[0].id, victim);
+    assert.equal(overview.backup_runs[0].eligible_for_review, false);
+  } finally {
+    barrier.release(true);
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 });
