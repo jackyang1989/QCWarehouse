@@ -1254,7 +1254,6 @@ async function prepareStripeReconciliation(db: DB, actor: Actor, sessionHash: st
   }
   const applyDisputeChecks=await prepareDisputeRecheck(db,actor,sessionHash);
   return async()=>{
-    const probes=await applyDisputeChecks();
     for(const row of pending.sort((a,b)=>a.org_id.localeCompare(b.org_id)||a.id.localeCompare(b.id))) {
       const evt=eventsByRow.get(row);
       // A paid event has priority regardless of listing order. Never turn
@@ -1314,6 +1313,10 @@ async function prepareStripeReconciliation(db: DB, actor: Actor, sessionHash: st
       },evt.created);
       reconciled++;
     }
+    // The receipt loop owns the only blocking organization lock order.
+    // A transaction-level dispute try-lock also survives until commit:
+    // take those locks only after every receipt, never before the next one.
+    const probes=await applyDisputeChecks();
     if(!configured)errors.push("Stripe credentials are unavailable for reconciliation.");
     const adjustments={...probes,...await adjustmentBacklog(db)};
     if(adjustments.unverified)errors.push(`${adjustments.unverified} Stripe dispute review(s) still require original merchant confirmation.`);

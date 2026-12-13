@@ -1379,6 +1379,16 @@ export async function prepareDisputeRecheck(db:DB,actor:Actor,sessionHash:string
         "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS ok",[key])).rows[0].ok;
       if(!await take("org:"+p.org_id) || !await take("stripe-receipt:"+c.pi) ||
         !await take("secondary-dispute:"+c.object_id))continue;
+      // Pin the exact owner without waiting. In particular the secondary
+      // writer re-reads org_id; its advisory locks must be re-entrant on
+      // these same keys, never a new blocking lock on a different owner.
+      const owner=await db.query(p.secondary
+        ? `SELECT 1 FROM billing_payment_intents WHERE id=$1 AND org_id=$2 AND provider_payment_intent_id=$3
+            FOR UPDATE SKIP LOCKED`
+        : `SELECT 1 FROM payments p JOIN charge_items c ON c.id=p.charge_item_id
+            WHERE p.id=$1 AND c.org_id=$2 AND coalesce(p.provider_data#>>'{payment_intent,id}',p.provider_data->>'payment_intent')=$3
+            FOR SHARE OF p,c SKIP LOCKED`,[p.id,p.org_id,c.pi]);
+      if(!owner.rowCount)continue;
       results.set(c,"changed");
       const matches=(await stripeReceipts(db,c.pi)).filter(r=>r.merchant_instance_id===c.merchant &&
         r.environment===c.environment && r.account===c.account);
@@ -1394,12 +1404,12 @@ export async function prepareDisputeRecheck(db:DB,actor:Actor,sessionHash:string
         [c.object_id,p.secondary,p.id,c.merchant,d.amount,p.currency]);
       if(occupied.rowCount || (await disputeEvidence(db,p,d)).changed)continue;
       const open=(await db.query<{id:string}>(`SELECT pe.id ${unresolvedAdjustmentSql}
-        AND a.after->>'ticket_id'=$1 FOR UPDATE OF pe`,[c.ticket])).rows;
+        AND a.after->>'ticket_id'=$1 FOR UPDATE OF pe SKIP LOCKED`,[c.ticket])).rows;
       if(open.length!==c.event_ids.length || open.some(x=>!c.event_ids.includes(x.id)))continue;
       if(!(await db.query(`SELECT 1 FROM merchant_instances m JOIN merchant_instance_secrets s
          ON s.merchant_instance_id=m.id AND s.secret_name='secret_key' AND s.status='active' AND s.revoked_at IS NULL
          WHERE m.id=$1 AND m.external_account_id=$2 AND m.environment=$3 AND m.legal_entity_id=$4 AND s.key_version=$5
-         AND m.status IN ('accepting_new','legacy_only','paused') FOR SHARE OF m,s`,
+         AND m.status IN ('accepting_new','legacy_only','paused') FOR SHARE OF m,s SKIP LOCKED`,
         [c.merchant,c.account,c.environment,p.legal_entity_id,version])).rowCount)continue;
       await requireCurrentFinance(db,actor,sessionHash,false);
       const due=d.evidence_details?.due_by ? new Date(d.evidence_details.due_by*1000) : null;

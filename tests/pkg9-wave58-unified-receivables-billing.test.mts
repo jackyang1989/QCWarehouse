@@ -1242,22 +1242,22 @@ test("T58-5 (PAGE-C22 / PAGE-M06 / PAGE-M07 · Tenant Isolation, RBAC, adminTabs
   }
 });
 
-async function prepareBillingCheckout(amount: number, existing?: string, hours = 2) {
+async function prepareBillingCheckout(amount: number, existing?: string, hours = 2, owner = custA) {
   const obligation = existing ?? (await financeStaff.client.fetch("/staff/billing/obligations", {
-    org_id: custA.orgId, purpose: "packing_handling", amount_cents: amount,
+    org_id: owner.orgId, purpose: "packing_handling", amount_cents: amount,
     merchant_instance_id: merchantBId, legal_entity_id: leBId,
     description_en: "Isolated secondary cash lifecycle", description_zh: "独立核对包装收费",
   }, "POST", 201)).body.id;
-  const { statement } = (await custA.client.fetch("/me/billing/statements", {
+  const { statement } = (await owner.client.fetch("/me/billing/statements", {
     obligation_ids: [obligation], expires_in_hours: hours,
   }, "POST", 201)).body;
   const checkoutPath = `/me/billing/statements/${statement.id}/checkout`;
   return { obligation, statement, checkoutPath };
 }
 
-async function openBillingCheckout(amount: number, existing?: string) {
-  const { obligation, statement, checkoutPath } = await prepareBillingCheckout(amount,existing);
-  const { intent } = (await custA.client.fetch(checkoutPath, { provider: "stripe" })).body;
+async function openBillingCheckout(amount: number, existing?: string, owner = custA) {
+  const { obligation, statement, checkoutPath } = await prepareBillingCheckout(amount,existing,2,owner);
+  const { intent } = (await owner.client.fetch(checkoutPath, { provider: "stripe" })).body;
   const session = mockSessions.get(intent.provider_ref)!;
   assert.equal(session.key, KEY_B);
   assert.equal(session.expires_at, Math.floor(Date.parse(statement.expires_at) / 1000));
@@ -1920,6 +1920,65 @@ test("T58-48: five unavailable original disputes cannot starve a sixth or free i
   } finally {
     disputeSnapshots.delete(ready.ref);
     for(const c of cases)unavailableDisputes.delete(c.ref);
+  }
+});
+
+test("T58-50: settle B before taking any A dispute lock; a busy A receipt stays reviewable",async()=>{
+  const {item,cases,fact,check}=await holdSiblingDisputes(1);
+  const c=cases[0];
+  const other=await openBillingCheckout(529,undefined,custB);
+  assert.notEqual(custA.orgId,custB.orgId);
+  const blocker=await pool.connect(), busy=await pool.connect();
+  const reconcile=()=>financeStaff.client.fetchRaw("/staff/finance/stripe/reconcile",{});
+  let pending:ReturnType<typeof reconcile>|undefined, released=false;
+  let timer:ReturnType<typeof setTimeout>|undefined;
+  try {
+    providerEvents.set(KEY_B,[providerPaymentEvent(other.session.id)]);
+    disputeSnapshots.set(c.ref,fact(c.ref,"won"));
+    // One-way barrier. Pause B settlement; the observers only try A's
+    // keys without waiting. No second settlement or lock cycle is needed.
+    await blocker.query("BEGIN");
+    await busy.query("BEGIN");
+    const pid=(await blocker.query("SELECT pg_backend_pid() AS pid,pg_advisory_xact_lock(hashtextextended($1,0))",
+      ["org:"+custB.orgId])).rows[0].pid;
+    pending=reconcile();
+    let waiting=false;
+    for(let i=0;i<200 && !waiting;i++) {
+      waiting=!!(await blocker.query(`SELECT 1 FROM pg_stat_activity
+        WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid))`,[pid])).rowCount;
+      if(!waiting)await new Promise(resolve=>setTimeout(resolve,10));
+    }
+    assert(waiting,"B settlement must reach its organization lock");
+    const take="SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS available";
+    assert.equal((await blocker.query(take,["org:"+custA.orgId])).rows[0].available,true);
+    assert.equal((await busy.query(take,["stripe-receipt:"+item.session.payment_intent])).rows[0].available,true);
+    await blocker.query("COMMIT");
+    released=true;
+    // A's PI remains busy until reconciliation returns. Never wait for it
+    // or treat an unavailable review as evidence that B's payment failed.
+    const result=await Promise.race([pending,new Promise<null>(resolve=>{timer=setTimeout(()=>resolve(null),4000);})]);
+    assert(result,"A busy dispute must not block B's confirmed receipt");
+    assert.equal(result.status,200,JSON.stringify(result.body));
+    assert.equal(result.body.reconciled,1);
+    assert.equal(result.body.ok,false);
+    assert(result.body.adjustments.unverified>=1);
+    assert.equal((await pool.query(`SELECT 1 FROM audit_events WHERE entity_id=$1 AND action='stripe_dispute_probe'
+      AND after->>'result'='busy' AND (after->>'retry_at')::timestamptz>at`,[c.id])).rowCount,1);
+    assert.equal((await pool.query("SELECT 1 FROM billing_disputes WHERE provider_dispute_id=$1",[c.ref])).rowCount,0);
+    await check(["open"]);
+    assert.deepEqual((await pool.query(`SELECT o.state,a.allocated_cents FROM receivable_obligations o
+      JOIN billing_payment_allocations a ON a.obligation_id=o.id AND a.payment_intent_id=o.applied_payment_intent_id
+      WHERE o.id=$1 AND a.payment_intent_id=$2 AND o.org_id=$3`,[other.obligation,other.intent.id,custB.orgId])).rows,
+      [{state:"paid",allocated_cents:529}]);
+  } finally {
+    if(timer)clearTimeout(timer);
+    if(!released)await blocker.query("ROLLBACK");
+    await busy.query("ROLLBACK");
+    blocker.release();
+    busy.release();
+    providerEvents.delete(KEY_B);
+    disputeSnapshots.delete(c.ref);
+    if(pending)await pending;
   }
 });
 
