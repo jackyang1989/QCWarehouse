@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useLocale } from "./i18n-client";
+import { manualQuoteServiceLabel, quoteTurnaround } from "./public-manual-quote";
 import { useSearchParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import { Action, Empty, ErrorBlock, Panel, request, Tag, useLoad, useWorkspaceStamp, type Row } from "./ui";
@@ -29,6 +30,60 @@ const PAYMENT_LABELS = new Map<string, readonly [string, string]>([
   ["cancelled", ["Cancelled", "已取消"]],
   ["expired", ["Expired", "已过期"]],
 ]);
+
+// The editor is not proof of what was reviewed. Resolve only the query
+// which supplied this verified preview, never an unsubmitted token edit.
+export function verifiedQuoteSelection(query: string, quote?: Row, terms?: {primaryTermsId: string | null; termsVersionIds: string[]}) {
+  if (!quote?.can_accept || !quote.id || !quote.snapshot_hash || !Number.isSafeInteger(quote.version)) return null;
+  const primary = terms?.primaryTermsId, versions = terms?.termsVersionIds;
+  if (!primary || !Array.isArray(versions) || !versions.includes(primary) ||
+      versions.some(id => typeof id !== "string" || !id) || new Set(versions).size !== versions.length) return null;
+  const ids = [...versions].sort();
+  const byToken = "/me/manual-quotes/preview?token=";
+  const token = query.startsWith(byToken) ? new URLSearchParams(query.split("?")[1]).get("token") : null;
+  if (!token && query !== "/me/manual-quotes/" + encodeURIComponent(quote.id) &&
+      query !== "/me/manual-quotes/preview?quote_no=" + encodeURIComponent(quote.quote_no)) return null;
+  return {
+    identity: JSON.stringify([query, quote.id, quote.version, quote.snapshot_hash, primary, ids]),
+    payload: {
+      ...(token ? { token } : { quote_id: quote.id }), expected_version: quote.version,
+      terms_version_id: primary, terms_version_ids: ids,
+    },
+  };
+}
+
+export function CustomerQuoteScope({ quote: activeQuote, zh }: { quote: Row; zh: boolean }) {
+  const tr = (en: string, cn: string) => zh ? cn : en;
+  const terms = zh ? activeQuote.terms_conditions_zh || activeQuote.terms_conditions_en
+    : activeQuote.terms_conditions_en || activeQuote.terms_conditions_zh;
+  return <>
+    {Array.isArray(activeQuote.line_items) && <ol className="stack-xs">
+      {activeQuote.line_items.map((item: Row, index: number) => <li key={index}>
+        <strong>{(zh ? item.product_name_zh : item.product_name_en) || item.product_type_code ||
+          tr("Product not verified", "商品待核实")}</strong>
+        {" · "}{manualQuoteServiceLabel(item.service_type, zh)}
+        <div>{zh ? item.label_zh : item.label_en}</div>
+        <div>{item.quantity} × {fmtMoney(item.unit_cents, activeQuote.currency)} = {fmtMoney(item.amount_cents, activeQuote.currency)}</div>
+        {item.fulfillment_checks?.map((check: Row, n: number) => <div className="small" key={n}>
+          {zh ? check.label_zh : check.label_en}: {zh ? check.method_zh : check.method_en}
+          {check.unit ? " · " + check.unit : ""}{check.requires_photo && tr(" · Photo required", " · 须拍照")}
+        </div>)}
+      </li>)}
+    </ol>}
+    <p>{tr("Turnaround", "承诺交期")}: {quoteTurnaround(activeQuote.turnaround_business_days, zh, activeQuote.status === "sent")}</p>
+    <div style={{ marginBottom: 12 }}>
+      <strong>{tr("Scope summary:", "服务范围：")}</strong>{" "}{zh ? activeQuote.scope_summary_zh : activeQuote.scope_summary_en}
+      {(zh ? activeQuote.exclusions_zh : activeQuote.exclusions_en) && (
+        <div className="small muted" style={{ marginTop: 4 }}>
+          {tr("Exclusions:", "不含范围：")} {zh ? activeQuote.exclusions_zh : activeQuote.exclusions_en}
+        </div>
+      )}
+    </div>
+    {terms && <div style={{whiteSpace:"pre-wrap", marginBottom:12}}>
+      <strong>{tr("Quote terms:", "报价条款：")}</strong>{" "}{terms}
+    </div>}
+  </>;
+}
 
 export function CustomerManualQuotesDesk() {
   const { locale } = useLocale();
@@ -69,7 +124,7 @@ export function CustomerManualQuotesDesk() {
   const [acceptResult, setAcceptResult] = useState<Row | null>(null);
 
   const quotes: Row[] = Array.isArray(listLoad.data?.quotes) ? listLoad.data.quotes : [];
-  const preview = previewLoad.data;
+  const preview = previewLoad.error || previewLoad.refreshing ? undefined : previewLoad.data;
   const activeQuote: Row | undefined = preview?.quote;
   const existingClaim: Row | undefined = preview?.existing_claim;
   const existingDraftCart: Row | undefined = preview?.existing_draft_cart;
@@ -86,7 +141,14 @@ export function CustomerManualQuotesDesk() {
     }
   }, [availableChannels, channel]);
 
-  const allAcksChecked = termsAck && scopeAck && storageAck && aqlAck;
+  const selection = verifiedQuoteSelection(previewQuery, activeQuote, preview?.terms);
+  const [reviewed, setReviewed] = useState<string>();
+  useEffect(() => {
+    setTermsAck(false); setScopeAck(false); setStorageAck(false); setAqlAck(false);
+    setCartChoice("none"); setDeclineReason(""); setNotes("");
+    setReviewed(selection?.identity);
+  }, [previewQuery, selection?.identity]);
+  const allAcksChecked = !!selection && selection.identity === reviewed && termsAck && scopeAck && storageAck && aqlAck;
 
   function openByQuoteId(qid: string) {
     setSelectedQuoteId(qid);
@@ -242,14 +304,7 @@ export function CustomerManualQuotesDesk() {
             </div>
           </dl>
 
-          <div style={{ marginBottom: 12 }}>
-            <strong>{tr("Scope summary:", "服务范围：")}</strong>{" "}{zh ? activeQuote.scope_summary_zh : activeQuote.scope_summary_en}
-            {(zh ? activeQuote.exclusions_zh : activeQuote.exclusions_en) && (
-              <div className="small muted" style={{ marginTop: 4 }}>
-                {tr("Exclusions:", "不含范围：")} {zh ? activeQuote.exclusions_zh : activeQuote.exclusions_en}
-              </div>
-            )}
-          </div>
+          <CustomerQuoteScope quote={activeQuote} zh={zh} />
 
           {existingClaim && (
             <div className="notice" role="status" style={{ marginBottom: 12 }}>
@@ -270,6 +325,14 @@ export function CustomerManualQuotesDesk() {
                 ? (zh ? "暂时停止接收新委托。已有订单不受影响，请稍后重试。" : "New orders are paused. Existing orders are unaffected. Please try again later.")
                 : activeQuote.acceptance_block === "ACCOUNT_SERVICE_RESTRICTED"
                   ? (zh ? "当前账户暂不能创建新委托。请联系支持团队。" : "This account cannot place new orders. Contact support for help.")
+                  : activeQuote.acceptance_block === "QUOTE_PRODUCT_UNVERIFIED" || activeQuote.acceptance_block === "QUOTE_TURNAROUND_UNVERIFIED"
+                    ? <>
+                      {activeQuote.acceptance_block === "QUOTE_TURNAROUND_UNVERIFIED"
+                        ? tr("The turnaround isn’t confirmed. ", "交期尚未核实。")
+                        : tr("A product, reference or service can’t be confirmed. ", "商品、确认样或服务无法核实。")}
+                      <Link href="/support">{tr("Ask support for a corrected quote", "联系支持团队补正并重新报价")}</Link>
+                      {" · "}{activeQuote.quote_no}
+                    </>
                   : activeQuote.acceptance_block === "MANUAL_QUOTE_PREVIOUS_ORDER_UNRESOLVED"
                     ? tr("An earlier order is still open or its payment has not been resolved. Contact support before accepting a replacement quote.",
                       "原订单仍未关闭或付款尚未核清。请先联系支持团队，再接受替换报价。")
@@ -277,7 +340,11 @@ export function CustomerManualQuotesDesk() {
             </div>
           )}
 
-          {activeQuote.can_accept && (
+          {activeQuote.can_accept && !selection && <div className="notice warning" role="status">
+            {tr("Quote or checkout terms could not be verified. Reload before accepting.", "无法核对报价或结算条款，请刷新后再接受。")}
+            {" "}<button type="button" className="button sm" onClick={previewLoad.reload}>{tr("Reload", "刷新")}</button>
+          </div>}
+          {activeQuote.can_accept && selection && (
             <div className="form" style={{ marginTop: 12 }}>
               {existingDraftCart && (
                 <div className="notice warning" role="status">
@@ -368,7 +435,7 @@ export function CustomerManualQuotesDesk() {
                 </label>
                 <label className="row" style={{ gap: 6 }}>
                   <input type="checkbox" checked={scopeAck} onChange={(e) => setScopeAck(e.target.checked)} />
-                  <span className="small">{tr("I confirm the quoted inspection scope, exclusions and turnaround window.", "我确认报价所列检查范围、不含项目及交付周期。")}</span>
+                  <span className="small">{tr("I confirm the scope, exclusions, turnaround and terms of this quote.", "我确认此版本报价所列的服务范围、不含项目、交期和报价条款。")}</span>
                 </label>
                 <label className="row" style={{ gap: 6 }}>
                   <input type="checkbox" checked={storageAck} onChange={(e) => setStorageAck(e.target.checked)} />
@@ -382,24 +449,21 @@ export function CustomerManualQuotesDesk() {
 
               <div className="actions flexwrap">
                 <Action
-                  primary
+                  primary idempotent
                   disabled={!allAcksChecked || (Boolean(existingDraftCart) && cartChoice === "none")}
                   run={async (key) => {
+                    if (!allAcksChecked) return;
                     const res = await request(
                       "/me/manual-quotes/accept",
                       "POST",
                       {
-                        ...(tokenInput.trim() && !selectedQuoteId
-                          ? { token: tokenInput.trim() }
-                          : { quote_id: activeQuote.id }),
-                        expected_version: activeQuote.version,
+                        ...selection.payload,
                         acknowledgements: {
                           terms_accepted: termsAck,
                           scope_limitations_accepted: scopeAck,
                           storage_policy_accepted: storageAck,
                           no_aql_certification_accepted: aqlAck,
                         },
-                        ...(preview?.terms?.primaryTermsId ? { terms_version_id: preview.terms.primaryTermsId } : {}),
                         report_locale_set: reportLocales,
                         primary_report_locale: primaryLocale,
                         ...(existingDraftCart ? { existing_cart_choice: cartChoice } : {}),

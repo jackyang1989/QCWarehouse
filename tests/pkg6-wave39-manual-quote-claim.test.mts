@@ -277,7 +277,8 @@ let apparelCatId: string;
 let tShirtId: string;
 let merchantAId: string;
 
-async function createVerifiedGuestInquiry(email: string, subject: string, resetRateLimit = true) {
+async function createVerifiedGuestInquiry(email: string, subject: string, resetRateLimit = true,
+  serviceGroups?: Array<{group_id:string; service_type:string; product_type_code:string; base_qty:number}>) {
   if (resetRateLimit) {
     await pool.query(`DELETE FROM inquiry_verification_challenges`);
     await pool.query(`UPDATE inquiry_requests SET created_at = now() - interval '2 hours' WHERE created_at > now() - interval '1 hour'`);
@@ -297,6 +298,7 @@ async function createVerifiedGuestInquiry(email: string, subject: string, resetR
       category_id: apparelCatId,
       inquiry_type: "over_online_limit",
       subject,
+      ...(serviceGroups ? { service_groups: serviceGroups } : {}),
       description: "Custom bulk + >3 supplier side-by-side comparison requiring manual quote.",
       sample_count: 10,
       source_route: "/contact",
@@ -666,7 +668,11 @@ test("T39-1 (PUB-11): Guest inquiry -> verified identity claim -> idempotent ord
   assert.equal(sendItemsCtx.body.service_groups[1].group_short_code, `${orderPublicNo}-G2`);
 
   const {rows:[specialLine]} = await pool.query(
-    "SELECT id,org_id,attributes FROM order_lines WHERE order_id=$1 AND attributes->>'manual_quote_line_code'='MQ_INSPECT_LINE'",[orderId]);
+    `SELECT ol.id,ol.org_id,ol.attributes,ol.template_version_id,tv.template_key
+       FROM order_lines ol JOIN template_versions tv ON tv.id=ol.template_version_id
+      WHERE ol.order_id=$1 AND ol.attributes->>'manual_quote_line_code'='MQ_INSPECT_LINE'`,[orderId]);
+  assert.equal(specialLine.attributes.product_type_code, "t_shirt");
+  assert.equal(specialLine.template_key, "apparel-tops-inspection");
   assert.deepEqual(specialLine.attributes.special_inspection_checks,[approvedSpecialCheck]);
   const receiver = new Client();
   const inspector = new Client();
@@ -688,7 +694,12 @@ test("T39-1 (PUB-11): Guest inquiry -> verified identity claim -> idempotent ord
   const {body:compiled} = await receiver.fetch(`/staff/sampling-plans/${plan.id}/compile`,{});
   const taskPath = `/staff/inspection-tasks/${compiled.tasks[0].id}`;
   const {body:task} = await inspector.fetch(taskPath);
+  assert.equal(task.template_version_id, specialLine.template_version_id);
+  assert.equal(task.content.subcategory, "tops");
+  const attempts = task.content.measurement_policy.attempts;
+  assert.equal(attempts, 2, "The approved tops template requires two readings for each numeric check");
   const check = task.content.checks.find((item:any) => item.key === "m11_1");
+  assert.equal(check.type, "number");
   assert.equal(check.method,approvedSpecialCheck.method_en);
   assert.equal(check.unit,"cm");
   const {body:started} = await inspector.fetch(`${taskPath}/start`,{revision:task.revision});
@@ -714,7 +725,22 @@ test("T39-1 (PUB-11): Guest inquiry -> verified identity claim -> idempotent ord
   })));
   const {body:saved} = await inspector.fetch(`${taskPath}/results`,{revision:rev,results:[...baseResults,observation]},"PUT",200);
   rev = saved.revision;
-  await inspector.fetch(`${taskPath}/submit`,{revision:rev},"POST",409);
+  const {body: singleReading} = await inspector.fetch(`${taskPath}/submit`,{revision:rev},"POST",409);
+  assert.equal(singleReading.error.code, "INSPECTION_INCOMPLETE");
+  assert.match(singleReading.error.message, /at least 2 measurement attempts for Front Body Length HPS/);
+
+  // Spec 8.7: two in-tolerance readings keep the first value. This also applies
+  // to the approved numeric M11 check; its photo is still missing at this step.
+  const readings = task.content.checks.filter((item:any) => item.type === "number").map((item:any) => ({
+    item_key:item.key, component:item.component ?? "main", attempt:attempts, status:"RECORDED",
+    method:item.method, unit:item.unit, typed_value:item.key === check.key ? 4.3 : item.unit === "g" ? 11 : 10.1, is_final:false,
+  }));
+  assert(readings.some((row:any) => row.item_key === check.key));
+  const {body: measured} = await inspector.fetch(`${taskPath}/results`,{revision:rev,results:readings},"PUT",200);
+  rev = measured.revision;
+  const {body: missingPhoto} = await inspector.fetch(`${taskPath}/submit`,{revision:rev},"POST",409);
+  assert.equal(missingPhoto.error.code, "INSPECTION_INCOMPLETE");
+  assert.match(missingPhoto.error.message, /Attach required evidence photo for Placket button spacing/);
   const evidence = await attachFixture();
   const {body:completed} = await inspector.fetch(`${taskPath}/results`,{revision:rev,results:[{...observation,evidence_ids:[evidence]}]},"PUT",200);
   await inspector.fetch(`${taskPath}/submit`,{revision:completed.revision});
@@ -1386,4 +1412,249 @@ test("QC-AUD-001: reproducible public examples, estimator, cart, submitted charg
   assert.equal(rows[0].price_cents,sample.amount_cents);
   assert.equal(rows[0].order_source,summary.book_version_id);
   assert.equal(rows[0].charge_source,summary.book_version_id);
+});
+
+// Use the same approved products, inspection templates and isolated demo
+// checkout as the earlier W39 cases. Do not fake a converted order or task.
+type QuotedLine = {
+  code: string; group_id?: string; service_type: string; product_type_code?: string;
+  quantity: number; unit_cents: number; amount_cents: number; label_en: string; label_zh: string;
+};
+async function issueProductQuote(inquiryId: string, lines: QuotedLine[], days: number | null, expected = 200) {
+  const { body: draft } = await adminClient.fetch(`/staff/admin/inquiries/${inquiryId}/quotes`, {
+    currency: "USD", locale: "en-US", line_items: lines,
+    scope_summary_en: "Review the products according to the services listed.",
+    scope_summary_zh: "按报价所列服务核对商品。",
+    terms_conditions_en: "Start after check-in of the listed items.",
+    terms_conditions_zh: "以所列商品点收完成为起算条件。",
+    turnaround_business_days: days,
+    valid_until: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+  }, "POST", 201);
+  const path = "/staff/admin/manual-quotes/" + draft.quote.id;
+  const {body: submitted} = await adminClient.fetch(path + "/submit", { expected_revision: draft.quote.revision });
+  return (await reviewerClient.fetch(path + "/approve-send", {
+    expected_revision: submitted.quote.revision, note: "Verify exact issued item scope",
+  }, "POST", expected)).body;
+}
+
+const productLines: QuotedLine[] = [
+  { code: "UPPER", group_id: "g-upper", service_type: "inspection", product_type_code: "hoodie",
+    quantity: 2, unit_cents: 800, amount_cents: 1600, label_en: "Hoodie inspection", label_zh: "卫衣质检" },
+  { code: "LOWER", group_id: "g-lower", service_type: "inspection", product_type_code: "sweatpants",
+    quantity: 3, unit_cents: 1500, amount_cents: 4500, label_en: "Jogger inspection", label_zh: "运动裤质检" },
+];
+
+async function expectNoProductConversion(sent: any, code: string) {
+  const id = sent.quote.id;
+  const {body: preview} = await clientA.fetch("/me/manual-quotes/" + id);
+  assert.equal(preview.quote.can_accept, false);
+  assert.equal(preview.quote.can_decline, true);
+  assert.equal(preview.quote.acceptance_block, code);
+  const {body: rejected} = await clientA.fetch("/me/manual-quotes/accept", {
+    quote_id: id, expected_version: sent.quote.current_version, acknowledgements: fullAcks,
+    existing_cart_choice: "keep_existing_separate", initiate_payment: false,
+  }, "POST", 409);
+  assert.equal(rejected.error.code, code);
+  const results = await pool.query(
+    `SELECT (SELECT count(*)::int FROM structured_manual_quote_claims WHERE quote_id=$1) claims,
+            (SELECT count(*)::int FROM orders WHERE structured_manual_quote_id=$1) orders,
+            (SELECT count(*)::int FROM commerce_carts WHERE source_manual_quote_id=$1) carts`, [id]);
+  assert.deepEqual(results.rows[0], {claims:0, orders:0, carts:0});
+}
+
+test("T39-5: two non-default products remain bound through approval, conversion, settlement and compiled task", async () => {
+  assert.equal(process.env.QCW_DEMO, "1");
+  const groups = productLines.map(l => ({
+    group_id:l.group_id!, product_type_code:l.product_type_code!, service_type:l.service_type, base_qty:l.quantity,
+  }));
+  const {inquiryId} = await createVerifiedGuestInquiry(customerA.email, "T39-5 Two approved product identities", true, groups);
+  const wrong = await issueProductQuote(inquiryId, [{...productLines[0], product_type_code:"t_shirt"}, productLines[1]], 7, 409);
+  assert.equal(wrong.error.code, "QUOTE_PRODUCT_UNVERIFIED");
+  const earlier = await issueProductQuote(inquiryId, productLines, 6);
+  const checkEarlier = async () => {
+    const {body: live} = await clientA.fetch("/me/manual-quotes/" + earlier.quote.id);
+    assert.equal(live.quote.status, "sent");
+    assert.equal(live.quote.can_accept, true);
+    assert.equal(live.quote.turnaround_business_days, 6);
+    assert.equal(live.quote.snapshot_hash, earlier.version_snapshot.snapshot_hash);
+    const {rows} = await pool.query(`SELECT v.quote_id FROM structured_manual_quote_versions v
+      JOIN structured_manual_quotes q ON q.id=v.quote_id WHERE q.inquiry_id=$1`, [inquiryId]);
+    assert.deepEqual(rows, [{quote_id: earlier.quote.id}], "No version issued for a rejected replacement");
+  };
+  const missingDays = await issueProductQuote(inquiryId, productLines, null, 409);
+  assert.equal(missingDays.error.code, "QUOTE_TURNAROUND_UNVERIFIED");
+  await checkEarlier();
+  const noGroupIds = await issueProductQuote(inquiryId, productLines.map(line => ({...line, group_id:undefined})), 7, 409);
+  assert.equal(noGroupIds.error.code, "QUOTE_PRODUCT_UNVERIFIED");
+  await checkEarlier();
+  const sent = await issueProductQuote(inquiryId, productLines, 7);
+  const {body:{quote: before, terms}} = await clientA.fetch("/me/manual-quotes/" + sent.quote.id);
+  assert.equal(before.can_accept, true);
+  assert.equal(before.turnaround_business_days, 7);
+  const names = (await pool.query("SELECT code,name_en,name_zh FROM catalog_product_types WHERE code=ANY($1::text[]) ORDER BY code",
+    [["hoodie", "sweatpants"]])).rows;
+  for (const preview of [before, (await new Client().fetch("/public/manual-quotes/" + sent.guest_view_token)).body]) {
+    assert.equal(preview.total_cents, 6100);
+    assert.equal(preview.terms_conditions_en, "Start after check-in of the listed items.");
+    assert.equal(preview.terms_conditions_zh, "以所列商品点收完成为起算条件。");
+    assert.deepEqual(preview.line_items.map((line: any) => ({
+      code:line.product_type_code, name_en:line.product_name_en, name_zh:line.product_name_zh,
+    })), names);
+    assert.doesNotMatch(JSON.stringify(preview), /product_binding_hash|template_version_id|product_id|capability_id/);
+  }
+  const ids: string[] = terms.termsVersionIds;
+  assert.deepEqual(terms.snapshot.map((doc: any) => doc.doc_type).sort(), ["privacy","report_notice","restricted_items","terms"]);
+  const consentId = terms.primaryTermsId;
+  const body = { token: sent.guest_view_token, expected_version: before.version, acknowledgements: fullAcks,
+    terms_version_id:consentId, terms_version_ids:[...ids].reverse(),
+    channel: "stripe", existing_cart_choice:"keep_existing_separate" };
+  const stale = { ...body, expected_version: earlier.quote.current_version };
+  const wrongVersion = await clientA.fetch("/me/manual-quotes/accept", stale, "POST", 409);
+  assert.equal(wrongVersion.body.error.code, "QUOTE_VERSION_MISMATCH");
+  assert.equal((await clientA.fetch("/me/manual-quotes/" + earlier.quote.id)).body.quote.status, "superseded");
+  const privacyId = terms.snapshot.find((doc: any) => doc.doc_type === "privacy").id;
+  for (const invalid of [[], ids.filter(id => id !== privacyId), ids.map(id => id === privacyId ? randomUUID() : id),
+    [...ids, randomUUID()], [...ids, consentId]]) {
+    const denied = await clientA.fetch("/me/manual-quotes/accept", { ...body, terms_version_ids:invalid }, "POST", 409);
+    assert.equal(denied.body.error.code, "TERMS_VERSION_STALE");
+  }
+  assert.equal((await pool.query("SELECT 1 FROM structured_manual_quote_claims WHERE quote_id=$1", [sent.quote.id])).rowCount, 0);
+
+  // Never downgrade to a different template/product when the approved one is disabled.
+  const hidden = await pool.query("UPDATE catalog_product_types SET public_sellable=false WHERE code='sweatpants' AND public_sellable RETURNING id");
+  assert.equal(hidden.rowCount, 1);
+  try { await expectNoProductConversion(sent, "QUOTE_PRODUCT_UNVERIFIED"); }
+  finally { await pool.query("UPDATE catalog_product_types SET public_sellable=true WHERE id=$1", [hidden.rows[0].id]); }
+  const offer = await pool.query("UPDATE service_offers SET enabled=false WHERE sku_code='apparel-sub-bottoms-inspection-1' AND enabled RETURNING id");
+  assert.equal(offer.rowCount, 1);
+  try { await expectNoProductConversion(sent, "QUOTE_PRODUCT_UNVERIFIED"); }
+  finally { await pool.query("UPDATE service_offers SET enabled=true WHERE id=$1", [offer.rows[0].id]); }
+  const product = await pool.query(`UPDATE catalog_product_types SET capability_status='requires_capability_approval'
+    WHERE code='hoodie' AND capability_status='ready' RETURNING id`);
+  assert.equal(product.rowCount, 1);
+  try { await expectNoProductConversion(sent, "QUOTE_PRODUCT_UNVERIFIED"); }
+  finally { await pool.query("UPDATE catalog_product_types SET capability_status='ready' WHERE id=$1", [product.rows[0].id]); }
+
+  const key = randomUUID();
+  const accepted = await Promise.all([key, key].map(k => clientA.fetch("/me/manual-quotes/accept", body, "POST", 200, k)));
+  assert.equal(accepted[0].body.order_id, accepted[1].body.order_id);
+  assert.equal(accepted[0].body.charge_item_id, accepted[1].body.charge_item_id);
+  const {order_id: orderId, attempt_id: attemptId, charge_item_id: chargeId} = accepted[0].body;
+  const {rows:[consent]} = await pool.query("SELECT terms_version_ids FROM consents WHERE order_id=$1", [orderId]);
+  assert.deepEqual([...consent.terms_version_ids].sort(), [...ids].sort());
+  async function rejectDifferentVersion() {
+    const denied = await clientA.fetch("/me/manual-quotes/accept", stale, "POST", 409, key);
+    assert.equal(denied.body.error.code, "QUOTE_VERSION_MISMATCH");
+    const {rows} = await pool.query("SELECT id FROM payments WHERE charge_item_id=$1", [chargeId]);
+    assert.deepEqual(rows,[{id:attemptId}], "A wrong-version retry must not open another payment");
+  }
+  await rejectDifferentVersion();
+  await clientA.fetch("/checkout/demo/" + attemptId, {});
+  await rejectDifferentVersion();
+  const result = (await pool.query(
+    `SELECT ol.id, ol.org_id, ol.template_version_id, pt.code, g.quoted_total_cents, ol.quantity,
+            tv.content->>'subcategory' AS template_group, ol.attributes->>'product_type_code' AS line_product,
+            ol.attributes->>'manual_quote_group_id' AS source_group, o.submission_snapshot->'lines' AS frozen,
+            ci.amount_cents, o.price_cents
+       FROM order_lines ol JOIN orders o ON o.id=ol.order_id
+       JOIN commerce_service_groups g ON g.id=(ol.attributes->>'service_group_id')::uuid
+       JOIN catalog_product_types pt ON pt.id=g.catalog_product_type_id
+       JOIN template_versions tv ON tv.id=ol.template_version_id
+       JOIN structured_manual_quote_claims c ON c.converted_order_id=ol.order_id
+       JOIN charge_items ci ON ci.id=c.initial_charge_item_id
+      WHERE o.structured_manual_quote_id=$1 AND o.paid_at IS NOT NULL ORDER BY pt.code`, [sent.quote.id])).rows;
+  assert.equal(result.length, 2);
+  for (const [i, line] of result.entries()) {
+    const expected = productLines[i];
+    assert.equal(line.code, expected.product_type_code);
+    assert.equal(line.line_product, expected.product_type_code);
+    assert.equal(line.source_group, expected.group_id);
+    assert.equal(line.template_group, i ? "bottoms" : "tops");
+    assert.equal(line.quantity, expected.quantity);
+    assert.equal(line.quoted_total_cents, expected.amount_cents);
+    assert.equal(line.amount_cents, 6100);
+    assert.equal(line.price_cents, 6100);
+    const frozen = line.frozen.find((entry:any) => entry.order_line_id === line.id);
+    assert.equal(frozen.template_version_id, line.template_version_id);
+    assert.equal(frozen.amount_cents, expected.amount_cents);
+    assert.equal(frozen.business_days, 7);
+  }
+
+  // Replay of an already-paid quote must not remap or recreate the order.
+  await pool.query("UPDATE catalog_product_types SET public_sellable=false WHERE id=$1", [hidden.rows[0].id]);
+  try {
+    const replay = (await clientA.fetch("/me/manual-quotes/accept", body, "POST", 200, key)).body;
+    assert.equal(replay.order_id, orderId);
+    assert.equal(replay.state, "paid");
+    assert.equal(replay.already_claimed, true);
+  } finally { await pool.query("UPDATE catalog_product_types SET public_sellable=true WHERE id=$1", [hidden.rows[0].id]); }
+
+  const receiver = new Client();
+  await receiver.loginWithMfa("receiving@qcw.test");
+  const {rows:[operator]} = await pool.query("SELECT user_id FROM user_emails WHERE normalized_email='receiving@qcw.test'");
+  for (const line of result) {
+    const pkgId = randomUUID(), itemId = randomUUID();
+    await pool.query(`INSERT INTO packages(id,code,org_id,received_by,received_at,received_quantity,state)
+      VALUES($1,$2,$3,$4,now(),1,'checked_in')`, [pkgId,`P-${randomUUID().slice(0,6).toUpperCase()}`,line.org_id,operator.user_id]);
+    await pool.query(`INSERT INTO warehouse_items(id,code,org_id,package_id,intake_batch_id,identity_state,condition_state,custody_state,received_at)
+      VALUES($1,$2,$3,$4,$5,'identified','good','stored',now())`,
+      [itemId,`S-${randomUUID().slice(0,6).toUpperCase()}`,line.org_id,pkgId,randomUUID()]);
+    await receiver.fetch(`/staff/packages/${pkgId}/identify`, {
+      revision:1, mode:"same_scope_batch", item_ids:[itemId], order_line_id:line.id, auto_create_print_job:false, require_label_readback:false,
+    });
+    const {body:{plan}} = await receiver.fetch("/staff/sampling-plans/lock", {
+      order_id:orderId, order_line_id:line.id, selection_method:"designated_samples", designated_item_ids:[itemId], allow_partial_batch:true,
+    }, "POST", 201);
+    const {body:compiled} = await receiver.fetch(`/staff/sampling-plans/${plan.id}/compile`, {});
+    const {rows:[task]} = await pool.query(`SELECT t.template_version_id,b.batch_sla_days
+      FROM inspection_tasks t JOIN compiled_task_batches b ON b.id=t.compiled_batch_id
+      WHERE t.id=$1 AND t.order_line_id=$2`, [compiled.tasks[0].id,line.id]);
+    assert.deepEqual(task, {template_version_id:line.template_version_id, batch_sla_days:7});
+  }
+});
+
+test("T39-6: unbound, unknown or reference-less consultations stay readable and declinable, never converted", async () => {
+  // Old ungrouped consultations did not require an explicit turnaround.
+  const legacy = await createVerifiedGuestInquiry(customerA.email, "T39-6 consultation without a turnaround");
+  const missingDays = await issueProductQuote(legacy.inquiryId, [{...productLines[0], group_id:undefined}], null);
+  await expectNoProductConversion(missingDays, "QUOTE_TURNAROUND_UNVERIFIED");
+  const publicQuote = (await new Client().fetch("/public/manual-quotes/" + missingDays.guest_view_token)).body;
+  assert.equal(publicQuote.turnaround_business_days, null);
+  assert.equal(publicQuote.can_decline, true);
+  await clientA.fetch(`/me/manual-quotes/${missingDays.quote.id}/decline`, {reason:"Please confirm the turnaround first."});
+  assert.equal((await clientA.fetch("/me/manual-quotes/" + missingDays.quote.id)).body.quote.status, "declined");
+  for (const [index, line] of [
+    { ...productLines[0], product_type_code:undefined },
+    { ...productLines[0], product_type_code:"unavailable_product" },
+    { ...productLines[0], service_type:"reference_match" },
+  ].entries()) {
+    const {inquiryId} = await createVerifiedGuestInquiry(customerA.email, "T39-6 advisory item " + index);
+    const sent = await issueProductQuote(inquiryId, [{...line, group_id:undefined}], 7);
+    await expectNoProductConversion(sent, "QUOTE_PRODUCT_UNVERIFIED");
+    const {body: publicView} = await new Client().fetch("/public/manual-quotes/" + sent.guest_view_token);
+    assert.equal(publicView.status, "sent");
+    assert.equal(publicView.line_items[0].product_type_code, line.product_type_code ?? null);
+    await clientA.fetch(`/me/manual-quotes/${sent.quote.id}/decline`, {reason:"Please clarify the product and reissue."});
+    assert.equal((await clientA.fetch("/me/manual-quotes/" + sent.quote.id)).body.quote.status, "declined");
+  }
+});
+
+test("T39-7: identical products and quantities keep distinct inspection and comparison services in both previews", async () => {
+  const lines = ["inspection","compare"].map((service, i) => ({
+    ...productLines[0], code:"ITEM" + i, group_id:"group" + i, service_type:service, label_en:"Hoodie", label_zh:"卫衣",
+  }));
+  const groups = lines.map(line => ({group_id:line.group_id, product_type_code:"hoodie", service_type:line.service_type, base_qty:2}));
+  const {inquiryId} = await createVerifiedGuestInquiry(customerA.email, "T39-7 distinct service identity", true, groups);
+  const sent = await issueProductQuote(inquiryId, lines, 7);
+  const {body: staff} = await reviewerClient.fetch("/staff/admin/inquiries/" + inquiryId);
+  const issued = staff.versions.find((v:any) => v.id === sent.version_snapshot.id).snapshot;
+  const customer = (await clientA.fetch("/me/manual-quotes/" + sent.quote.id)).body.quote;
+  assert.equal(customer.can_accept, true);
+  const guest = (await new Client().fetch("/public/manual-quotes/" + sent.guest_view_token)).body;
+  for (const view of [issued, customer, guest]) {
+    assert.deepEqual(view.line_items.map((item:any) => [item.product_type_code, item.service_type, item.quantity, item.amount_cents]),
+      [["hoodie","inspection",2,1600],["hoodie","compare",2,1600]]);
+    assert.deepEqual(view.executable_capabilities, []);
+    assert.equal(view.total_cents, 3200);
+  }
 });

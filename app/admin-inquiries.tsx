@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from "react";
 import { hasStaffAccess, staffAccess } from "../packages/core/staff-access";
 import { t } from "../packages/core/i18n/messages";
 import { useLocale } from "./locale-context";
+import { manualQuoteServiceLabel } from "./public-manual-quote";
 import { inquiryHref, inquirySource, linkedInquiry, sameInquiry } from "./inquiry-reference";
 import type { Actor } from "../packages/core/common";
 import { Empty, ErrorBlock, Panel, request, RequestError, Table, Tag, useLoad, useWorkspaceStamp } from "./ui";
@@ -56,6 +57,11 @@ type QuoteTerms = {
   quote_no: string;
   line_items: Array<{
     code: string;
+    group_id?: string | null;
+    product_type_code?: string | null;
+    product_name_en?: string;
+    product_name_zh?: string;
+    service_type?: string;
     label_en: string;
     label_zh: string;
     quantity: number;
@@ -103,7 +109,7 @@ type InquiryDetailResp = {
     description: string;
     internal_notes: string | null;
     closed_reason: string | null;
-    service_groups_snapshot: unknown[];
+    service_groups_snapshot: InquiryGroup[];
     estimate_summary_snapshot: Record<string, unknown> | null;
   };
   quotes: QuoteRecord[];
@@ -154,13 +160,15 @@ function useWords() {
     const key = "state." + value, label = t(locale, key);
     return label === key ? l("尚未确认", "Unconfirmed") : label;
   };
-  return { l, state };
+  return { l, state, isZh: locale === "zh-CN" };
 }
 
 function quoteError(error: RequestError): Words {
   if (error.code === "STAFF_REAUTH_REQUIRED") return ["请重新登录并完成 MFA 验证后再审批。", "Sign in again and complete MFA before approving."];
   if (error.code === "SELF_REVIEW_FORBIDDEN") return ["不能审批本人拟定或提交的报价。", "You cannot approve a quote you drafted or submitted."];
   if (error.code === "MANUAL_QUOTE_PREVIOUS_ORDER_UNRESOLVED") return ["须先取消原订单并核清其付款状态，才能继续替换报价。", "The earlier order must be cancelled and its payment status verified before issuing a replacement quote."];
+  if (error.code === "QUOTE_TURNAROUND_UNVERIFIED") return ["请核实交期，撤回待审批稿后重新报价。", "Confirm the turnaround, withdraw the draft under review and reissue the quote."];
+  if (error.code === "QUOTE_PRODUCT_UNVERIFIED") return ["请核对原咨询的商品、组别和可用服务模板。撤回有误的送审稿，按实际范围重新报价。", "Check the inquiry’s products, groups and available templates. Withdraw the incorrect draft and issue a corrected quote."];
   if (error.code === "QUOTE_STALE") return ["定价依据已变更，签发前请重新核价。", "Pricing has changed. Review the current rates before issuing this quote."];
   if (error.code === "INQUIRY_CLOSED") return ["咨询已关闭或转单，不能再起草或签发报价。", "This inquiry is closed or converted. No new quote can be drafted or issued."];
   if (error.code === "INVALID_VALID_UNTIL") return ["请检查报价有效期，提交或审批时须至少剩余 5 分钟。", "Check the expiry date. More than five minutes must remain for submission or approval."];
@@ -182,7 +190,7 @@ function hasTerms(q: QuoteTerms) {
 
 // For approval use only the selected quote revision. For history use only the issued snapshot.
 export function ReadOnlyQuoteTerms({quote: q}: {quote: QuoteTerms}) {
-  const { l } = useWords();
+  const { l, isZh } = useWords();
   if (!hasTerms(q)) return <ErrorBlock error={l("报价明细不完整，请重新读取。", "Quote details are incomplete. Reload the inquiry.")} />;
   const pair = (en: string, zh: string) => <>
     <div lang="en" style={{whiteSpace:"pre-wrap"}}>EN · {en || "—"}</div>
@@ -191,6 +199,12 @@ export function ReadOnlyQuoteTerms({quote: q}: {quote: QuoteTerms}) {
   return <div className="small" style={{display:"grid", gap:8, minWidth:0}}>
     {q.line_items.map((line, index) => <div key={index}>
       <strong>{l("服务项目", "Service")} {index + 1} · {line.code}</strong>
+      <div>{l("服务类型", "Service type")}: {manualQuoteServiceLabel(line.service_type, isZh)}</div>
+      <div>{l("商品", "Product")}: {line.product_type_code
+        ? [l(line.product_name_zh ?? "", line.product_name_en ?? ""), line.product_type_code].filter(Boolean).join(" · ")
+        : l("未核实，须补正后方可转单", "Unverified. Reissue before conversion.")}
+        {line.group_id && <> · {l("组", "Group")} {line.group_id}</>}
+      </div>
       {pair(line.label_en, line.label_zh)}
       <div>{l("件数", "Quantity")}: {line.quantity} · {l("单价", "Unit price")}: {fmtMoney(line.unit_cents, q.currency)} · {l("金额", "Line total")}: {fmtMoney(line.amount_cents, q.currency)}</div>
       {line.fulfillment_checks?.map((check, n) => <div key={n}>
@@ -340,6 +354,55 @@ function InquiryDetail(props: InquiryProps) {
   return <QuoteEditor {...props} detail={detail} detailLoad={detailLoad} />;
 }
 
+type InquiryGroup = {
+  group_id: string; product_type_code: string; service_type: "inspection" | "compare" | "reference_match"; base_qty: number;
+};
+type CatalogProduct = { code: string; name_zh: string; name_en: string };
+type DraftGroup = {
+  product: string; service: InquiryGroup["service_type"]; quantity: string; unit: string;
+  labelEn: string; labelZh: string; checks: SpecialInspectionCheck[];
+};
+
+export function inquiryQuoteGroups(groups: InquiryGroup[]): DraftGroup[] {
+  return (groups.length ? groups : [null]).map(group => ({
+    product: group?.product_type_code ?? "", service: group?.service_type ?? "inspection",
+    quantity: String(group?.base_qty ?? 1), unit: "", labelEn: "", labelZh: "", checks: [],
+  }));
+}
+
+export function draftQuoteItems(lines: DraftGroup[], groups: InquiryGroup[], catalog: CatalogProduct[]) {
+  if (!lines.length || (groups.length && groups.length !== lines.length)) return null;
+  const items = [];
+  for (const [index, line] of lines.entries()) {
+    const source = groups[index];
+    const product = catalog.find(p => p.code === line.product);
+    const qty = Number(line.quantity), unit = Number(line.unit);
+    if (!product || !line.unit.trim() || !Number.isSafeInteger(qty) || qty < 1 ||
+        !Number.isSafeInteger(unit) || unit < 0 || !Number.isSafeInteger(qty * unit) ||
+        line.service === "reference_match" || (line.service === "compare" && (line.checks.length || ![2, 3].includes(qty))) ||
+        (source && (!source.group_id || source.product_type_code !== product.code || source.service_type !== line.service))) return null;
+    items.push({
+      code: "CUSTOM_MANUAL_" + String(index + 1).padStart(2, "0"),
+      group_id: source?.group_id ?? "manual-" + (index + 1),
+      product_type_code: product.code,
+      service_type: line.checks.length ? "custom_manual" : line.service,
+      ...(line.checks.length ? { fulfillment_checks: line.checks } : {}),
+      label_en: line.labelEn.trim() || product.name_en,
+      label_zh: line.labelZh.trim() || product.name_zh,
+      quantity: qty, unit_cents: unit, amount_cents: qty * unit, is_manual_override: false,
+    });
+  }
+  return items.some(item => item.amount_cents > 0) ? items : null;
+}
+
+// No assumed turnaround, measurement count or capabilities. The actual
+// fulfillment template is resolved from the selected product on the server.
+export function draftQuoteScope(turnaround: string, en: string, zh: string) {
+  const days = Number(turnaround);
+  if (!Number.isSafeInteger(days) || days < 1 || days > 120 || en.trim().length < 4 || zh.trim().length < 2) return null;
+  return {turnaround_business_days: days, scope_summary_en: en.trim(), scope_summary_zh: zh.trim()};
+}
+
 function QuoteEditor({actor, row, refreshing, reload, detail, detailLoad}: InquiryProps & {
   detail: InquiryDetailResp; detailLoad: ReturnType<typeof useLoad>;
 }) {
@@ -355,20 +418,18 @@ function QuoteEditor({actor, row, refreshing, reload, detail, detailLoad}: Inqui
   const canOpenCase = hasStaffAccess(actor.roles, staffAccess.orders);
 
   // Draft builder form state
-  const [lineLabelEn, setLineLabelEn] = useState("Custom Apparel Inspection Package");
-  const [lineLabelZh, setLineLabelZh] = useState("定制服装实物检验服务包");
-  const [lineQty, setLineQty] = useState("120");
-  const [lineUnitCents, setLineUnitCents] = useState("2500");
-  const [scopeEn, setScopeEn] = useState("Piece-by-piece visual workmanship and 5-point flat measurement inspection.");
-  const [scopeZh, setScopeZh] = useState("逐件外观工艺核验及 5 点平铺尺寸实测。");
+  const catalogLoad = useLoad("/catalog");
+  const products: CatalogProduct[] = !catalogLoad.error && !catalogLoad.refreshing &&
+    Array.isArray(catalogLoad.data?.knowledge_catalog?.product_types) ? catalogLoad.data.knowledge_catalog.product_types : [];
+  const groups = detail.inquiry.service_groups_snapshot;
+  const [lines, setLines] = useState(() => inquiryQuoteGroups(groups));
+  const draftItems = draftQuoteItems(lines, groups, products);
+  const [turnaroundDays, setTurnaroundDays] = useState("");
+  const [scopeEn, setScopeEn] = useState("");
+  const [scopeZh, setScopeZh] = useState("");
+  const terms = draftQuoteScope(turnaroundDays, scopeEn, scopeZh);
   const [validDays, setValidDays] = useState("7");
-  const [turnaroundDays, setTurnaroundDays] = useState("4");
   const [internalCostNote, setInternalCostNote] = useState("");
-  const [fulfillmentChecks,setFulfillmentChecks] = useState<SpecialInspectionCheck[]>([]);
-  const updateCheck = (index:number,patch:Partial<SpecialInspectionCheck>) => {
-    setFulfillmentChecks(current => current.map((check,position) => position === index ? {...check,...patch} : check));
-  };
-
   if (refreshing || detailLoad.refreshing) return <p id="inquiry-detail" role="status">{l("正在核对咨询…", "Checking inquiry details…")}</p>;
   const open = !["closed", "converted"].includes(detail.inquiry.status);
 
@@ -417,8 +478,7 @@ function QuoteEditor({actor, row, refreshing, reload, detail, detailLoad}: Inqui
   }
 
   async function createQuoteDraft() {
-    const qty = Math.max(1, Math.floor(Number(lineQty) || 1));
-    const unit = Math.max(0, Math.floor(Number(lineUnitCents) || 0));
+    if (!draftItems || !terms) return;
     const days = Math.max(1, Math.min(60, Math.floor(Number(validDays) || 7)));
     const validUntil = new Date(Date.now() + days * 86_400_000).toISOString();
     await runAction("draft", () => request(
@@ -427,26 +487,11 @@ function QuoteEditor({actor, row, refreshing, reload, detail, detailLoad}: Inqui
         {
           currency: "USD",
           locale: "en-US",
-          line_items: [
-            {
-              code: "CUSTOM_MANUAL_01",
-              service_type: fulfillmentChecks.length ? "custom_manual" : "inspection",
-              ...(fulfillmentChecks.length ? {fulfillment_checks:fulfillmentChecks} : {}),
-              label_en: lineLabelEn.trim(),
-              label_zh: lineLabelZh.trim(),
-              quantity: qty,
-              unit_cents: unit,
-              amount_cents: qty * unit,
-              is_manual_override: false,
-            },
-          ],
+          line_items: draftItems,
           discount_cents: 0,
-          scope_summary_en: scopeEn.trim(),
-          scope_summary_zh: scopeZh.trim(),
-          executable_capabilities: ["visual_workmanship", "flat_measurement"],
+          ...terms,
           exclusions_en: "Excludes destructive lab testing and international freight.",
           exclusions_zh: "不含破坏性实验室测试及国际段运费。",
-          turnaround_business_days: Math.max(1, Math.floor(Number(turnaroundDays) || 4)),
           terms_conditions_en: "Turnaround begins after all parcels arrive and pass intake check-in.",
           terms_conditions_zh: "交期自全部包裹到仓完成点收建档后起算。",
           internal_cost_note: internalCostNote.trim() || null,
@@ -494,7 +539,10 @@ function QuoteEditor({actor, row, refreshing, reload, detail, detailLoad}: Inqui
           {detail.quotes.length === 0 && <Empty>{l("此咨询尚无人工报价。", "No manual quote has been drafted for this inquiry.")}</Empty>}
           {detail.quotes.map(q => {
             const independent = !!q.submitted_by && !!q.updated_by && q.submitted_by !== actor.id && q.updated_by !== actor.id;
-            const canIssue = canApprove && independent && open && hasTerms(q);
+            const missingTurnaround = (groups.length > 0 || (Array.isArray(q.line_items) && q.line_items.some(item => item.group_id != null))) &&
+              (!Number.isSafeInteger(q.turnaround_business_days) || !q.turnaround_business_days ||
+                q.turnaround_business_days < 1 || q.turnaround_business_days > 120);
+            const canIssue = canApprove && independent && open && hasTerms(q) && !missingTurnaround;
             return <div key={q.id} className="line-note" style={{display:"grid", gap:8}}>
               <div className="row flexwrap" style={{justifyContent:"space-between", gap:8}}>
                 <strong>{q.quote_no} · v{q.current_version} · {l("修订", "Revision")} {q.revision}</strong>
@@ -506,7 +554,15 @@ function QuoteEditor({actor, row, refreshing, reload, detail, detailLoad}: Inqui
               {["draft", "in_review"].includes(q.status) ? <>
                 <strong>{q.status === "in_review" ? l("本次送审内容（只读）", "Submitted for review (read-only)") : l("草稿明细（只读）", "Draft details (read-only)")}</strong>
                 <ReadOnlyQuoteTerms quote={q} />
+                {missingTurnaround && open && <p role="alert">
+                  {l("尚无有效交期，不能签发。请先撤回此稿，核实后", "A confirmed turnaround is required. Withdraw this draft, verify it and ")}
+                  <a href="#quote-product-editor">{l("重新报价", "prepare a corrected quote")}</a>{l("。", ".")}
+                </p>}
               </> : <div className="small muted">{l(q.scope_summary_zh, q.scope_summary_en)}</div>}
+              {open && !q.converted_order_public_no && q.status === "sent" && <p className="small">
+                {l("若商品、模板或交期无法确认，请核实原咨询并", "If a product, template or turnaround is unconfirmed, verify the original inquiry and ")}
+                <a href="#quote-product-editor">{l("起草替换报价", "draft a replacement quote")}</a>
+              </p>}
               {q.converted_order_public_no && <div className="small">
                 {l("关联订单", "Linked order")}: {canOpenCase ? <Link className="code" href={"/admin/orders/" + q.converted_order_public_no}>{q.converted_order_public_no}</Link> : q.converted_order_public_no}
                 {" · "}{state(q.converted_order_state)} · {l("付款状态", "Payment")}: {state(q.claim_payment_status)}
@@ -517,7 +573,7 @@ function QuoteEditor({actor, row, refreshing, reload, detail, detailLoad}: Inqui
               {q.status === "in_review" && open && (!canApprove || !independent) &&
                 <span className="small muted">{l("须由其他具备审批权限的人员通过 MFA 审批签发。", "A different authorized reviewer must approve and issue this quote with MFA.")}</span>}
               <div className="actions">
-                {q.status === "draft" && open && hasTerms(q) && <button type="button" disabled={busy} className="button sm primary" onClick={() => void changeQuote(q,"submit")}>
+                {q.status === "draft" && open && hasTerms(q) && !missingTurnaround && <button type="button" disabled={busy} className="button sm primary" onClick={() => void changeQuote(q,"submit")}>
                   {l("提交非作者审批", "Submit for independent review")}
                 </button>}
                 {q.status === "in_review" && canIssue && <button type="button" disabled={busy} className="button sm primary" onClick={() => void changeQuote(q,"approve-send")}>
@@ -544,85 +600,125 @@ function QuoteEditor({actor, row, refreshing, reload, detail, detailLoad}: Inqui
           </details>)}
         </div>}
       </div>
-      {open && <aside style={{minWidth:0}}>
+      {open && <aside id="quote-product-editor" style={{minWidth:0}}>
         <h3>{l("起草新结构化报价草稿", "New quote draft")}</h3>
         <p className="muted small">{l("此表单创建新报价，不修改送审稿或已签发版本。", "This form creates a new quote. It does not edit submitted or issued versions.")}</p>
         <div style={{ display: "grid", gap: 10, gridTemplateColumns:"minmax(0, 1fr)" }}>
-          <label>
-            {l("英文服务行描述", "Service description (English)")}
-            <input value={lineLabelEn} onChange={(e) => setLineLabelEn(e.target.value)} />
-          </label>
-          <label>
-            {l("中文服务行描述", "Service description (Chinese)")}
-            <input value={lineLabelZh} onChange={(e) => setLineLabelZh(e.target.value)} />
-          </label>
-          <div className="fields">
-            <label>
-              {l("件数", "Quantity")}
-              <input type="number" min={1} value={lineQty} onChange={(e) => setLineQty(e.target.value)} />
-            </label>
-            <label>
-              {l("单价（美分 cents）", "Unit price (US cents)")}
-              <input type="number" min={0} value={lineUnitCents} onChange={(e) => setLineUnitCents(e.target.value)} />
-            </label>
-          </div>
+          {catalogLoad.error && <div role="alert">
+            {l("暂无法核实商品目录，不能保存新报价。", "Cannot verify the product catalog. Saving a new quote is unavailable.")}
+            <button type="button" className="button sm" onClick={catalogLoad.reload}>{l("重新加载", "Reload")}</button>
+          </div>}
+          {lines.map((line, index) => {
+            const source = groups[index];
+            const product = products.find(p => p.code === line.product);
+            const update = (patch: Partial<DraftGroup>) => setLines(current =>
+              current.map((prior, i) => i === index ? { ...prior, ...patch } : prior));
+            const fulfillmentChecks = line.checks;
+            const setFulfillmentChecks = (edit: (checks: SpecialInspectionCheck[]) => SpecialInspectionCheck[]) =>
+              update({checks: edit(fulfillmentChecks)});
+            const updateCheck = (n: number, patch: Partial<SpecialInspectionCheck>) =>
+              setFulfillmentChecks(checks => checks.map((check, i) => i === n ? { ...check, ...patch } : check));
+            return <fieldset className="field stack-xs" style={{minWidth:0}} key={index} disabled={busy}>
+              <legend>{l("服务组", "Service group")} {index + 1}{source && " · " + source.group_id}</legend>
+              <label>{l("商品类型", "Product type")}
+                <select value={line.product} disabled={!!source || !products.length}
+                  onChange={e => update({product:e.target.value, labelEn:"", labelZh:"", checks:[], unit:""})}>
+                  <option value="">{l("请先选择商品", "Select a product")}</option>
+                  {line.product && !product && <option value={line.product}>{line.product}</option>}
+                  {products.map(item => <option value={item.code} key={item.code}>{l(item.name_zh, item.name_en)} · {item.code}</option>)}
+                </select>
+              </label>
+              <label>{l("服务", "Service")}
+                <select value={line.service} disabled={!!source || !!line.checks.length}
+                  onChange={e => update({service:e.target.value as DraftGroup["service"], unit:""})}>
+                  <option value="inspection">{l("逐件质检", "Item inspection")}</option>
+                  <option value="compare">{l("横向对比", "Side-by-side comparison")}</option>
+                  {line.service === "reference_match" && <option value="reference_match">{l("确认样对照", "Reference matching")}</option>}
+                </select>
+              </label>
+              {source && !product && !catalogLoad.refreshing && <p role="alert">
+                {l("原商品已不可用。先通过工单核实品类及商品，不能代换其他商品。", "The requested product is unavailable. Clarify it in the case. Do not substitute another product.")}
+              </p>}
+              {line.service === "reference_match" && <p role="alert">
+                {l("此咨询未绑定有效确认样。请通过工单核实基准并引导客户在购物车选择有效确认样。", "This inquiry has no verified reference. Confirm the benchmark in the case and ask the customer to select it in their cart.")}
+              </p>}
+              <label>{l("英文服务行描述", "Service description (English)")}
+                <input value={line.labelEn} placeholder={product?.name_en} onChange={e => update({labelEn:e.target.value})} />
+              </label>
+              <label>{l("中文服务行描述", "Service description (Chinese)")}
+                <input value={line.labelZh} placeholder={product?.name_zh} onChange={e => update({labelZh:e.target.value})} />
+              </label>
+              <div className="fields">
+                <label>{line.service === "compare" ? l("对比件数（2 或 3）", "Comparison items (2 or 3)") : l("件数", "Quantity")}
+                  <input type="number" min={1} value={line.quantity} onChange={e => update({quantity:e.target.value})} />
+                </label>
+                <label>{l("单价（美分）", "Unit price (US cents)")}
+                  <input type="number" min={0} value={line.unit} onChange={e => update({unit:e.target.value})} />
+                </label>
+              </div>
+                {line.service === "inspection" && <fieldset className="field stack-xs" style={{minWidth:0}}>
+                  <legend>{l("逐件专项检查清单", "Per-item special checks")}</legend>
+                  {fulfillmentChecks.map((check,index) => <div className="form card flat" key={index}>
+                    <div className="fields">
+                      <label>{l("中文项目名", "Check name (Chinese)")}<input maxLength={120} value={check.label_zh}
+                        onChange={event => updateCheck(index,{label_zh:event.target.value})} /></label>
+                      <label>{l("英文项目名", "Check name (English)")}<input maxLength={120} value={check.label_en}
+                        onChange={event => updateCheck(index,{label_en:event.target.value})} /></label>
+                    </div>
+                    <label>{l("中文检查方法", "Method (Chinese)")}<textarea maxLength={200} value={check.method_zh}
+                      onChange={event => updateCheck(index,{method_zh:event.target.value})} /></label>
+                    <label>{l("英文检查方法", "Method (English)")}<textarea maxLength={200} value={check.method_en}
+                      onChange={event => updateCheck(index,{method_en:event.target.value})} /></label>
+                    <div className="fields">
+                      <label>{l("结果类型", "Result type")}<select value={check.result_type} onChange={event => updateCheck(index,
+                        event.target.value === "measurement" ? {result_type:"measurement",unit:"cm"} : {result_type:"observation",unit:undefined})}>
+                        <option value="observation">{l("文字观察", "Observation")}</option>
+                        <option value="measurement">{l("实测数值", "Measurement")}</option>
+                      </select></label>
+                      {check.result_type === "measurement" && <label>{l("实测单位", "Unit")}<select value={check.unit}
+                        onChange={event => updateCheck(index,{unit:event.target.value as SpecialInspectionCheck["unit"]})}>
+                        {["mm","cm","g","kg","count"].map(unit => <option key={unit} value={unit}>{unit === "count" ? l("个", "count") : unit}</option>)}
+                      </select></label>}
+                    </div>
+                    <label className="check"><input type="checkbox" checked={check.requires_photo}
+                      onChange={event => updateCheck(index,{requires_photo:event.target.checked})} /> {l("必须拍摄原件照片", "Original photo required")}</label>
+                    <button type="button" className="button sm" onClick={() => setFulfillmentChecks(current =>
+                      current.filter((_,position) => position !== index))}>{l("删除本项", "Remove check")}</button>
+                  </div>)}
+                  <button type="button" className="button sm" disabled={fulfillmentChecks.length >= 20} onClick={() =>
+                    setFulfillmentChecks(current => [...current,{
+                      label_zh:"",label_en:"",method_zh:"",method_en:"",result_type:"observation",requires_photo:true,
+                    }])}>{l("添加专项检查", "Add special check")}</button>
+                </fieldset>}
+              {!groups.length && lines.length > 1 && <button type="button" className="button sm" onClick={() =>
+                setLines(current => current.filter((_, i) => i !== index))}>{l("移除此组", "Remove group")}</button>}
+            </fieldset>;
+          })}
+          {!groups.length && <button type="button" className="button sm" disabled={busy || lines.length >= 50}
+            onClick={() => setLines(current => [...current, ...inquiryQuoteGroups([])])}>{l("添加服务组", "Add service group")}</button>}
           <div className="fields">
             <label>
               {l("有效天数", "Valid for (days)")}
               <input type="number" min={1} max={60} value={validDays} onChange={(e) => setValidDays(e.target.value)} />
             </label>
             <label>
-              {l("预计工作日", "Turnaround (business days)")}
-              <input type="number" min={1} max={120} value={turnaroundDays} onChange={(e) => setTurnaroundDays(e.target.value)} />
+              {l("已核实交期（工作日，必填）", "Confirmed turnaround (business days, required)")}
+              <input required type="number" min={1} max={120} value={turnaroundDays} onChange={(e) => setTurnaroundDays(e.target.value)} />
             </label>
           </div>
           <label>
-            {l("英文范围说明", "Scope (English)")}
-            <textarea value={scopeEn} onChange={(e) => setScopeEn(e.target.value)} />
+            {l("已核实范围（英文，必填）", "Confirmed scope (English, required)")}
+            <textarea required value={scopeEn} onChange={(e) => setScopeEn(e.target.value)} />
           </label>
           <label>
-            {l("中文范围说明", "Scope (Chinese)")}
-            <textarea value={scopeZh} onChange={(e) => setScopeZh(e.target.value)} />
+            {l("已核实范围（中文，必填）", "Confirmed scope (Chinese, required)")}
+            <textarea required value={scopeZh} onChange={(e) => setScopeZh(e.target.value)} />
           </label>
           <label>
             {l("内部成本备注（绝不向访客或客户暴露）", "Internal cost note (staff only)")}
             <input value={internalCostNote} onChange={(e) => setInternalCostNote(e.target.value)} placeholder={l("仅供内部核价备忘", "For internal pricing review")} />
           </label>
-          <fieldset className="field stack-xs" style={{minWidth:0}}>
-            <legend>{l("逐件专项检查清单", "Per-item special checks")}</legend>
-            {fulfillmentChecks.map((check,index) => <div className="form card flat" key={index}>
-              <div className="fields">
-                <label>{l("中文项目名", "Check name (Chinese)")}<input maxLength={120} value={check.label_zh}
-                  onChange={event => updateCheck(index,{label_zh:event.target.value})} /></label>
-                <label>{l("英文项目名", "Check name (English)")}<input maxLength={120} value={check.label_en}
-                  onChange={event => updateCheck(index,{label_en:event.target.value})} /></label>
-              </div>
-              <label>{l("中文检查方法", "Method (Chinese)")}<textarea maxLength={200} value={check.method_zh}
-                onChange={event => updateCheck(index,{method_zh:event.target.value})} /></label>
-              <label>{l("英文检查方法", "Method (English)")}<textarea maxLength={200} value={check.method_en}
-                onChange={event => updateCheck(index,{method_en:event.target.value})} /></label>
-              <div className="fields">
-                <label>{l("结果类型", "Result type")}<select value={check.result_type} onChange={event => updateCheck(index,
-                  event.target.value === "measurement" ? {result_type:"measurement",unit:"cm"} : {result_type:"observation",unit:undefined})}>
-                  <option value="observation">{l("文字观察", "Observation")}</option>
-                  <option value="measurement">{l("实测数值", "Measurement")}</option>
-                </select></label>
-                {check.result_type === "measurement" && <label>{l("实测单位", "Unit")}<select value={check.unit}
-                  onChange={event => updateCheck(index,{unit:event.target.value as SpecialInspectionCheck["unit"]})}>
-                  {["mm","cm","g","kg","count"].map(unit => <option key={unit} value={unit}>{unit === "count" ? l("个", "count") : unit}</option>)}
-                </select></label>}
-              </div>
-              <label className="check"><input type="checkbox" checked={check.requires_photo}
-                onChange={event => updateCheck(index,{requires_photo:event.target.checked})} /> {l("必须拍摄原件照片", "Original photo required")}</label>
-              <button type="button" className="button sm" onClick={() => setFulfillmentChecks(current =>
-                current.filter((_,position) => position !== index))}>{l("删除本项", "Remove check")}</button>
-            </div>)}
-            <button type="button" className="button sm" disabled={fulfillmentChecks.length >= 20} onClick={() =>
-              setFulfillmentChecks(current => [...current,{
-                label_zh:"",label_en:"",method_zh:"",method_en:"",result_type:"observation",requires_photo:true,
-              }])}>{l("添加专项检查", "Add special check")}</button>
-          </fieldset>
-          <button type="button" className="button primary sm" disabled={busy} onClick={() => void createQuoteDraft()}>
+          <button type="button" className="button primary sm" disabled={busy || !draftItems || !terms} onClick={() => void createQuoteDraft()}>
             {l("保存报价草稿", "Save quote draft")}
           </button>
         </div>

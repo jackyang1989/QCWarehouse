@@ -11,6 +11,8 @@ type ManualQuoteLine = {
   group_id?: string | null;
   service_type: string;
   product_type_code?: string | null;
+  product_name_zh?: string;
+  product_name_en?: string;
   label_en: string;
   label_zh: string;
   quantity: number;
@@ -70,6 +72,57 @@ function statusTone(status: string): "green" | "yellow" | "red" | "blue" | "outl
   if (status === "expired" || status === "superseded") return "yellow";
   if (status === "claimed") return "blue";
   return "outline";
+}
+
+// Use only the service on the selected revision / issued line. A product
+// name, description or quantity cannot distinguish comparison from inspection.
+export function manualQuoteServiceLabel(service: unknown, isZh: boolean) {
+  switch (service) {
+    case "inspection": return isZh ? "逐件质检" : "Item inspection";
+    case "compare": return isZh ? "横向对比" : "Side-by-side comparison";
+    case "reference_match": return isZh ? "确认样对照" : "Reference matching";
+    case "custom_manual": return isZh ? "定制质检" : "Custom inspection";
+    default: return isZh ? "服务类型待核实" : "Service not verified";
+  }
+}
+
+export function PublicQuoteRows({lines, currency, isZh}: {
+  lines: ManualQuoteLine[]; currency: string; isZh: boolean;
+}) {
+  return (
+    <tbody>
+      {lines.map((li, idx) => (
+        <tr key={`${li.code}-${idx}`}>
+          <td className="code">{li.code}</td>
+          <td>
+            <strong>{(isZh ? li.product_name_zh : li.product_name_en) || li.product_type_code ||
+              (isZh ? "商品待核实" : "Product not verified")}</strong>
+            <div>{manualQuoteServiceLabel(li.service_type, isZh)}</div>
+            <div>{isZh ? li.label_zh : li.label_en}</div>
+            {Boolean(li.fulfillment_checks?.length) && <ul>
+              {li.fulfillment_checks!.map((check,index) => <li key={index}>
+                <strong>{isZh ? check.label_zh : check.label_en}</strong>
+                <div className="small">{isZh ? check.method_zh : check.method_en}
+                {check.unit ? ` · ${check.unit}` : ""}{check.requires_photo ? (isZh ? " · 需原件照片" : " · Original photo required") : ""}</div>
+              </li>)}
+            </ul>}
+          </td>
+          <td>{li.quantity}</td>
+          <td>{fmtMoney(li.unit_cents, currency)}</td>
+          <td><strong>{fmtMoney(li.amount_cents, currency)}</strong></td>
+        </tr>
+      ))}
+    </tbody>
+  );
+}
+
+export function quoteTurnaround(days: number | null, isZh: boolean, pending: boolean) {
+  if (days != null && Number.isSafeInteger(days) && days > 0 && days <= 120) {
+    return isZh ? `${days} 个工作日` : `${days} business day${days === 1 ? "" : "s"}`;
+  }
+  if (!pending) return isZh ? "未确认" : "Not confirmed";
+  return isZh ? "交期未确认。请先联系客服补正并重新报价，接受前请核实交期。"
+    : "Turnaround unconfirmed. Ask support to reissue the quote and verify the turnaround before accepting.";
 }
 
 export function PublicManualQuotePage({ token, locale }: { token: string; locale: EnabledLocale }) {
@@ -174,13 +227,7 @@ export function PublicManualQuotePage({ token, locale }: { token: string; locale
                 <div className="pub-meta-cell">
                   <span>{isZh ? "预计工期" : "Estimated Turnaround"}</span>
                   <strong>
-                    {quote.turnaround_business_days
-                      ? isZh
-                        ? `${quote.turnaround_business_days} 个工作日（全件到仓点收后起算）`
-                        : `${quote.turnaround_business_days} business days (after arrival check-in)`
-                      : isZh
-                        ? "以到仓排期确认"
-                        : "Confirmed upon arrival"}
+                    {quoteTurnaround(quote.turnaround_business_days, isZh, quote.status === "sent")}
                   </strong>
                 </div>
                 <div className="pub-meta-cell">
@@ -237,25 +284,7 @@ export function PublicManualQuotePage({ token, locale }: { token: string; locale
                         <th>{isZh ? "小计" : "Amount"}</th>
                       </tr>
                     </thead>
-                    <tbody>
-                      {quote.line_items.map((li, idx) => (
-                        <tr key={`${li.code}-${idx}`}>
-                          <td className="code">{li.code}</td>
-                          <td>{isZh ? li.label_zh : li.label_en}
-                            {Boolean(li.fulfillment_checks?.length) && <ul>
-                              {li.fulfillment_checks!.map((check,index) => <li key={index}>
-                                <strong>{isZh ? check.label_zh : check.label_en}</strong>
-                                <div className="small">{isZh ? check.method_zh : check.method_en}
-                                {check.unit ? ` · ${check.unit}` : ""}{check.requires_photo ? (isZh ? " · 需原件照片" : " · Original photo required") : ""}</div>
-                              </li>)}
-                            </ul>}
-                          </td>
-                          <td>{li.quantity}</td>
-                          <td>{fmtMoney(li.unit_cents, quote.currency)}</td>
-                          <td><strong>{fmtMoney(li.amount_cents, quote.currency)}</strong></td>
-                        </tr>
-                      ))}
-                    </tbody>
+                    <PublicQuoteRows lines={quote.line_items} currency={quote.currency} isZh={isZh} />
                   </table>
                 </div>
                 <div style={{ marginTop: 12, display: "grid", gap: 4, textAlign: "right" }}>
@@ -289,8 +318,8 @@ export function PublicManualQuotePage({ token, locale }: { token: string; locale
               <Panel title={isZh ? "下一步说明" : "Next Steps"}>
                 <p className="small">
                   {quote.status === "sent"
-                    ? (isZh ? "请使用接收报价的邮箱登录，核对报价并决定是否接受。仅查看不会下单或扣款。"
-                      : "Sign in with the email that received this quote to review it and decide whether to accept. Viewing it does not place an order or charge you.")
+                    ? (isZh ? "请使用接收报价的邮箱登录，核对内容并查看能否接受。仅查看不会下单或扣款。"
+                      : "Sign in with the email that received this quote to review the details and check whether you can accept. Viewing it does not place an order or charge you.")
                     : quote.status === "claimed"
                       ? (isZh ? "请登录客户工作区查看关联订单和付款状态。" : "Sign in to your workspace to see the associated order and payment status.")
                       : (isZh ? "此报价已不可接受。如需更新报价，请联系支持团队。"

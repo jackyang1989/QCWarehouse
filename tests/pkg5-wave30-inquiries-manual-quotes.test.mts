@@ -30,7 +30,9 @@ const { pool } = await import("../packages/db");
 const { requireStaffMfa, session: issueStaffSession } = await import("../packages/core/auth");
 const { canOpenStaffPage, resolvePortalRoute, staffTabs } = await import("../packages/core/portal-routes");
 const { default: robots } = await import("../app/robots");
-const { ReadOnlyQuoteTerms } = await import("../app/admin-inquiries");
+const { ReadOnlyQuoteTerms, inquiryQuoteGroups, draftQuoteItems, draftQuoteScope } = await import("../app/admin-inquiries");
+const { verifiedQuoteSelection, CustomerQuoteScope } = await import("../app/customer-manual-quotes");
+const { PublicQuoteRows, quoteTurnaround, manualQuoteServiceLabel } = await import("../app/public-manual-quote");
 const { LocaleContext } = await import("../app/locale-context");
 
 function sha256(value: string): string {
@@ -424,6 +426,7 @@ test("2. PAGE-M49 RBAC, structured manual quote lifecycle, non-author SoD + MFA 
     submitted.terms_conditions_en, submitted.terms_conditions_zh]) assert(originalTerms.includes(text), text);
   assert.doesNotMatch(originalTerms, /SECRET_INTERNAL_BENCH_COST|<input|<button|<textarea/);
   assert.match(renderTerms(submitted, "zh-CN"), /交期（工作日）: 5/);
+  assert.match(originalTerms, /Product: outerwear_jacket/);
 
   // Non-author SoD: admin cannot self-approve & send (403)
   await admin.fetch(
@@ -563,6 +566,8 @@ test("2. PAGE-M49 RBAC, structured manual quote lifecycle, non-author SoD + MFA 
     assert.equal(view.status, "sent");
     assert.equal(view.version, 2);
     assert.equal(view.total_cents, 315000);
+    assert.equal(view.line_items[0].product_type_code, null, "An unbound consultation must never be inferred from earlier quotes");
+    assert.equal(view.product_binding_hash, undefined);
     assert.equal(view.can_decline, true);
     assert.equal(view.can_claim_into_order, false);
     assert.equal(view.is_formal_order, false);
@@ -745,5 +750,90 @@ test("4. Staff quote MFA and session deadlines advance after a transaction start
   } finally {
     await db.query("rollback");
     db.release();
+  }
+});
+
+test("QC-AUD-001: quote editor carries each requested product, and consent follows the verified preview only", () => {
+  const groups = [
+    { group_id: "upper", service_type: "inspection" as const, product_type_code: "hoodie", base_qty: 2 },
+    { group_id: "lower", service_type: "inspection" as const, product_type_code: "sweatpants", base_qty: 3 },
+  ];
+  const catalog = [
+    { code: "sweatpants", name_en: "Joggers", name_zh: "运动裤" },
+    { code: "hoodie", name_en: "Hoodie", name_zh: "卫衣" },
+  ];
+  const lines = inquiryQuoteGroups(groups);
+  assert.equal(draftQuoteItems(lines, groups, catalog), null, "No assumed unit price");
+  lines[0].unit = "800";
+  lines[1].unit = "1500";
+  const items = draftQuoteItems(lines, groups, catalog);
+  assert.deepEqual(items?.map(item => [item.group_id, item.product_type_code, item.label_zh, item.amount_cents]),
+    [["upper", "hoodie", "卫衣", 1600], ["lower", "sweatpants", "运动裤", 4500]]);
+  assert.equal(draftQuoteItems(lines, groups, catalog.slice(1)), null);
+  assert.equal(draftQuoteItems(lines.slice(1), groups, catalog), null);
+  assert.equal(draftQuoteItems([...lines].reverse(), groups, catalog), null);
+  const blank = inquiryQuoteGroups([]);
+  blank[0].unit = "800";
+  assert.equal(draftQuoteItems(blank, [], catalog), null, "Catalog order must never choose a default");
+  blank[0].product = "hoodie";
+  assert.equal(draftQuoteItems(blank, [], catalog)?.[0].product_type_code, "hoodie");
+  const quote = { id: randomUUID(), quote_no: "MQ-01", version: 2, snapshot_hash: sha256("issued"), can_accept: true };
+  const token = "a".repeat(40), query = "/me/manual-quotes/preview?token=" + token;
+  const terms = {primaryTermsId: randomUUID(), termsVersionIds: [randomUUID(), randomUUID()]};
+  terms.termsVersionIds.push(terms.primaryTermsId);
+  const pinned = {terms_version_id:terms.primaryTermsId, terms_version_ids:[...terms.termsVersionIds].sort()};
+  const original = verifiedQuoteSelection(query, quote, terms)!;
+  assert.deepEqual(original.payload, { token, expected_version: 2, ...pinned });
+  const next = verifiedQuoteSelection("/me/manual-quotes/preview?token=" + "b".repeat(40), quote, terms)!;
+  assert.notEqual(next.identity, original.identity);
+  assert.equal(original.payload.token, token, "A new token is not accepted on behalf of the last preview");
+  assert.notEqual(verifiedQuoteSelection(query, { ...quote, version: 3 }, terms)!.identity, original.identity);
+  assert.notEqual(verifiedQuoteSelection(query, { ...quote, snapshot_hash: sha256("changed") }, terms)!.identity, original.identity);
+  const changed = { ...terms, termsVersionIds:[randomUUID(), ...terms.termsVersionIds.slice(1)] };
+  assert.notEqual(verifiedQuoteSelection(query, quote, changed)!.identity, original.identity, "A changed non-primary policy also requires review");
+  assert.notEqual(verifiedQuoteSelection(query, quote, { ...terms, primaryTermsId:terms.termsVersionIds[0] })!.identity, original.identity);
+  assert.equal(verifiedQuoteSelection(query, quote, { ...terms, termsVersionIds:[...terms.termsVersionIds].reverse() })!.identity, original.identity);
+  assert.equal(verifiedQuoteSelection(query, quote, { ...terms, termsVersionIds:[] }), null);
+  assert.equal(verifiedQuoteSelection(query, quote), null);
+  assert.equal(verifiedQuoteSelection(query, { ...quote, can_accept: false }, terms), null);
+  assert.equal(verifiedQuoteSelection("/me/manual-quotes/" + randomUUID(), quote, terms), null);
+  assert.deepEqual(verifiedQuoteSelection("/me/manual-quotes/" + quote.id, quote, terms)!.payload,
+    { quote_id: quote.id, expected_version: 2, ...pinned });
+});
+
+test("QC-AUD-001: approval, customer and guest display the same explicit service even for identical products and quantities", () => {
+  const groups = (["inspection", "compare"] as const).map((service_type, i) =>
+    ({ group_id:"g" + i, service_type, product_type_code:"hoodie", base_qty:2 }));
+  const draft = inquiryQuoteGroups(groups);
+  for (const line of draft) line.unit = "800";
+  const lines = draftQuoteItems(draft, groups, [{ code:"hoodie", name_en:"Hoodie", name_zh:"卫衣" }])!;
+  assert.deepEqual(lines.map(l => [l.service_type,l.quantity,l.amount_cents,l.label_en]),
+    [["inspection",2,1600,"Hoodie"],["compare",2,1600,"Hoodie"]]);
+  const en = "Check the seam finish.", zh = "核对缝线做工。";
+  for (const days of ["", "0", "-1", "1.5", "121"]) assert.equal(draftQuoteScope(days, en, zh), null);
+  assert.equal(draftQuoteScope("7", "", zh), null);
+  assert.equal(draftQuoteScope("7", en, ""), null);
+  const scope = draftQuoteScope("7", en, zh)!;
+  assert.deepEqual(scope, { turnaround_business_days:7, scope_summary_en:en, scope_summary_zh:zh });
+  const quote = {quote_no:"Q-SERVICES", ...scope, line_items:lines, currency:"USD", total_cents:3200,
+    subtotal_cents:3200, discount_cents:0, valid_until:null, executable_capabilities:[],
+    exclusions_en:"", exclusions_zh:"", terms_conditions_en:"Seven days <after check-in>",
+    terms_conditions_zh:"入仓后 <七个工作日>"};
+  for (const locale of ["en-US", "zh-CN"] as const) {
+    const isZh = locale === "zh-CN";
+    const admin = renderToStaticMarkup(createElement(LocaleContext.Provider, {
+      value:{locale, saving:false, switchLocale:async () => {}},
+    }, createElement(ReadOnlyQuoteTerms, {quote})));
+    const customer = renderToStaticMarkup(createElement(CustomerQuoteScope, {quote, zh:isZh}));
+    const guest = renderToStaticMarkup(createElement("table", null,
+      createElement(PublicQuoteRows, {lines, currency:quote.currency, isZh})));
+    for (const html of [admin, customer, guest]) {
+      assert.match(html, isZh ? /逐件质检.*横向对比/s : /Item inspection.*Side-by-side comparison/s);
+      assert.doesNotMatch(html, /5[- ]point|5\s*点|flat.measurement|平铺尺寸/i);
+    }
+    assert(customer.includes(isZh ? "入仓后 &lt;七个工作日&gt;" : "Seven days &lt;after check-in&gt;"));
+    assert.equal(manualQuoteServiceLabel(undefined, isZh), isZh ? "服务类型待核实" : "Service not verified");
+    assert.match(quoteTurnaround(null, isZh, true), isZh ? /补正并重新报价.*接受前/ : /reissue.*before accepting/);
+    assert.doesNotMatch(quoteTurnaround(null, isZh, false), /reissue|重新报价/);
   }
 });

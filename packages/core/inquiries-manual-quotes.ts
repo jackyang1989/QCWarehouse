@@ -201,6 +201,78 @@ export const manualQuoteLineItemSchema = z
     }
   });
 
+type QuoteProduct = {
+  product_id: string; product_code: string; product_version: number;
+  name_en: string; name_zh: string; category_id: string; service_type: "inspection" | "compare";
+  offer_id: string; template_version_id: string; enabled: boolean; specificity: number;
+};
+
+// A manual amount is approved separately. It is not permission to substitute
+// another product, attach an unrelated offer, or fabricate a reference sample.
+// Issuance, read-only preview and initial conversion use the same resolution.
+// Hold shared locks until the surrounding transaction commits, including on
+// the approval and capability rows, not just the customer or quote.
+export async function resolveManualQuoteProducts(
+  db: DB, inquiryId: string, lines: Array<Record<string, unknown>>,
+) {
+  const inquiry = await one<{ service_groups_snapshot: unknown }>(db,
+    "SELECT service_groups_snapshot FROM inquiry_requests WHERE id=$1", [inquiryId]);
+  const groups = inquiry.service_groups_snapshot;
+  if (!Array.isArray(groups) || !lines.length || (groups.length && groups.length !== lines.length)) return null;
+  const seen = new Set<string>();
+  const lineCodes = new Set<string>();
+  const products: QuoteProduct[] = [];
+  const bindings: unknown[] = [];
+  for (const line of lines) {
+    const code = line.product_type_code;
+    const service = line.service_type === "custom_manual" ? "inspection" : line.service_type;
+    if (typeof code !== "string" || !code || typeof line.code !== "string" || !line.code ||
+        lineCodes.has(line.code) || (service !== "inspection" && service !== "compare")) return null;
+    if (service === "compare" && line.quantity !== 2 && line.quantity !== 3) return null;
+    lineCodes.add(line.code);
+    const group = line.group_id;
+    if (groups.length || group != null) {
+      if (typeof group !== "string" || !group || seen.has(group)) return null;
+      seen.add(group);
+      if (groups.length) {
+        const source = groups.find(item => item?.group_id === group);
+        if (!source || source.product_type_code !== code || source.service_type !== service) return null;
+      }
+    }
+    const { rows } = await db.query<QuoteProduct>(
+      `SELECT pt.id AS product_id, pt.code AS product_code, pt.version AS product_version,
+              pt.name_en, pt.name_zh, c.id AS category_id, st.code AS service_type,
+              so.id AS offer_id, tv.id AS template_version_id, so.enabled,
+              CASE WHEN tv.content->>'subcategory' = pt.code THEN 0 ELSE 1 END AS specificity
+         FROM catalog_product_types pt
+         JOIN categories c ON c.id=pt.category_id AND c.slug=pt.category_slug
+         JOIN service_types st ON st.code=$2
+         JOIN template_versions tv ON tv.category_id=c.id AND tv.service_type_id=st.id
+         JOIN offer_templates ot ON ot.category_id=c.id AND ot.service_type_id=st.id AND ot.template_version_id=tv.id
+         JOIN service_offers so ON so.id=ot.offer_id AND so.service_type_id=st.id
+        WHERE pt.code=$1 AND pt.status='published' AND pt.public_sellable AND pt.capability_status='ready'
+          AND c.status='ACTIVE' AND tv.state='PUBLISHED'
+          AND tv.content->>'subcategory' IN (pt.code, pt.group_code)
+          -- Migrations 008/009 bind a separate comparison offer to each
+          -- quantity. This is an execution bridge, not a SKU price source.
+          AND (st.code <> 'compare' OR so.sku_code =
+               c.slug || '-sub-' || (tv.content->>'subcategory') || '-compare-' || $3::text)
+        ORDER BY specificity, tv.version DESC, tv.id, so.id
+        FOR SHARE OF pt, c, st, tv, ot, so`, [code, service, line.quantity]);
+    const product = rows[0];
+    if (!product?.enabled || rows[1]?.specificity === product.specificity) return null;
+    const caps = (await db.query<{id:string; approved:boolean}>(
+      `SELECT c.id, (c.approved_by IS NOT NULL AND c.revoked_at IS NULL) AS approved
+         FROM template_capabilities tc JOIN capabilities c ON c.id=tc.capability_id
+        WHERE tc.template_version_id=$1 ORDER BY c.id FOR SHARE OF tc,c`, [product.template_version_id])).rows;
+    if (!caps.length || caps.some(cap => !cap.approved)) return null;
+    products.push(product);
+    bindings.push([line.code, group ?? null, line.service_type, code, product.product_id,
+      product.product_version, product.category_id, product.offer_id, product.template_version_id, caps.map(c => c.id)]);
+  }
+  return { products, digest: hash(JSON.stringify(bindings)) };
+}
+
 export const manualQuoteDraftSchema = z
   .object({
     quote_id: z.string().uuid().optional(),
@@ -1364,11 +1436,36 @@ export async function approveAndSendStructuredManualQuote(
     contact_email_encrypted: Buffer;
     contact_email_masked: string;
     locale: string;
-  }>(db, "select id, public_no, status, contact_email_encrypted, contact_email_masked, locale from inquiry_requests where id = $1", [parent.inquiry_id]);
+    has_service_groups: boolean;
+  }>(db, `select id, public_no, status, contact_email_encrypted, contact_email_masked, locale,
+                service_groups_snapshot <> '[]'::jsonb as has_service_groups
+           from inquiry_requests where id = $1`, [parent.inquiry_id]);
 
   guard(inquiry.status !== "closed" && inquiry.status !== "converted", "INQUIRY_CLOSED", "Cannot send quote for a closed or converted inquiry.", 409);
   // The locked inquiry serializes this check with conversion across quote versions.
   await requireClearedManualQuotePredecessor(db, cur.inquiry_id);
+
+  // Pin the pricing source at independent approval, never at customer checkout.
+  // A consultation can still be sent without an active book, but cannot create
+  // a receivable without a newly approved, version-bound quote.
+  const pricing = await resolveCurrentEffectiveVersion(db);
+  guard((cur.pricing_book_id == null || cur.pricing_book_id === pricing?.book_id)
+    && (cur.pricing_book_version == null || cur.pricing_book_version === pricing?.version),
+    "QUOTE_STALE", "The draft pricing source has changed. Review the current price book before sending.");
+
+  // Legacy consultations without a binding remain readable and reviewable.
+  // They cannot become payable by a subsequent catalog change.
+  const binding = await resolveManualQuoteProducts(db, cur.inquiry_id, cur.line_items);
+
+  // An original structured inquiry cannot be downgraded to an unbound
+  // consultation by omitting all group IDs from a replacement draft.
+  if (inquiry.has_service_groups || cur.line_items.some(line => line.group_id != null)) {
+    guard(binding, "QUOTE_PRODUCT_UNVERIFIED",
+      "Verify the requested groups, active products and matching templates before issuing this version.");
+    const days = cur.turnaround_business_days;
+    guard(days != null && Number.isSafeInteger(days) && days >= 1 && days <= 120,
+      "QUOTE_TURNAROUND_UNVERIFIED", "Confirm the turnaround before issuing this version.");
+  }
 
   // Supersede any existing active 'sent' quote on the same inquiry (guarantees only 1 active sent quote)
   const supersededRows = (
@@ -1387,15 +1484,7 @@ export async function approveAndSendStructuredManualQuote(
   const rawToken = makeHighEntropyToken();
   const tokenHash = hash(rawToken);
 
-  // Pin the pricing source at independent approval, never at customer checkout.
-  // A consultation can still be sent without an active book, but cannot create
-  // a receivable without a newly approved, version-bound quote.
-  const pricing = await resolveCurrentEffectiveVersion(db);
-  guard((cur.pricing_book_id == null || cur.pricing_book_id === pricing?.book_id)
-    && (cur.pricing_book_version == null || cur.pricing_book_version === pricing?.version),
-    "QUOTE_STALE", "The draft pricing source has changed. Review the current price book before sending.");
-
-  // Sanitized guest-safe snapshot (NEVER includes internal_cost_note or staff emails)
+  // The binding digest stays inside the version; expose names, not internal IDs.
   const guestSafeSnapshot = {
     quote_no: cur.quote_no,
     inquiry_public_no: inquiry.public_no,
@@ -1404,7 +1493,9 @@ export async function approveAndSendStructuredManualQuote(
     locale: cur.locale,
     pricing_book_version: pricing?.version ?? null,
     pricing_source_hash: pricing ? hash(pricing.book_id + ":" + pricing.version_id) : null,
-    line_items: cur.line_items.map((li) => ({
+    product_binding_hash: binding?.digest ?? null,
+    line_items: cur.line_items.map((li, index) => ({
+      ...(binding ? { product_name_en: binding.products[index].name_en, product_name_zh: binding.products[index].name_zh } : {}),
       code: li.code,
       group_id: li.group_id ?? null,
       service_type: li.service_type,

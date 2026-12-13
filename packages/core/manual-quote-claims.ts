@@ -21,11 +21,10 @@ import { assertSiteAcceptingOrders } from "./global-config-inventory";
 import { requireProductionCommerce } from "./production-commerce";
 import {
   resolveFrozenMerchantBinding,
-  resolveOfferTemplateForGroup,
   validateAndResolveCheckoutTerms,
 } from "./commerce-checkout";
 import { emitCommunicationEvent } from "./communications";
-import { supportQueueRecipients } from "./inquiries-manual-quotes";
+import { resolveManualQuoteProducts, supportQueueRecipients } from "./inquiries-manual-quotes";
 import { buildLockedOrderStoragePolicySnapshot } from "./ordinary-storage";
 import { resolveMerchantStripeCredentials } from "./payment-merchants";
 import { listCustomerPaymentChannels } from "./payment-providers";
@@ -376,7 +375,14 @@ async function newClaimSource(db: DB, ctx: Awaited<ReturnType<typeof loadAuthori
   guard(source && source.version === snap?.pricing_book_version
     && hash(source.book_id + ":" + source.id) === snap.pricing_source_hash,
     "QUOTE_SOURCE_UNVERIFIED", "Ask support to reissue this quote with a verified price book.");
-  return source;
+  const lines: Array<Record<string, any>> = Array.isArray(snap.line_items) ? snap.line_items : [];
+  const binding = await resolveManualQuoteProducts(db, ctx.inquiry.id, lines);
+  guard(binding && binding.digest === snap.product_binding_hash, "QUOTE_PRODUCT_UNVERIFIED",
+    "The quoted products or their service templates cannot be confirmed. Ask support to verify the groups and reissue the quote.");
+  const days = snap.turnaround_business_days;
+  guard(Number.isSafeInteger(days) && days > 0 && days <= 120 && days === ctx.quote.turnaround_business_days,
+    "QUOTE_TURNAROUND_UNVERIFIED", "Ask support to confirm the turnaround and issue a corrected quote.");
+  return { pricing: source, lines, products: binding.products, days };
 }
 
 export async function getMyManualQuotePreview(
@@ -420,7 +426,7 @@ export async function getMyManualQuotePreview(
       await requireClearedManualQuotePredecessor(db, ctx.inquiry.id);
       await newClaimSource(db, ctx);
     } catch (e) {
-      if (!(e instanceof Problem) || ![manualQuotePredecessorCode, "SITE_NOT_ACCEPTING_ORDERS", "ACCOUNT_SERVICE_RESTRICTED", "QUOTE_SOURCE_UNVERIFIED"].includes(e.code)) throw e;
+      if (!(e instanceof Problem) || ![manualQuotePredecessorCode, "SITE_NOT_ACCEPTING_ORDERS", "ACCOUNT_SERVICE_RESTRICTED", "QUOTE_SOURCE_UNVERIFIED", "QUOTE_PRODUCT_UNVERIFIED", "QUOTE_TURNAROUND_UNVERIFIED"].includes(e.code)) throw e;
       acceptanceBlock = e.code;
     }
   }
@@ -539,6 +545,10 @@ export async function executeAcceptManualQuote(
           403,
         );
       }
+      // The immutable claim, not any newer draft or current catalog, owns
+      // this replay. Reject a different requested version before checkout.
+      guard(existingClaim.quote_version === input.expected_version, "QUOTE_VERSION_MISMATCH",
+        "The requested version does not match the quote accepted for this order.", 409);
       if (existingClaim.payment_status === "cancelled" || existingClaim.order_state === "cancelled") {
         throw new Problem(
           "QUOTE_NOT_ACTIONABLE",
@@ -628,7 +638,7 @@ export async function executeAcceptManualQuote(
     // Keep same-quote replay above, then gate every NEW conversion while the
     // inquiry row is locked, before any cart/charge/provider work.
     await requireClearedManualQuotePredecessor(db, ctx.inquiry.id);
-    const pricing = await newClaimSource(db, ctx);
+    const { pricing, lines: rawLines, products, days } = await newClaimSource(db, ctx);
     const snap = ctx.versionRow.snapshot;
     const currency = String(snap.currency ?? ctx.quote.currency).toUpperCase();
     guard(
@@ -661,6 +671,15 @@ export async function executeAcceptManualQuote(
         409,
       );
     }
+    const termsInfo = await validateAndResolveCheckoutTerms(db, input.terms_version_id, input.terms_version_ids);
+    // Existing API clients may omit the array. An explicit version set
+    // must match the checkout documents exactly, including non-primary ones.
+    if (input.terms_version_ids !== undefined) {
+      const ids = new Set(input.terms_version_ids);
+      guard(ids.size === input.terms_version_ids.length && ids.size === termsInfo.termsVersionIds.length &&
+        termsInfo.termsVersionIds.every(id => ids.has(id)), "TERMS_VERSION_STALE",
+        "Review the current terms and accept them again before ordering.", 409);
+    }
     if (activeDraftCart && cartChoice === "clear_existing_draft") {
       await db.query(
         `UPDATE commerce_carts SET status = 'abandoned', revision = revision + 1, updated_at = now()
@@ -669,7 +688,6 @@ export async function executeAcceptManualQuote(
       );
     }
 
-    const termsInfo = await validateAndResolveCheckoutTerms(db, input.terms_version_id, input.terms_version_ids);
     const channels = await listCustomerPaymentChannels(db);
     const chosenChannel = channels.find((c) => c.provider_key === input.channel);
     guard(
@@ -698,9 +716,6 @@ export async function executeAcceptManualQuote(
       );
     }
 
-    const rawLines = Array.isArray(snap.line_items) ? (snap.line_items as Array<Record<string, any>>) : ctx.quote.line_items;
-    guard(rawLines.length > 0, "QUOTE_NOT_ACTIONABLE", "Structured manual quote has no line items.", 409);
-
     const reportLocaleSet = input.report_locale_set?.length
       ? [...new Set(input.report_locale_set)]
       : [ctx.quote.locale === "zh-CN" ? ("zh-CN" as const) : ("en-US" as const)];
@@ -722,19 +737,6 @@ export async function executeAcceptManualQuote(
       },
       async () => ({ accepted: true }),
     );
-
-    // Fallback published product type if a custom manual line omitted product_type_code
-    const fallbackProductType = (
-      await db.query<{ id: string }>(
-        `SELECT pt.id
-         FROM catalog_product_types pt
-         JOIN categories c ON c.id = pt.category_id
-         WHERE pt.status = 'published' AND c.status = 'ACTIVE'
-         ORDER BY (pt.code = 't_shirt') DESC, pt.created_at ASC
-         LIMIT 1`,
-      )
-    ).rows[0];
-    guard(fallbackProductType, "CATALOG_UNAVAILABLE", "No active catalog product type available.", 503);
 
     const cartId = uuid();
     await db.query(
@@ -777,24 +779,8 @@ export async function executeAcceptManualQuote(
 
     for (let i = 0; i < rawLines.length; i++) {
       const li = rawLines[i];
-      const rawSvcType = String(li.service_type ?? "inspection");
-      const canonicalSvcType: "inspection" | "compare" | "reference_match" =
-        rawSvcType === "compare"
-          ? "compare"
-          : rawSvcType === "reference_match"
-            ? "reference_match"
-            : "inspection";
-
-      let ptId = fallbackProductType.id;
-      if (li.product_type_code) {
-        const foundPt = (
-          await db.query<{ id: string }>(
-            `SELECT id FROM catalog_product_types WHERE code = $1 AND status = 'published' LIMIT 1`,
-            [String(li.product_type_code)],
-          )
-        ).rows[0];
-        if (foundPt) ptId = foundPt.id;
-      }
+      const rawSvcType = String(li.service_type);
+      const { product_id: ptId, product_code, service_type: canonicalSvcType } = products[i];
 
       const grpId = uuid();
       const qty = Math.max(1, Number(li.quantity ?? 1));
@@ -819,6 +805,8 @@ export async function executeAcceptManualQuote(
             manual_quote_version: ctx.quote.current_version,
             manual_quote_line_code: String(li.code ?? `MQ-${i + 1}`),
             source_service_type: rawSvcType,
+            product_type_code: product_code,
+            manual_quote_group_id: li.group_id ?? null,
             unit_cents: Number(li.unit_cents ?? 0),
             amount_cents: Number(li.amount_cents ?? 0),
           }),
@@ -928,7 +916,7 @@ export async function executeAcceptManualQuote(
     const quoteLinesSnapshot: Array<Record<string, any>> = [];
     for (let i = 0; i < createdGroups.length; i++) {
       const g = createdGroups[i];
-      const tpl = await resolveOfferTemplateForGroup(db, g.catalog_product_type_id, g.service_type);
+      const tpl = products[i];
       const draftItems = Array.from({ length: g.qty }, (_, idx) => ({
         position: idx + 1,
         sample_code: `G${i + 1}-P${String(idx + 1).padStart(2, "0")}`,
@@ -958,6 +946,8 @@ export async function executeAcceptManualQuote(
             purchased_base_inspection_qty: g.qty,
             manual_quote_line_code: g.line_code,
             source_service_type: g.source_service_type,
+            product_type_code: tpl.product_code,
+            manual_quote_group_id: rawLines[i].group_id ?? null,
             ...(g.fulfillment_checks ? {special_inspection_checks:g.fulfillment_checks} : {}),
           }),
           JSON.stringify(draftItems),
@@ -968,7 +958,8 @@ export async function executeAcceptManualQuote(
         offer_id: tpl.offer_id,
         template_version_id: tpl.template_version_id,
         quantity: g.qty,
-        business_days: ctx.quote.turnaround_business_days ?? tpl.business_days,
+        business_days: days,
+        service_code: tpl.service_type,
         service_group_id: g.id,
         amount_cents: g.allocated_cents,
       });
