@@ -4,7 +4,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { translationPurposeLabel } from "./translation-comparison";
 import { useLocale } from "./i18n-client";
-import { Action, ErrorBlock, Form, Panel, request, Select, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
+import { Action, ErrorBlock, Form, Panel, request, RequestError, Select, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
 import { AI_PURPOSE_CODES } from "../packages/core/ai-contract";
 import type { Actor } from "../packages/core/common";
 
@@ -30,6 +30,8 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
   const overview = useLoad("/staff/admin/ai/overview");
   const invocations = useLoad("/staff/admin/ai/invocations");
   const costLedger = useLoad("/staff/admin/ai/costs");
+  const [billingNotice, setBillingNotice] = useState<string | null>(null);
+  const canReviewCosts = actor.kind === "staff" && (actor.roles.includes("super_admin") || actor.roles.includes("finance"));
   const promptsLoad = useLoad("/staff/admin/ai/prompts");
   const routesLoad = useLoad("/staff/admin/ai/routes");
   const glossaryLoad = useLoad("/staff/admin/ai/glossary");
@@ -815,7 +817,7 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
       {tab === "costs" && (
         <Panel title={copy("Costs and billing reconciliation", "费用归集台账与账单对账")}>
           <Table
-            headers={["归属对象", "调用次数", "已知估算总额(分)", "未知待核笔数"]}
+            headers={[copy("Cost center","归属对象"), copy("Calls","调用次数"), copy("Known estimate (minor units)","已知估算总额（最小币种单位）"), copy("Unknown costs","未知待核笔数")]}
             empty={copy("No cost records.", "暂无成本归集数据")}
             rows={(((costLedger.data as { by_cost_center?: Row[] } | undefined)?.by_cost_center) ?? []).map((r) => [
               <code key="cc">{String(r.cost_center)}</code>,
@@ -824,6 +826,83 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
               String(r.unknown_pending_count),
             ])}
           />
+
+          {costLedger.error && <ErrorBlock error={costLedger.error} />}
+          {canReviewCosts && costLedger.data?.finance_reauth_required && (
+            <p className="notice">
+              {copy("Verify your identity again to view individual billing records.", "请重新验证员工身份，再查看逐笔费用记录。")}{" "}
+              <Link href="/staff/login?next=%2Fadmin%2Fintegrations%2Fai">{copy("Verify identity", "重新验证")}</Link>
+            </p>
+          )}
+          {billingNotice && <p className="notice" role="status">{billingNotice}</p>}
+          {canReviewCosts && !costLedger.error && !costLedger.data?.finance_reauth_required &&
+            Array.isArray(costLedger.data?.open_reservations) && (
+            <section aria-label={copy("Unresolved budget reservations", "尚待核对的费用预占")}>
+              <h3>{copy("Unresolved budget reservations", "尚待核对的费用预占")}</h3>
+              <p className="muted">{copy(
+                "No response does not mean no charge. A hold is reconciled only against a verified statement line. This does not send a new translation or charge a customer.",
+                "没有回执不等于没有费用。只有已核实的账单明细才能核销；此操作不会重新发送翻译或向客户扣费。",
+              )}</p>
+              {!costLedger.data.open_reservations.length && <p>{copy("No matching reservations are pending.", "暂无符合条件的待核预占。")}</p>}
+              {costLedger.data.open_reservations.map((row: Row) => {
+                const ready = row.reconciliation_state === "ready" && typeof row.evidence_id === "string" && row.evidence_id.length > 0;
+                const noCharge = row.outcome === "confirmed_no_charge";
+                const charged = row.outcome === "charged";
+                const status = ({
+                  ready: copy("Verified statement line available", "有已核实账单明细"),
+                  evidence_required: copy("Verified statement evidence required", "缺少已核实账单凭证"),
+                  budget_unit_unverified: copy("Budget currency or rate not verified", "预算币种或费率未核实"),
+                  invoice_scope_conflict: copy("Statement line does not match this reservation", "账单明细与此预占不匹配"),
+                } as Record<string, string>)[String(row.reconciliation_state)] ??
+                  copy("Pending verification", "待核实");
+                return <details className="card" key={String(row.reservation_id)}>
+                  <summary><code>{String(row.reservation_id)}</code>{" · "}<Tag>{status}</Tag></summary>
+                  <dl>
+                    <dt>{copy("Provider instance / translation job", "供应商实例 / 翻译任务")}</dt>
+                    <dd><code>{String(row.instance_id)} / {String(row.job_id)}</code></dd>
+                    <dt>{copy("Attempt / route", "尝试 / 通道")}</dt>
+                    <dd>{String(row.attempt)} / {row.leg === "fallback" ? copy("Backup", "备用") : copy("Primary", "主通道")}</dd>
+                    <dt>{copy("Budget period / hold (minor units)", "预算期间 / 预留额（最小币种单位）")}</dt>
+                    <dd>{String(row.period_day)} / {String(row.reserved_cents)} {String(row.budget_currency ?? "—")}</dd>
+                    {row.evidence_id && <>
+                      <dt>{copy("Verified statement and line", "已核实账单和明细编号")}</dt>
+                      <dd><code>{String(row.provider_invoice_ref ?? "—")} / {String(row.provider_line_ref ?? "—")}</code></dd>
+                      <dt>{copy("Statement outcome / amount (minor units)", "账单结果 / 金额（最小币种单位）")}</dt>
+                      <dd>{noCharge ? copy("Provider confirmed no charge", "供应商已确认未收费")
+                        : charged ? copy("Charge recorded", "账单已记录收费") : copy("Not verified", "未核实")}
+                        {row.billed_cents != null ? ` · ${row.billed_cents} ${row.currency ?? ""}` : ""}</dd>
+                    </>}
+                  </dl>
+                  {ready && (noCharge || charged) && <Form
+                    key={String(row.evidence_id)} idempotent
+                    label={noCharge ? copy("Release the verified no-charge hold", "释放已确认未收费的预占")
+                      : copy("Reconcile against this statement line", "按此账单明细核销")}
+                    run={async (fields, key) => {
+                      if (!ready || fields.get("reviewed") !== "on") throw Error(copy("Confirm you reviewed this statement line.", "请确认已核对这条账单明细。"));
+                      setBillingNotice(null);
+                      try {
+                        await request("/staff/admin/ai/costs/reconcile", "POST", {
+                          instance_id: row.instance_id,
+                          reservation_id: row.reservation_id,
+                          evidence_id: row.evidence_id,
+                        }, key);
+                      } catch (error) {
+                        if (error instanceof RequestError && error.status === 409) costLedger.reload();
+                        if (error instanceof RequestError && error.code === "STAFF_REAUTH_REQUIRED") costLedger.reload();
+                        throw error;
+                      }
+                      setBillingNotice(noCharge ? copy("The verified no-charge hold was released.", "已释放确认未收费的预占。")
+                        : copy("The reservation was reconciled against the verified statement line.", "已按核实的账单明细核销预占。"));
+                      costLedger.reload();
+                    }}>
+                    <label><input name="reviewed" type="checkbox" required />{" "}
+                      {copy("I verified the reservation and statement line above.", "我已核对上方预占和账单明细。")}
+                    </label>
+                  </Form>}
+                </details>;
+              })}
+            </section>
+          )}
         </Panel>
       )}
     </div>
