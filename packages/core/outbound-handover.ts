@@ -1,3 +1,4 @@
+import {requireSignatureProof} from "./pickup-evidence";
 import {isPickup,pickupProjection,verifyPickup} from "./pickup-authorization";
 import { z } from "zod";
 import { completeBoundExit } from "./pre-report-exit";
@@ -1312,6 +1313,7 @@ async function executeHandoverCartonByScan(
   jobId: string,
   cartonId: string,
   rawInput: unknown,
+  sessionHash="",
 ): Promise<HandoverOutcome> {
   await requireStaffPermission(db, actor, "logistics.handover");
   const parsed = handoverCartonScanSchema.parse(rawInput ?? {});
@@ -1459,7 +1461,9 @@ async function executeHandoverCartonByScan(
     };
   }
 
-  const eligibility = await syncOutboundJobRelease(db, { job_id: jobId, org_id: job.org_id }, actor);
+  // Failed collection checks must not rewrite a paid legacy batch or change a storage clock.
+  const eligibility = isPickup(job.exit_channel) ? await evaluateOutboundJobReleaseEligibility(db,jobId,{lockRows:true}) :
+    await syncOutboundJobRelease(db, { job_id: jobId, org_id: job.org_id }, actor);
   if (!eligibility.eligible) {
     await insertHandoverScanLog(db, {
       jobId,
@@ -1709,6 +1713,11 @@ async function executeHandoverCartonByScan(
     }
   }
 
+  if(pickup){
+    await requireSignatureProof(db,actor,sessionHash,cartonId,pickup.id,parsed.evidence_ids,handedDate);
+    const live=await syncOutboundJobRelease(db,{job_id:jobId,org_id:job.org_id},actor);
+    guard(live.eligible,"OUTBOUND_RELEASE_BLOCKED","Pickup release checks changed.",409);
+  }
   // Create shipment row and atomically transition ONLY this carton's items!
   const evidenceIds = await validateAndBindMediaAssets(
     db,
@@ -1993,7 +2002,7 @@ export async function handoverCartonByScanWithReceipt(
         : prior.response;
       return {ok:true,data:response};
     }
-    const outcome=await executeHandoverCartonByScan(db,current,jobId,cartonId,input);
+    const outcome=await executeHandoverCartonByScan(db,current,jobId,cartonId,input,sessionHash);
     if(outcome.ok) {
       await db.query("INSERT INTO idempotency_keys(scope,key,request_hash,response) VALUES($1,$2,$3,$4)",
         [scope,key,hashValue,JSON.stringify(outcome.data)]);

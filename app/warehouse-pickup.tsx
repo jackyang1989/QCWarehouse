@@ -1,7 +1,7 @@
 "use client";
 
 import {useState} from "react";
-import {Form,request,stamp,text,useLoad,type Row} from "./ui";
+import {Form,request,stamp,text,upload,useLoad,type Row} from "./ui";
 import {useLocale} from "./locale-context";
 import {isPickupMethod,pickupMethods} from "./customer-delivery-options";
 
@@ -26,6 +26,23 @@ export function pickupEvidence(f:FormData,method:string) {
     ...(method==="customer_courier_pickup"?{carrier_code:text(f,"pickupCarrier"),tracking_no:text(f,"pickupTracking"),
       phone:text(f,"pickupPhone")||undefined}:{})};
 }
+// Memory only. A lost HTTP response must retry exactly the same media ID
+// rather than signing the same carton twice or saving personal data offline.
+export function useSignatureUpload(){
+  const [attempts]=useState(()=>new Map<string,Promise<string>>());
+  return async(job:string,carton:string,f:FormData,method:string,key:string|undefined,code:string)=>{
+    const verification={...pickupEvidence(f,method),scanned_carton_code:code};
+    const k=job+":"+carton+":"+key;
+    if(!attempts.has(k)){
+      const path="/staff/packing/jobs/"+encodeURIComponent(job)+"/cartons/"+encodeURIComponent(carton)+"/pickup-evidence";
+      const image=upload(f.get("signed"),"dispatch",undefined,undefined,
+        media=>request(path,"POST",{media,verification})).catch(error=>{attempts.delete(k);throw error;});
+      attempts.set(k,image);
+    }
+    return {...verification,evidence_ids:[await attempts.get(k)!]};
+  };
+}
+
 export function PickupEvidenceFields({method,appointment}:{method:string;appointment?:Row}) {
   const l=useCopy();
   if(!isPickupMethod(method))return null;

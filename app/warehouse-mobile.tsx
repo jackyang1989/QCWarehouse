@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { ErrorBlock, Form, Panel, request, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
-import {PickupEvidenceFields,pickupEvidence} from "./warehouse-pickup";
+import {PickupEvidenceFields,useSignatureUpload} from "./warehouse-pickup";
 import {isPickupMethod} from "./customer-delivery-options";
 import { MobileBarcodeCamera } from "./mobile-barcode-camera";
 
@@ -24,6 +24,7 @@ type OfflineDraft = {
 export function WarehouseMobileDesk({ actor }: { actor: Row }) {
   const home = useLoad("/staff/mobile/home");
   const [handoverMethod,setHandoverMethod]=useState("");
+  const sign=useSignatureUpload();
   const d = home.data;
   const isFixedStation = d?.active_session?.mode === "fixed_capture_station";
   const canLoadInbox = Boolean(d && !isFixedStation && d.capabilities?.inbox_notifications?.enabled);
@@ -468,13 +469,12 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                             await request("/staff/mobile/inventory/handover", "POST", {
                               job_id: text(f, "job_id").trim(),
                               carton_id: text(f, "carton_id").trim(),
-                              payload: {
-                                scanned_carton_code: text(f, "scanned_carton_code").trim(),
-                                ...(isPickupMethod(handoverMethod)?pickupEvidence(f,handoverMethod):{
+                              payload:isPickupMethod(handoverMethod)?
+                                await sign(text(f,"job_id"),text(f,"carton_id"),f,handoverMethod,key,text(f,"scanned_carton_code")):{
+                                  scanned_carton_code:text(f,"scanned_carton_code"),
                                   tracking_no:text(f,"tracking_no"),carrier_code:text(f,"carrier_code")||undefined,
-                                }),
-                                evidence_ids: [text(f, "evidence_media_id").trim()],
-                              },
+                                  evidence_ids:[text(f,"evidence_media_id")],
+                                },
                             },key);
                             setHandoverMethod("");
                             setNotice("出库交接已通过付款/冻结守卫并正式扣减在库状态。");
@@ -499,7 +499,8 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                             <label>承运商代码<input name="carrier_code" placeholder="如 sf / yto" /></label>
                           </div>}
                           <div className="grid two">
-                            <label>{handoverMethod?"本箱签收凭证 Media UUID":"交接底单 Media UUID"}<input name="evidence_media_id" required /></label>
+                            {handoverMethod?<label>本箱签收凭证（拍照上传，不含证件）<input name="signed" type="file" accept="image/*" capture="environment" required/></label>:
+                              <label>交接底单 Media UUID<input name="evidence_media_id" required /></label>}
                           </div>
                         </Form>
                       )}

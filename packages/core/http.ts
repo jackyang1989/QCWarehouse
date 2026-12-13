@@ -1,3 +1,4 @@
+import {authorizeSignatureUpload,checkSignatureUpload,pickupUpload} from "./pickup-evidence";
 import {pickupChange,changePickup,revealPickup} from "./pickup-authorization";
 import { getPaidScopeRecovery, paidScopeRecoverySchema, writePaidScopeRecovery } from "./paid-scope-recovery";
 import { createCartonInspection, createCartonInspectionSchema } from "./carton-inspection";
@@ -207,6 +208,7 @@ import {
   correctOutboundShipmentWaybill,
   copyShippingField, shippingCopyFieldSchema, getManualCaiNiaoDispatchSheet,
   handoverCartonByScanWithReceipt,
+  handoverCartonScanSchema,
   previewAndImportBatchWaybills,
   receiveRejectedShipmentReturn,
   recordCartonActualShippingCost,
@@ -757,6 +759,14 @@ async function handleRbacRevision(req:Request,actor:Actor|null,rbacRevisionRoute
 }
 async function handleDispatchRequest(req:Request,path:string,actor:Actor|null) {
   const method=req.method;
+  const pickupEvidence=path.match(/^\/staff\/packing\/jobs\/([a-f0-9-]{36})\/cartons\/([a-f0-9-]{36})\/pickup-evidence$/i);
+  if(pickupEvidence && method==="POST") {
+    csrf(req);
+    const body=pickupUpload.parse(await input(req));
+    const verification=handoverCartonScanSchema.omit({evidence_ids:true,handed_at:true}).strict().parse(body.verification);
+    return privateJson(await transaction(db=>authorizeSignatureUpload(db,actorRequired(actor),hash(getCookie(req,"session")),
+      idSchema.parse(pickupEvidence[1]),idSchema.parse(pickupEvidence[2]),body.media,verification)),201);
+  }
   const pickupWrite=path.match(/^\/me\/dispatch\/jobs\/([a-f0-9-]{36})\/pickup$/i);
   const pickupRead=path.match(/^\/me\/dispatch\/jobs\/([a-f0-9-]{36})\/pickup-passes\/([a-f0-9-]{36})$/i);
   if(pickupWrite && method==="POST"){
@@ -1882,7 +1892,10 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     if(await isReinspectionUpload(id)) {
       return json(await putReinspectionStaging(actorRequired(actor),hash(getCookie(req,"session")),id,expires,sig,bytes));
     }
-    return json(await transaction(db=>putMediaStaging(db,id,expires,sig,bytes)));
+    return json(await transaction(async db=>{
+      await checkSignatureUpload(db,actor,hash(getCookie(req,"session")),id);
+      return putMediaStaging(db,id,expires,sig,bytes);
+    }));
   }
   const mediaCompleteRoute=path.match(/^\/media\/([a-f0-9-]{36})\/complete$/i);
   if(method==="POST" && mediaCompleteRoute) {
@@ -1893,7 +1906,10 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
       z.object({}).parse(await input(req));
       return json(await completeReinspectionUpload(a,hash(getCookie(req,"session")),id,{scope:a.id+":"+path,key}));
     }
-    return extraWrite(req,path,actor,z.object({}),(db,a)=>completeMediaUpload(db,a,id));
+    return extraWrite(req,path,actor,z.object({}),async(db,a)=>{
+      await checkSignatureUpload(db,a,hash(getCookie(req,"session")),id);
+      return completeMediaUpload(db,a,id);
+    });
   }
   if(method==="POST" && path==="/media/upload-url") {
     return extraWrite(req,path,actor,uploadUrlInputSchema,
@@ -5791,7 +5807,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(path==="/staff/packing/carton-templates" && method==="POST") {
     return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createCartonTemplate(db,a,b),201);
   }
-  if(path.startsWith("/me/dispatch/") || path==="/me/outbound-shipments" || path==="/staff/dispatch/pre-report-exit") {
+  if(path.endsWith("/pickup-evidence") || path.startsWith("/me/dispatch/") || path==="/me/outbound-shipments" || path==="/staff/dispatch/pre-report-exit") {
     const response=await handleDispatchRequest(req,path,actor);
     if(response)return response;
   }

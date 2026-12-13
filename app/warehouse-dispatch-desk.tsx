@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { ErrorBlock, Form, request, stamp, text, upload, useLoad, type Row } from "./ui";
-import {PickupEvidenceFields,pickupEvidence} from "./warehouse-pickup";
+import {PickupEvidenceFields,useSignatureUpload} from "./warehouse-pickup";
 import { ReturnIntake } from "./warehouse-packing";
 import { WaybillImport, yuanToCents } from "./warehouse-waybill-import";
 import styles from "./warehouse-dispatch.module.css";
@@ -176,6 +176,7 @@ function CartonActions({sheet,carton,reload,notify}:{sheet:Row;carton:Row;reload
   const [suggestions,setSuggestions]=useState("");
   const [copyState,copied]=useState("");
   const staged=useRef(new Map<string,Promise<string>>());
+  const sign=useSignatureUpload();
   async function file(f:FormData,name:string,key?:string,kind="attachment") {
     const value=f.get(name);
     if (!(value instanceof File)||!value.size) return [];
@@ -252,8 +253,8 @@ function CartonActions({sheet,carton,reload,notify}:{sheet:Row;carton:Row;reload
     {released&&pickup&&can.handover&&sheet.pickup&&<>
       <Form idempotent label={tr("核验本箱授权并确认签收出库","Verify and release signed carton")}
         run={async(f,key)=>send("handover",{
-          ...pickupEvidence(f,sheet.job.exit_channel),scanned_carton_code:text(f,"scan"),
-          expected_item_ids:carton.items.map((it:Row)=>it.id),evidence_ids:await file(f,"signed",key,"dispatch"),
+          ...await sign(sheet.job.id,carton.carton_id,f,sheet.job.exit_channel,key,text(f,"scan")),
+          expected_item_ids:carton.items.map((it:Row)=>it.id),
         },tr("本箱已核验签收，其他箱件须分别核验。","Collection verified. Verify each remaining carton separately."),key)}>
         <label>{tr("扫描内部箱贴","Scan internal carton label")}<input required name="scan" autoComplete="off" maxLength={80}/></label>
         <PickupEvidenceFields method={sheet.job.exit_channel} appointment={sheet.pickup}/>

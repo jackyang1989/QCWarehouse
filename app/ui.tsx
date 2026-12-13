@@ -71,7 +71,8 @@ async function withUploadRetry<T>(fn:()=>Promise<T>,attempts=3):Promise<T> {
   }
   throw lastError;
 }
-export async function upload(file:FormDataEntryValue|null,kind:string,scope?:Record<string,string>,originalFor?:"reinspection"):Promise<string> {
+export async function upload(file:FormDataEntryValue|null,kind:string,scope?:Record<string,string>,originalFor?:"reinspection",
+  issueTicket?:(image:Row)=>Promise<Row>):Promise<string> {
   if(!(file instanceof File) || !file.size) {
     const zh=browserUsesChinese();
     throw new Error(zh?"请选择照片。":"Please choose a photo.");
@@ -83,9 +84,8 @@ export async function upload(file:FormDataEntryValue|null,kind:string,scope?:Rec
     ? {bytes:await file.arrayBuffer(),mime:file.type}
     : await compressImageClient(file);
   const sha256=await sha256Hex(bytes);
-  const ticket=await withUploadRetry(()=>request("/media/upload-url","POST",{
-    kind,mime,size_bytes:bytes.byteLength,sha256,...(scope??{}),
-  }));
+  const image={kind,mime,size_bytes:bytes.byteLength,sha256,...(scope??{})};
+  const ticket=await withUploadRetry(()=>issueTicket?issueTicket(image):request("/media/upload-url","POST",image));
   const csrf=browserCookie("qcw_csrf");
   await withUploadRetry(async()=>{
     const putPath=new URL(ticket.upload_url,location.origin);
