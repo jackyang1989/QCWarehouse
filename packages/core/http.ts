@@ -1143,7 +1143,8 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     return extraWrite(req,path,actor,z.object({
       status:z.enum(["active","restricted","disabled"]),
       reason:z.string().trim().min(4).max(1000),
-    }),(db,a,b)=>staffUpdateUserStatus(db,a,idSchema.parse(staffUserStatus[1]),b,hash(getCookie(req,"session"))));
+    }),(db,a,b)=>staffUpdateUserStatus(db,a,idSchema.parse(staffUserStatus[1]),b,hash(getCookie(req,"session")),
+      async (lockedDb, admin, userId) => { await revokeStaffActiveLeases(lockedDb,admin,userId,"staff_security_disabled",true); }));
   }
   if(method==="POST" && path==="/staff/auth/login") {
     csrf(req,"origin_only");

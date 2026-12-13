@@ -1021,10 +1021,12 @@ export async function closeCustomerAccount(db:DB,actor:Actor,sessionHash:string)
 }
 
 export async function staffUpdateUserStatus(
-  db:DB,actor:Actor,targetUserId:string,input:{status:"active"|"restricted"|"disabled";reason:string},sessionHash:string
+  db:DB,actor:Actor,targetUserId:string,input:{status:"active"|"restricted"|"disabled";reason:string},sessionHash:string,
+  onStaffDisabled?: (db:DB,actor:Actor,targetUserId:string)=>Promise<void>,
 ) {
   role(actor,"super_admin");
   await requireStaffMfa(db,actor,sessionHash,15);
+  await lock(db,`staff-execution:${targetUserId}`);
   const u=await one<{id:string;status:string}>(db,"select id,status from users where id=$1 for update",[targetUserId]);
   guard(u.status!=="closed","ACCOUNT_CLOSED","Closed accounts cannot be reopened via status toggle.",409);
   if (input.status !== "disabled") {
@@ -1047,6 +1049,9 @@ export async function staffUpdateUserStatus(
   );
   if(invalidateSessions) {
     await db.query("update sessions set revoked_at=now() where user_id=$1 and revoked_at is null",[targetUserId]);
+  }
+  if (input.status === "disabled" && isStaff && onStaffDisabled) {
+    await onStaffDisabled(db, actor, targetUserId);
   }
   await db.query("insert into account_security_events(user_id,actor_id,kind,outcome,request_id) values($1,$2,$3,'succeeded',$4)",
     [targetUserId,actor.id,"staff_status_"+input.status,uuid()]);

@@ -708,6 +708,7 @@ export async function assignWorkItem(
   input: z.infer<typeof workItemAssignSchema>,
 ) {
   role(actor, ...ADMIN_ROLES);
+  await lock(db, `staff-execution:${input.assignee_id}`);
   await lock(db, `work-item:${workItemId}`);
   const wi = await one<{
     id: string;
@@ -831,6 +832,8 @@ export async function claimTaskLease(
   input: z.infer<typeof taskLeaseClaimSchema>,
 ) {
   role(actor, ...READ_ROLES);
+  // Account disable must either see the newly issued lease or prevent it.
+  await lock(db, `staff-execution:${actor.id}`);
   await lock(db, `work-item:${workItemId}`);
   const wi = await one<{
     id: string;
@@ -1050,6 +1053,7 @@ export async function initiateTaskHandover(
   input: z.infer<typeof handoverInitiateSchema>,
 ) {
   role(actor, ...READ_ROLES);
+  await lock(db, `staff-execution:${input.to_user_id}`);
   await lock(db, `work-item:${workItemId}`);
   const wi = await one<{
     id: string;
@@ -1197,11 +1201,12 @@ export async function acceptTaskHandover(
   input: z.infer<typeof handoverAcceptSchema>,
 ) {
   role(actor, ...READ_ROLES);
-  const snap = await one<{ id: string; work_item_id: string }>(
+  const snap = await one<{ id: string; work_item_id: string; to_user_id: string }>(
     db,
-    "select id, work_item_id from task_handovers where id = $1",
+    "select id, work_item_id, to_user_id from task_handovers where id = $1",
     [handoverId],
   );
+  await lock(db, `staff-execution:${snap.to_user_id}`);
   await lock(db, `work-item:${snap.work_item_id}`);
 
   const wi = await one<{
@@ -1337,11 +1342,12 @@ export async function cancelTaskHandover(
   input: z.infer<typeof handoverCancelSchema>,
 ) {
   role(actor, ...READ_ROLES);
-  const snap = await one<{ id: string; work_item_id: string }>(
+  const snap = await one<{ id: string; work_item_id: string; from_user_id: string|null }>(
     db,
-    "select id, work_item_id from task_handovers where id = $1",
+    "select id, work_item_id, from_user_id from task_handovers where id = $1",
     [handoverId],
   );
+  if (snap.from_user_id) await lock(db, `staff-execution:${snap.from_user_id}`);
   await lock(db, `work-item:${snap.work_item_id}`);
 
   const wi = await one<{
@@ -1453,40 +1459,55 @@ export async function revokeStaffActiveLeases(
   actor: Actor,
   targetUserId: string,
   reason: string,
+  emergencyDisable = false,
 ) {
-  role(actor, ...ADMIN_ROLES);
-  const active = (
-    await db.query<{ id: string; work_item_id: string }>(
-      `select id, work_item_id from task_execution_leases
-       where holder_user_id = $1 and status = 'active'
+  if (emergencyDisable) role(actor, "super_admin");
+  else role(actor, ...ADMIN_ROLES);
+  await lock(db, `staff-execution:${targetUserId}`);
+  const candidates = (
+    await db.query<{work_item_id:string}>(
+      `select work_item_id from task_execution_leases where holder_user_id=$1 and status='active'
+       union
+       select id from dispatch_work_items
+       where $2 and current_assignee_id=$1 and dispatch_status in ('queued','assigned','in_progress')
        order by work_item_id`,
-      [targetUserId],
+      [targetUserId,emergencyDisable],
     )
   ).rows;
 
   const revokedWorkItemIds: string[] = [];
-  for (const row of active) {
+  const heldWorkItemIds: string[] = [];
+  for (const row of candidates) {
     await lock(db, `work-item:${row.work_item_id}`);
     const wi = await one<{
       id: string;
       inspection_task_id: string | null;
       dispatch_status: string;
       execution_generation: number;
+      current_assignee_id: string | null;
     }>(
       db,
-      "select id, inspection_task_id, dispatch_status, execution_generation from dispatch_work_items where id = $1 for update",
+      "select id, inspection_task_id, dispatch_status, execution_generation, current_assignee_id from dispatch_work_items where id = $1 for update",
       [row.work_item_id],
     );
-    if (["completed", "cancelled"].includes(wi.dispatch_status)) continue;
 
+    if (!emergencyDisable && ["completed", "cancelled"].includes(wi.dispatch_status)) continue;
     const leaseUpd = await db.query(
       `update task_execution_leases
-       set status = 'revoked', ended_at = now(), end_reason = $2
-       where id = $1 and status = 'active'
+       set status = 'revoked', ended_at = now(), end_reason = $3
+       where work_item_id = $1 and holder_user_id=$2 and status = 'active'
        returning id`,
-      [row.id, reason],
+      [wi.id, targetUserId, reason],
     );
-    if (leaseUpd.rowCount === 0) continue;
+    const didRevoke = Boolean(leaseUpd.rowCount);
+    if (didRevoke) revokedWorkItemIds.push(wi.id);
+    const assignedNow = wi.current_assignee_id === targetUserId;
+    // Keep an existing handover, an already-paused job, and settled work
+    // intact. Never pause a different operator's work for a stale lease.
+    const shouldHold = emergencyDisable
+      ? assignedNow && ["queued","assigned","in_progress"].includes(wi.dispatch_status)
+      : didRevoke;
+    if (!shouldHold) continue;
 
     const nextGen = wi.execution_generation + 1;
     await db.query(
@@ -1506,23 +1527,44 @@ export async function revokeStaffActiveLeases(
       dispatchWorkItemId: wi.id,
       waitReason: reason,
     });
-    revokedWorkItemIds.push(wi.id);
+    heldWorkItemIds.push(wi.id);
   }
 
-  const adminIds = await resolveAdminUserIds(db);
-  await emitDispatchInboxNotification(db, {
-    template: "task.lease_revoked",
-    recipientUserIds: [targetUserId, ...adminIds],
-    dedupePrefix: `task.lease_revoked:${targetUserId}:${uuid()}`,
-    payload: {
-      target_user_id: targetUserId,
-      revoked_work_item_ids: revokedWorkItemIds,
-      reason,
-      revoked_by: actor.id,
-    },
-  });
+  if (emergencyDisable) {
+    // Only the authenticated cross-warehouse security owner gets this
+    // cross-warehouse index. Each local supervisor still sees the paused
+    // work in the existing warehouse-scoped handover queue.
+    if (heldWorkItemIds.length || revokedWorkItemIds.length) {
+      await emitDispatchInboxNotification(db, {
+        template: "task.lease_revoked",
+        recipientUserIds: [actor.id],
+        dedupePrefix: `task.security_disable:${targetUserId}:${uuid()}`,
+        payload: {
+          target_user_id: targetUserId,
+          revoked_work_item_ids: revokedWorkItemIds,
+          held_work_item_ids: heldWorkItemIds,
+          reason,
+          revoked_by: actor.id,
+        },
+      });
+    }
+  } else {
+    const adminIds = await resolveAdminUserIds(db);
+    await emitDispatchInboxNotification(db, {
+      template: "task.lease_revoked",
+      recipientUserIds: [targetUserId, ...adminIds],
+      dedupePrefix: `task.lease_revoked:${targetUserId}:${uuid()}`,
+      payload: {
+        target_user_id: targetUserId,
+        revoked_work_item_ids: revokedWorkItemIds,
+        reason,
+        revoked_by: actor.id,
+      },
+    });
+  }
   await audit(db, actor, "staff_task_leases_revoked", "users", targetUserId, {
     revoked_count: revokedWorkItemIds.length,
+    held_count: heldWorkItemIds.length,
     reason,
   });
 
@@ -1535,6 +1577,9 @@ export async function submitEvidenceWithLease(
   input: z.infer<typeof evidenceSubmitWithLeaseSchema>,
 ) {
   role(actor, ...READ_ROLES);
+  await lock(db, `staff-execution:${actor.id}`);
+  const sender = await one<{status:string}>(db,"select status from users where id=$1",[actor.id]);
+  guard(sender.status==="active","STAFF_INACTIVE","Staff must be active to submit execution evidence.",409);
   await lock(db, `work-item:${input.work_item_id}`);
   const wi = await one<{
     id: string;

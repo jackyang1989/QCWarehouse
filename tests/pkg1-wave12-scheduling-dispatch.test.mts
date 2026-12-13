@@ -731,4 +731,37 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
     )
   ).rows[0];
   assert.equal(wiDb.planned_assignee_id, inspector1Id);
+
+  // The real account status action protects security without pretending
+  // that operations handover or employment archiving is complete.
+  const beforeDisable = await inspector2.fetch(`/staff/dispatch/work-items/${wi.id}/leases`, { duration_minutes:120 }, "POST", 201);
+  const nextWork = (await admin.fetch("/staff/dispatch/work-items", {
+    warehouse_id:wh.id, task_domain:"stocktake", source_entity_id:`synthetic-pending-${randomUUID()}`, required_role:"inspector",
+  }, "POST", 201)).work_item;
+  await admin.fetch(`/staff/dispatch/work-items/${nextWork.id}/assign`, {assignee_id:inspector2Id});
+  const unassigned = (await admin.fetch("/staff/dispatch/work-items", {
+    warehouse_id:wh.id, task_domain:"stocktake", source_entity_id:`synthetic-unassigned-${randomUUID()}`, required_role:"inspector",
+  }, "POST", 201)).work_item;
+  const secur = `/staff/users/${inspector2Id}/status`;
+  await receiver.fetch(secur, {status:"disabled",reason:"No authority to disable"}, "POST",403);
+  const baseline = await savedResults();
+  assert.equal((await admin.fetch(secur, {status:"disabled",reason:"Synthetic device lost"})).status,"disabled");
+  await inspector2.fetch("/staff/desk", undefined, "GET", 401);
+  await inspector2.fetch(`/staff/dispatch/work-items/${wi.id}/leases`, {duration_minutes:120}, "POST", 401);
+  const leasesAfter = await pool.query("select status, end_reason from task_execution_leases where id=$1",[beforeDisable.lease.id]);
+  assert.deepEqual(leasesAfter.rows,[{status:"revoked",end_reason:"staff_security_disabled"}]);
+  const queue = `/staff/dispatch/work-items?warehouse_id=${wh.id}`;
+  const held = (await admin.fetch(queue+"&dispatch_status=paused")).work_items;
+  for (const id of [wi.id,nextWork.id]) {
+    const item=held.find((entry:{id:string})=>entry.id===id);
+    assert.equal(item.current_assignee_id,inspector2Id,"Work remains linked to its actual last custodian");
+    assert.equal(item.pause_reason,"staff_security_disabled");
+  }
+  assert(held.some((entry:{id:string;execution_generation:number})=>entry.id===wi.id && entry.execution_generation===beforeDisable.execution_generation+1));
+  assert((await admin.fetch(queue+"&dispatch_status=queued")).work_items.some((entry:{id:string})=>entry.id===unassigned.id));
+  await admin.fetch(`/staff/dispatch/work-items/${nextWork.id}/resume`, {}, "POST",409);
+  await admin.fetch(`/staff/dispatch/work-items/${unassigned.id}/assign`, {assignee_id:inspector2Id}, "POST",409);
+  assert.deepEqual(await savedResults(),baseline,"Security hold does not reattribute historical inspections");
+  const archived = await pool.query("select 1 from account_security_events where user_id=$1 and kind='staff_offboarded'",[inspector2Id]);
+  assert.equal(archived.rowCount,0);
 });
