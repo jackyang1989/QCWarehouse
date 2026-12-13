@@ -2091,7 +2091,8 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
     {parcelTab==="attention"&&<ParcelOwnershipReviews carriers={carriers.data?.carriers} carrierError={carriers.error}
       onReloadCarriers={carriers.reload} page={claimPage}/>}
     </>}
-    {isItems&&<><div className="page-head"><h1>Warehouse items</h1><p className="muted">Click any item code, tracking number or dispatch batch to inspect details, or submit batch handling instructions below.</p></div>
+    {isItems&&<><div className="page-head"><h1>Warehouse items</h1><p className="muted">Click any item code, tracking number or dispatch batch to inspect details, or submit batch handling instructions below.</p>
+      <Link className="button primary sm" href="/shipments">{copy("Request shipment or consolidation","提交出库 / 合箱申请")}</Link></div>
     <div className="metric-strip" aria-label="Items summary">
       {[
         ["In warehouse custody",inventory.data?.custody_summary?.in_warehouse??itemCounts?.total??"—",inventory.data?.custody_summary?.pending_identification?`${inventory.data.custody_summary.pending_identification} pending SKU scan`:"Physically held in warehouse"],
@@ -2164,7 +2165,7 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
           <span>{w.identity_state==="quarantined"?"Quarantined":label(w.custody_state)}</span>
           {w.identity_state&&w.identity_state!=="identified"&&<small className="muted">{w.identity_state==="pending"?"Pending SKU verification":label(w.identity_state)}</small>}
         </div>,
-        w.storage_until?stamp(w.storage_until):<span className="small muted">30d starts after report</span>,
+        w.storage_until?stamp(w.storage_until):<span className="small muted">{copy("No expiry date yet. After report publication, the storage policy confirmed for this order applies.","暂无到期日。正式报告发布后，以本单已确认的仓储政策为准。")}</span>,
         <div className="cell-stack">
           {w.reference_sample&&<span>{
             w.reference_sample.state==="pending_safe_storage"
