@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Action, checked, CodeButton, DateInput, DefectAnnotator, type DefectAnnotation, Empty, ErrorBlock, Field, FileInput, Form, MediaButton, ModalDrawer, Panel, Photo, request, RequestError, Select, StaffObjectDrawer, type StaffObjectTarget, stamp, Table, Tag, text, upload, useLoad, usd, type Row } from "./ui";
+import { AccessDenialBoundary, Action, checked, CodeButton, DateInput, DefectAnnotator, type DefectAnnotation, Empty, ErrorBlock, Field, FileInput, Form, MediaButton, ModalDrawer, Panel, Photo, request, RequestError, Select, StaffObjectDrawer, type StaffObjectTarget, stamp, Table, Tag, text, upload, useLoad, usd, type Row } from "./ui";
 import { switchDemoPortal } from "./chrome";
 import { InspectionReportActions } from "./report-facts-panel";
 import { useLocale } from "./i18n-client";
@@ -73,11 +73,25 @@ function formatLogisticsErrorZh(code?:string|null) {
   return LOGISTICS_ERROR_ZH[code]??code;
 }
 const options=(rows:Row[],name="code")=>rows.map(r=>({id:r.id,label:String(r[name])}));
+// An asynchronous label/receipt response belongs to the package that launched
+// it, not the package the warehouse operator happens to have open afterward.
+function useCurrentPackageResult<T>(packageId:string) {
+  const [entry,setEntry]=useState<{packageId:string;value:T}>();
+  const currentId=useRef(packageId);
+  useEffect(()=>{currentId.current=packageId;},[packageId]);
+  return [
+    entry?.packageId===packageId?entry.value:undefined,
+    (value:T|undefined)=>{
+      if(currentId.current!==packageId)return;
+      setEntry(value===undefined?undefined:{packageId,value});
+    }
+  ] as const;
+}
 export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;demo?:boolean}) {
   const {locale}=useLocale();
   const copy=(en:string,zh:string)=>locale==="zh-CN"?zh:en;
   const {data,error,reload}=useLoad("/staff/desk"),carriers=useLoad("/carriers");
-  const [lookup,setLookup]=useState<{tracking:string;carrier:string;result:Row;context?:Row}>();
+  const [lookupRecord,setLookup]=useState<{tracking:string;carrier:string;result:Row;context?:Row}>();
   const [receiving,setReceiving]=useState(false);
   const [packageId,setPackageId]=useState("");
   const [intakeTracking,setIntakeTracking]=useState("");
@@ -93,19 +107,44 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
   const [samplePage,setSamplePage]=useState(1);
   const [queueSearch,setQueueSearch]=useState("");
   const [queueFilter,setQueueFilter]=useState<"all"|"mine"|"unclaimed"|"others"|"returned"|"overdue"|"blocked"|"SUBMITTED">("all");
-  const [batchPrintResult,setBatchPrintResult]=useState<{print_id:string;pdf_url:string;preview_png_url:string;codes:string[]}>();
-  const [batchVerifyResult,setBatchVerifyResult]=useState<{verified:boolean;verified_count:number}>();
-  const [discrepancyResult,setDiscrepancyResult]=useState<Row>();
-  const [openPhotoMessage,setOpenPhotoMessage]=useState<string>("");
+  const [batchPrintResult,setBatchPrintResult]=useCurrentPackageResult<{print_id:string;pdf_url:string;preview_png_url:string;codes:string[]}>(packageId);
+  const [batchVerifyResult,setBatchVerifyResult]=useCurrentPackageResult<{verified:boolean;verified_count:number}>(packageId);
+  const [discrepancyResult,setDiscrepancyResult]=useCurrentPackageResult<Row>(packageId);
+  const [savedOpenPhotoMessage,setOpenPhotoMessage]=useCurrentPackageResult<string>(packageId);
+  const openPhotoMessage=savedOpenPhotoMessage??"";
   const [lookupError,setLookupError]=useState<string>("");
-  const packageDetail=useLoad(packageId?"/staff/packages/"+packageId:null);
-  const selectedPackage=packageDetail.data?.parcel.id===packageId?packageDetail.data:undefined;
+  const [intakeWriteDenied,setIntakeWriteDenied]=useState(false);
+  const atIntake=path.split("/")[2]==="intake";
+  const packageDetail=useLoad(packageId?"/staff/packages/"+packageId:null,{clearOnDenied:true});
+  const selectedPackage=!packageDetail.denied&&packageDetail.data?.parcel.id===packageId?packageDetail.data:undefined;
+  const lookup=packageDetail.denied?undefined:lookupRecord;
   const [itemCode,setItemCode]=useState("");
   const [drawer,setDrawer]=useState<StaffObjectTarget|null>(null);
-  const itemDetail=useLoad(itemCode?"/staff/items/by-code?"+new URLSearchParams({code:itemCode}):null);
+  const itemDetail=useLoad(itemCode?"/staff/items/by-code?"+new URLSearchParams({code:itemCode}):null,{clearOnDenied:true});
+  const sameItemCode=(value:string)=>value.trim().toUpperCase().replaceAll("-","");
+  const deniedSelectedPackageItem=itemDetail.denied && Boolean(itemCode) &&
+    Boolean(selectedPackage?.items?.some((entry:Row)=>typeof entry.code==="string"&&
+      sameItemCode(entry.code)===sameItemCode(itemCode)));
   const autoLookupRef=useRef<string>("");
+  const lookupSequence=useRef(0);
+  const packageWritesBlocked=packageDetail.refreshing||!!packageDetail.error;
+  const itemWritesBlocked=itemDetail.refreshing||!!itemDetail.error||(Boolean(packageId)&&packageWritesBlocked);
 
-  async function runTrackingLookup(rawTracking:string,rawCarrier="") {
+  useEffect(()=>{
+    setBatchPrintResult(undefined);
+    setBatchVerifyResult(undefined);
+    setDiscrepancyResult(undefined);
+    setOpenPhotoMessage("");
+    if(packageDetail.denied) {
+      setLookup(undefined);
+      setDrawer(null);
+    }
+  },[packageId,packageDetail.denied]);
+  useEffect(()=>{
+    if(itemDetail.denied)setDrawer(null);
+  },[itemDetail.denied]);
+
+  async function runTrackingLookup(rawTracking:string,rawCarrier="",linkedItem="") {
     const tracking=rawTracking.trim();
     const carrier=rawCarrier.trim();
     if(!tracking) return;
@@ -113,17 +152,28 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
       setLookupError("当前账号为只读监督角色：运单查询与实物到仓登记仅限收货员（receiver）与仓库主管（warehouse_admin）。");
       return;
     }
-    setLookupError("");setLookup(undefined);setPackageId("");setPkgItemPage(1);setDeclPage(1);
+    const sequence=++lookupSequence.current;
+    setLookupError("");setLookup(undefined);setPackageId("");setItemCode(linkedItem);setPkgItemPage(1);setDeclPage(1);
     try {
       const result=await request("/staff/intake/lookup","POST",{tracking_no:tracking,...(carrier?{carrier_code:carrier}:{})});
       let context:Row|undefined;
       try {
         context=await request("/staff/intake/context?"+new URLSearchParams({tracking_no:tracking,...(carrier?{carrier_code:carrier}:{})}));
-      } catch {}
+      } catch(err) {
+        if(err instanceof RequestError&&(err.status===401||err.status===403)) {
+          setIntakeWriteDenied(true);
+          return;
+        }
+      }
+      if(sequence!==lookupSequence.current)return;
       setLookup({tracking,carrier,result,context});
       if(result.package_id) setPackageId(result.package_id);
     } catch(err) {
-      setLookupError(err instanceof Error?err.message:"运单查询失败，请核对权限或运单号后重试。");
+      if(err instanceof RequestError&&(err.status===401||err.status===403)) {
+        setIntakeWriteDenied(true);
+        return;
+      }
+      if(sequence===lookupSequence.current)setLookupError(err instanceof Error?err.message:"运单查询失败，请核对权限或运单号后重试。");
     }
   }
 
@@ -138,10 +188,19 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
     setIntakeTracking(qpTracking);
     if(qpTracking && autoLookupRef.current!==qpTracking) {
       autoLookupRef.current=qpTracking;
-      void runTrackingLookup(qpTracking,"");
+      void runTrackingLookup(qpTracking,"",qpItem);
     }
   },[path]);
 
+  const itemAccessDenied=itemDetail.errorCause instanceof RequestError&&
+    (itemDetail.errorCause.status===401||itemDetail.errorCause.status===403);
+  if(atIntake&&(intakeWriteDenied||packageDetail.denied||itemAccessDenied||deniedSelectedPackageItem))return (
+    <Panel title={copy("Receiving access needs verification","需重新核验收货权限")}>
+      <p role="alert">{copy("The package or item can no longer be used in this session. Reopen Receiving to verify your current access.",
+        "当前会话不能继续查看或操作该包裹或实物。请重新打开收货台核验当前权限。")}</p>
+      <a className="button" href="/wh/intake">{copy("Reopen Receiving","重新打开收货台")}</a>
+    </Panel>
+  );
   if(error)return <ErrorBlock error={error}/>;
   if(!data)return <p>{copy("Loading workbench…","正在加载工作台…")}</p>;
   const availableLinks=staffTabs("warehouse",actor.roles,undefined,locale);
@@ -355,7 +414,7 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
   const safeSmpPage=Math.min(samplePage,smpTotalPages);
   const smpSlice=filteredSamples.slice((safeSmpPage-1)*SMP_PER_PAGE,safeSmpPage*SMP_PER_PAGE);
 
-  return <><div className="page-head row"><div><h1>{heading[0]}</h1><p className="muted">{heading[1]}</p></div>
+  return <AccessDenialBoundary onDenied={atIntake?()=>setIntakeWriteDenied(true):undefined}><div className="page-head row"><div><h1>{heading[0]}</h1><p className="muted">{heading[1]}</p></div>
     {current==="overview"&&<div className="head-actions">
       <Link className="button primary" href="/wh/scan">{copy("Scanner","扫码工作台")}</Link>
       {canIntakeWrite?<Link className="button" href="/wh/intake">{copy("Receiving","收货入库")}</Link>:canReceive&&<Link className="button" href="/wh/packages">{copy("Parcels","包裹台账")}</Link>}
@@ -495,7 +554,7 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
             </div>
           </div>
           {canIntakeWrite&&selectedPackage.parcel.state!=="quarantined"&&<div className="card" style={{marginBottom:12}}>
-            <Form key={`open-photo-${selectedPackage.parcel.id}-${selectedPackage.parcel.revision}`} inline label="上传并登记开箱照" run={async f=>{
+            <Form key={`open-photo-${selectedPackage.parcel.id}-${selectedPackage.parcel.revision}`} inline disabled={packageWritesBlocked} label="上传并登记开箱照" run={async f=>{
               const file=f.get("open_photo");
               const mid=await upload(file,"intake_open");
               await request("/staff/packages/"+selectedPackage.parcel.id+"/open-photos","POST",{
@@ -568,7 +627,7 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
             <span className="code">{i.location??"—"}</span>,
             <div className="actions">
               <a className="button sm primary" href="#item-intake" onClick={()=>selectItem(i.code)}>同屏核对/绑单</a>
-              {canIntakeWrite&&["received","stored"].includes(i.custody_state)&&<Form inline key={`mv-${i.id}-${i.revision}`} label="移位" run={async f=>{
+              {canIntakeWrite&&["received","stored"].includes(i.custody_state)&&<Form inline key={`mv-${i.id}-${i.revision}`} disabled={packageWritesBlocked} label="移位" run={async f=>{
                 const locId=text(f,"to_loc");
                 const locObj=data.locations.find((l:Row)=>l.id===locId);
                 if(!locObj) throw new Error("请选择目标库位。");
@@ -590,8 +649,8 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
             <span className="small muted">第 {safePkgItemPage} / {pkgItemTotalPages} 页</span>
             <button type="button" className="button sm" disabled={safePkgItemPage>=pkgItemTotalPages} onClick={()=>setPkgItemPage(p=>Math.min(pkgItemTotalPages,p+1))}>下一页</button>
           </div>}
-          {canIntakeWrite&&!packageDetail.error&&!packageDetail.refreshing&&<ParcelUnpackControls
-            key={`${packageId}:${selectedPackage.parcel.revision}`}
+          {canIntakeWrite&&<fieldset style={{display:"contents"}} disabled={packageWritesBlocked}><ParcelUnpackControls
+            key={`${packageId}:${selectedPackage.parcel.revision}:${packageDetail.loadedVersion}`}
             parcel={selectedPackage.parcel}
             items={selectedPackage.items}
             reloadAction={()=>{packageDetail.reload();reload();}}
@@ -615,10 +674,10 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
                   choices={selectedPackage.items.filter((i:Row)=>!i.parent_item_id).map((i:Row)=>({id:i.id,label:i.code}))}/>
               </div>
             </Form>
-          </ParcelUnpackControls>}
+          </ParcelUnpackControls></fieldset>}
           {canPrintLabels&&selectedPackage.items.length>0&&<div className="card" style={{marginTop:12}}>
             <h3 style={{marginTop:0}}>同屏批量打印本包样品标签与独立扫码回读 ({selectedPackage.items.length} 件)</h3>
-            <Form inline label="批量生成本包样品条码标签" run={async f=>{
+            <Form inline disabled={packageWritesBlocked} label="批量生成本包样品条码标签" run={async f=>{
               const res=await request("/staff/labels/print","POST",{
                 item_ids:selectedPackage.items.map((i:Row)=>i.id),
                 label_size:text(f,"label_size")||"standard_80x50",
@@ -643,7 +702,7 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
               <p>已生成 {batchPrintResult.codes.length} 张真实可解码 QR + Code-128 标签 · <a href={"/api/v1/staff/labels/"+batchPrintResult.print_id+"/file"} target="_blank" rel="noreferrer">下载标签 PDF</a> · <a href={"/api/v1/staff/labels/"+batchPrintResult.print_id+"/preview.png"} target="_blank" rel="noreferrer">查看 PNG 预览</a></p>
               <img src={"/api/v1/staff/labels/"+batchPrintResult.print_id+"/preview.png"} alt="真实条码预览" style={{maxWidth:320,border:"1px solid #cbd5e1",borderRadius:6,marginTop:6}}/>
             </div>}
-            <Form inline label="连续扫码批量回读核验" run={async f=>{
+            <Form inline disabled={packageWritesBlocked} label="连续扫码批量回读核验" run={async f=>{
               const scanned=text(f,"scanned_codes").split(/[\s,，;；]+/).map(s=>s.trim().toUpperCase()).filter(Boolean);
               if(!scanned.length) throw new Error("请实际使用扫码枪扫入或输入贴好后的样品码。");
               const expected=selectedPackage.items.map((i:Row)=>i.code);
@@ -657,7 +716,7 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
           {canIntakeWrite&&<details className="card" style={{marginTop:12}}>
             <summary>实收件数与申报不符 / 多包裹分批在途登记</summary>
             <p className="small muted" style={{marginTop:6}}>仅当本包裹确有实少/多发/错货或确认为分批在途时提交；若仅是已实收建档尚未完成 SKU 核身，请先完成第 03 步绑定。</p>
-            <Form label="提交包裹数量核对结论" run={async f=>{
+            <Form disabled={packageWritesBlocked} label="提交包裹数量核对结论" run={async f=>{
               const chosenOrderId=text(f,"order_id")||(selectedPackage.intake_context?.orders?.[0]?.order_id??selectedPackage.intake_context?.orders?.[0]?.id??"");
               const res=await request("/staff/packages/"+selectedPackage.parcel.id+"/discrepancy","POST",{
                 revision:selectedPackage.parcel.revision,
@@ -708,7 +767,9 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
         {!itemCode&&<Empty>扫描实物标签，或从上方包裹清单点击“同屏核对/绑单”直接加载。</Empty>}
         {itemCode&&itemDetail.error&&<><ErrorBlock error={itemDetail.error}/><button type="button" onClick={itemDetail.reload}>重新读取实物</button></>}
         {itemCode&&!item&&!itemDetail.error&&<p role="status">正在读取实物…</p>}
-        {item&&!itemDetail.error&&<ItemIdentity data={itemDetail.data!} actor={actor} onSave={()=>{itemDetail.reload();packageDetail.reload();reload();}}/>}
+        {item&&(!itemDetail.error||itemDetail.interrupted)&&<fieldset style={{display:"contents"}} disabled={itemWritesBlocked}>
+          <ItemIdentity key={item.id} data={itemDetail.data!} actor={actor} onSave={()=>{itemDetail.reload();packageDetail.reload();reload();}}/>
+        </fieldset>}
       </Panel>
     </>}
     {current==="packages"&&<>
@@ -922,7 +983,7 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
       </Panel>}</>:<Panel title="出库待办"><p className="muted">当前演示角色无出库交接权限，请切换为“仓管”或“超级管理员”查看发运批次。</p></Panel>}
     </>}
     <StaffObjectDrawer target={drawer} actor={actor} onClose={()=>setDrawer(null)}/>
-  </>;
+  </AccessDenialBoundary>;
 }
 
 function OfflineSyncQueue({tasks,actor}:{tasks:Row[];actor:Row}) {

@@ -292,6 +292,13 @@ async function loadLineScopeContext(
         m.module_code===r.module_code && m.billing_unit==="per_video_duration_tier" &&
         m.coverage_qty===r.coverage_qty && m.overlap_mode===r.overlap_mode && m.subtotal_cents===r.subtotal_cents)
         ? {billing_unit:"per_video_duration_tier"} : {}),
+      // Some paid, non-variant groups use the persisted coverage row here.
+      // Restore carton billing only from its exact frozen commercial coverage.
+      ...(r.module_code==="M08" && Array.isArray(frozenCoverages) && frozenCoverages.some(m =>
+        m.module_code===r.module_code && m.billing_unit==="per_carton" &&
+        m.coverage_qty===r.coverage_qty && m.overlap_mode===r.overlap_mode &&
+        m.unit_cents===r.unit_cents && m.subtotal_cents===r.subtotal_cents)
+        ? {billing_unit:"per_carton"} : {}),
     }));
   } else if (Array.isArray(line.options?.modules)) {
     moduleCoverages = (line.options.modules as any[]).map((m) => ({
@@ -2808,6 +2815,10 @@ export async function getOrderScopeReconciliation(db: DB, actor: Actor, orderId:
            JOIN packages p ON p.advice_id = ao.advice_id
            WHERE ao.order_id = $1 AND p.warehouse_id IS NOT NULL
            UNION
+           SELECT c.warehouse_id AS wid FROM order_send_items_configs c
+             JOIN orders o ON o.id=c.order_id AND o.org_id=c.org_id
+           WHERE o.id=$1 AND c.warehouse_id IS NOT NULL
+           UNION
            SELECT COALESCE(p.warehouse_id, sl.warehouse_id) AS wid
            FROM order_lines ol
            JOIN order_line_item_links olil ON olil.order_line_id = ol.id AND olil.unlinked_at IS NULL
@@ -2835,6 +2846,8 @@ export async function getOrderScopeReconciliation(db: DB, actor: Actor, orderId:
         [orderId],
       )
     ).rows;
+    guard(allOrderWhs.length,"WAREHOUSE_SCOPE_DENIED",
+      "Verify the receiving warehouse before viewing this order's reconciliation.",403);
     for (const pw of allOrderWhs) {
       await assertWarehouseAccess(db, actor, pw.warehouse_id);
     }
@@ -2866,24 +2879,33 @@ export async function getOrderScopeReconciliation(db: DB, actor: Actor, orderId:
   ).rows;
 
   const mismatches: string[] = [];
+  type ScopeMismatchCode="LINE_EXCEEDS_PURCHASE"|"COMPARE_QUANTITY_MISMATCH"|"UNINSPECTED_CUSTODY_TASK"|"MANUAL_QUOTE_PAYMENT_SHORT";
+  const mismatchDetails:{code:ScopeMismatchCode;params:Record<string,string|number>}[]=[];
+  function mismatch(code:ScopeMismatchCode,params:Record<string,string|number>,legacyMessage:string) {
+    mismatchDetails.push({code,params});
+    mismatches.push(legacyMessage);
+  }
   for (const ln of lines) {
     const purchased = Number(ln.purchased_base_inspection_qty ?? ln.quantity);
     const lineBatches = batches.filter((b) => b.order_line_id === ln.id && b.status !== "cancelled");
     const compiledSum = lineBatches.reduce((s, b) => s + Number(b.compiled_qty), 0);
     if (compiledSum > purchased) {
-      mismatches.push(`Line ${ln.id} compiled ${compiledSum} > purchased ${purchased}`);
+      mismatch("LINE_EXCEEDS_PURCHASE",{line:ln.id,compiled:compiledSum,purchased},
+        `Line ${ln.id} compiled ${compiledSum} > purchased ${purchased}`);
     }
     if (ln.service_type === "compare") {
       for (const b of lineBatches) {
         if (Number(b.compiled_qty) !== purchased) {
-          mismatches.push(`Compare batch ${b.batch_code} compiled ${b.compiled_qty} != purchased ${purchased}`);
+          mismatch("COMPARE_QUANTITY_MISMATCH",{batch:b.batch_code,compiled:Number(b.compiled_qty),purchased},
+            `Compare batch ${b.batch_code} compiled ${b.compiled_qty} != purchased ${purchased}`);
         }
       }
     }
   }
   for (const t of tasks) {
     if (t.sampling_disposition === "uninspected_custody_only") {
-      mismatches.push(`Task ${t.id} improperly targets uninspected_custody_only item ${t.item_code}`);
+      mismatch("UNINSPECTED_CUSTODY_TASK",{task:t.id,item:t.item_code},
+        `Task ${t.id} improperly targets uninspected_custody_only item ${t.item_code}`);
     }
   }
   if (manualQuoteClaim) {
@@ -2891,9 +2913,8 @@ export async function getOrderScopeReconciliation(db: DB, actor: Actor, orderId:
       .filter((c) => Boolean(c.is_paid))
       .reduce((s, c) => s + Number(c.amount_cents), 0);
     if (paidCharges < Number(manualQuoteClaim.quote_total_cents)) {
-      mismatches.push(
-        `Paid charges (${paidCharges}) < accepted manual quote total (${manualQuoteClaim.quote_total_cents})`,
-      );
+      mismatch("MANUAL_QUOTE_PAYMENT_SHORT",{paid:paidCharges,quoted:Number(manualQuoteClaim.quote_total_cents)},
+        `Paid charges (${paidCharges}) < accepted manual quote total (${manualQuoteClaim.quote_total_cents})`);
     }
   }
 
@@ -2909,6 +2930,7 @@ export async function getOrderScopeReconciliation(db: DB, actor: Actor, orderId:
     uninspected_custody_items: uninspectedItems,
     scope_consistent: mismatches.length === 0,
     mismatches,
+    mismatch_details:mismatchDetails,
   };
 }
 

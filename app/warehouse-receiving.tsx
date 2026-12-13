@@ -1,10 +1,13 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState, type ReactNode } from "react";
+import { useSearchParams } from "next/navigation";
+import type { EnabledLocale } from "../packages/core/locale-contract";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { useLocale } from "./locale-context";
 import { localizeErrorCode, t } from "../packages/core/i18n/messages";
 import {
+  AccessDenialBoundary,
   Action,
   Empty,
   ErrorBlock,
@@ -23,6 +26,7 @@ import {
   text,
   upload,
   useLoad,
+  useReportAccessDenial,
   type Row,
 } from "./ui";
 import { StatusBanner } from "./admin-labels";
@@ -479,7 +483,8 @@ export function ParcelUnpackControls({
   const { locale } = useLocale();
   const [confirmed, setConfirmed] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [failure, setFailure] = useState("");
+  const reportDenied = useReportAccessDenial();
+  const [failure, setFailure] = useState<{ code?: string }>();
   if (parcel.state === "quarantined" || parcel.unpack_status === "quarantined") return null;
   if (parcel.unpack_status === "contents_mapped") {
     return <p className="notice" role="status">{t(locale, "unpack.done", { code: parcel.code })}</p>;
@@ -493,7 +498,8 @@ export function ParcelUnpackControls({
 
   if (!consistent || failure) {
     return <div className="notice error" role="alert">
-      <p>{failure || t(locale, "unpack.countMismatch")}</p>
+      <p>{!failure ? t(locale, "unpack.countMismatch") : failure.code === "VERSION_CONFLICT"
+        ? t(locale, "unpack.changed") : localizeErrorCode(failure.code, locale, t(locale, "unpack.unverified"))}</p>
       <button className="button sm" type="button" onClick={reloadAction}>{t(locale, "unpack.reload")}</button>
     </div>;
   }
@@ -517,9 +523,8 @@ export function ParcelUnpackControls({
           }, key);
           reloadAction();
         } catch (error) {
-          const code = error instanceof RequestError ? error.code : undefined;
-          setFailure(code === "VERSION_CONFLICT" ? t(locale, "unpack.changed")
-            : localizeErrorCode(code, locale, t(locale, "unpack.unverified")));
+          if (error instanceof RequestError && (error.status === 401 || error.status === 403)) reportDenied(error);
+          setFailure({ code: error instanceof RequestError ? error.code : undefined });
         }
       }}>
         {t(locale, empty ? "unpack.finishEmpty" : "unpack.finishExisting")}
@@ -528,47 +533,277 @@ export function ParcelUnpackControls({
   </>;
 }
 
+// Keep count, identification and assignment independent: "pending" has different meanings.
+const identifyLabels = {
+  parcel: { checked_in: "h16.checkedIn", unmatched: "h16.unmatched", quarantined: "state.quarantined" },
+  count: {
+    pending: "h16.awaitingUnpack", in_progress: "h16.counting", contents_mapped: "h16.counted",
+    quarantined: "state.quarantined",
+  },
+  carton: { intact: "h16.intact", crushed: "h16.crushed", torn: "h16.torn", wet: "h16.wet" },
+  identity: {
+    pending: "h16.awaitingIdentification", identified: "h16.identified", mismatch: "h16.mismatch",
+    quarantined: "state.quarantined",
+  },
+  assignment: {
+    uncommissioned: "h16.uncommissioned", assigned_to_order: "h16.assigned", extra_overage: "h16.extra",
+    wrong_item_hold: "h16.wrongItemHold", unmatched_isolated: "h16.unmatchedIsolated",
+  },
+  order: {
+    draft: "state.draft", awaiting_payment: "state.awaiting_payment", awaiting_samples: "state.awaiting_samples",
+    samples_ready: "state.samples_ready", queued: "state.queued", inspecting: "state.inspecting",
+    qa_review: "state.qa_review", report_ready: "state.report_ready", action_pending: "h16.actionPending",
+    closed: "state.closed", on_hold: "h16.onHold", cancelled: "h16.cancelled",
+  },
+  zone: {
+    receiving: "h16.receivingZone", queue: "h16.queueZone", inspecting: "h16.inspectionZone",
+    post_inspection: "h16.postInspectionZone", reference: "h16.referenceZone",
+    unmatched: "h16.unmatchedZone", quarantine: "h16.quarantineZone",
+  },
+  component: { top: "h16.top", bottom: "h16.bottom", accessory: "h16.accessory", inner_part: "h16.innerPart" },
+  print: {
+    generated: "h16.generated", queued: "h16.printQueued", sent_to_device: "h16.sentToDevice",
+    device_printed: "h16.printed", failed: "h16.printFailed", partial_failed: "h16.partialFailed",
+    awaiting_readback: "h16.scanRequired", readback_verified: "h16.verified", cancelled: "h16.cancelled",
+  },
+  exception: {
+    unmatched_parcel: "h16.unmatchedParcel", wrong_item: "h16.wrongItem", overage_uncommissioned: "h16.extra",
+    shortage_confirmed: "h16.shortage", damaged_outer: "h16.damagedOuter", damaged_item: "h16.damagedItem",
+    missing_component: "h16.missingComponent", duplicate_waybill_scan: "h16.duplicateScan",
+    mislabelled_item: "h16.mislabelled",
+  },
+  scope: { parcel_level: "h16.parcelScope", sku_level: "h16.skuScope", item_level: "h16.itemScope" },
+  case: {
+    open: "h16.open", waiting_customer: "h16.waitingCustomer", resolved: "h16.resolved",
+    quarantined: "state.quarantined",
+  },
+};
+
+function identifyLabel(locale: EnabledLocale, domain: keyof typeof identifyLabels, value: unknown) {
+  const keys: Readonly<Record<string, string>> = identifyLabels[domain];
+  const key = typeof value === "string" && Object.hasOwn(keys, value) ? keys[value] : undefined;
+  return t(locale, key ?? "h16.unknown");
+}
+
+class IdentifyInputError extends Error {}
+
+const identifyErrors: Readonly<Record<string, string>> = {
+  VERSION_CONFLICT: "h16.changed", VALIDATION_FAILED: "h16.validation",
+  ASSIGNMENT_REQUIRED: "h16.lineRequired", ASSIGNMENT_UNAVAILABLE: "h16.unavailableAssignment",
+  ITEM_QUARANTINED: "h16.quarantinedItem", PACKAGE_QUARANTINED: "h16.quarantinedParcel",
+  PARCEL_OWNER_UNVERIFIED: "h16.verifyOwner", ITEM_RESERVED: "h16.reservedItem",
+  TRACKING_MISMATCH_CONFIRMATION_REQUIRED: "h16.trackingMismatch",
+  LOCATION_INACTIVE: "error.LOCATION_UNAVAILABLE", LOCATION_FULL: "error.LOCATION_CAPACITY_EXCEEDED",
+  ZONE_PURPOSE_MISMATCH: "h16.wrongZone", WAREHOUSE_SCOPE_DENIED: "h16.denied",
+  LABEL_READBACK_MISMATCH: "h16.readbackMismatch",
+};
+
+function identifyError(locale: EnabledLocale, cause: unknown, fallback = "h16.writeUnknown") {
+  if (cause instanceof IdentifyInputError) return t(locale, cause.message);
+  const code = cause instanceof RequestError ? cause.code : undefined;
+  if (code && Object.hasOwn(identifyErrors, code)) return t(locale, identifyErrors[code]!);
+  return localizeErrorCode(code, locale, t(locale, fallback));
+}
+
+// Only an entry without a target may default to a recent parcel. Reject conflicting aliases
+// or repeated conflicting values before constructing a detail URL, including during client navigation.
+function identifyTarget(values: string[]): string | null | undefined {
+  if (!values.length) return undefined;
+  const id = values[0]!.toLowerCase();
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id) ||
+    values.some(value => value.toLowerCase() !== id)) return null;
+  return id;
+}
+
 export function WarehouseIdentifyWorkbench({ actor }: { actor: Actor }) {
   const { locale } = useLocale();
-  const wbLoad = useLoad("/staff/receiving/workbench");
-  const [packageId, setPackageId] = useState("");
-  const pkgDetailLoad = useLoad(packageId ? `/staff/packages/${packageId}/identify` : null);
-  const [selectedItemIds, setSelectedItemIds] = useState<string[]>([]);
-  const [statusMsg, setStatusMsg] = useState("");
-  const [opError, setOpError] = useState("");
-  const [printJobId, setPrintJobId] = useState("");
+  const params = useSearchParams();
+  const desktop = params.getAll("package");
+  const mobile = params.getAll("package_id");
+  const [denied, setDenied] = useState(false);
 
-  useEffect(() => {
-    const params = new URLSearchParams(typeof window !== "undefined" ? window.location.search : "");
-    const qpPkg = params.get("package");
-    if (qpPkg) {
-      setPackageId(qpPkg);
-      setPrintJobId("");
-    }
-  }, []);
+  const denySession = useCallback(() => setDenied(true), []);
+  if (denied) return <>
+    <ErrorBlock error={t(locale, "h16.accessChanged")} />
+    <button type="button" className="button" onClick={() => window.location.reload()}>{t(locale, "h16.reopen")}</button>
+  </>;
 
-  const wb = wbLoad.data as Row | undefined;
-  const detail = pkgDetailLoad.data as Row | undefined;
-  const canWrite = actor.roles.some((r) => ["receiver", "warehouse_admin"].includes(r));
-  const packages: Row[] = wb?.packages ?? [];
-  const locations: Row[] = wb?.locations ?? [];
-
-  useEffect(() => {
-    if (!packageId && packages.length > 0) {
-      setPackageId(String(packages[0]!.id));
-      setPrintJobId("");
-    }
-  }, [packageId, packages]);
-
-  const parcel: Row | undefined = detail?.parcel;
-  const parcelLocs = locations.filter(
-    (l) => !parcel?.warehouse_id || !l.warehouse_id || String(l.warehouse_id) === String(parcel.warehouse_id),
+  return (
+    <AccessDenialBoundary onDenied={denySession}>
+      <IdentifySelection
+        key={JSON.stringify([actor.id, desktop, mobile])}
+        actor={actor}
+        target={identifyTarget([...desktop, ...mobile])}
+      />
+    </AccessDenialBoundary>
   );
-  const physicalUnits: Row[] = detail?.physical_units ?? [];
-  const intakeContext: Row | undefined = detail?.intake_context;
-  const serviceGroups: Row[] = detail?.service_groups ?? [];
-  const exceptions: Row[] = detail?.exceptions ?? [];
-  const printJobs: Row[] = detail?.print_jobs ?? [];
+}
+
+function IdentifySelection({ actor, target }: { actor: Actor; target: string | null | undefined }) {
+  const { locale } = useLocale();
+  const wbLoad = useLoad("/staff/receiving/workbench", { clearOnDenied: true });
+  const reportDenied = useReportAccessDenial();
+  const sessionLost = wbLoad.errorCause instanceof RequestError && wbLoad.errorCause.status === 401;
+  useEffect(() => {
+    if (sessionLost) reportDenied(wbLoad.errorCause);
+  }, [sessionLost, wbLoad.errorCause, reportDenied]);
+  const [packageId, setPackageId] = useState(target);
+  const [rejected, setRejected] = useState<ReadonlySet<string>>(() => new Set());
+  const rememberAccess = useCallback((id: string, denied: boolean) => {
+    setRejected(previous => {
+      if (previous.has(id) === denied) return previous;
+      const next = new Set(previous);
+      if (denied) next.add(id); else next.delete(id);
+      return next;
+    });
+  }, []);
+  const firstId = wbLoad.data?.packages?.find((p: Row) => !rejected.has(p.id))?.id;
+  useEffect(() => {
+    if (packageId === undefined && firstId && !wbLoad.error && !wbLoad.denied) {
+      setPackageId(String(firstId));
+    }
+  }, [firstId, packageId, wbLoad.error, wbLoad.denied]);
+
+  if (sessionLost) return <ErrorBlock error={t(locale, "h16.accessChanged")} />;
+
+  return (
+    <>
+      <div className="page-head row">
+        <div>
+          <p className="eyebrow">PAGE-H16 / {t(locale, "h16.eyebrow")}</p>
+          <h1>{t(locale, "h16.title")}</h1>
+          <p className="muted">{t(locale, "h16.intro")}</p>
+        </div>
+        <div className="head-actions">
+          <Link className="button" href="/wh/receiving">{t(locale, "h16.back")} (H15)</Link>
+        </div>
+      </div>
+      {(wbLoad.error || wbLoad.denied) && <>
+        <ErrorBlock error={wbLoad.denied ? t(locale, "h16.denied") : wbLoad.interrupted
+          ? t(locale, "h16.offline") : identifyError(locale, wbLoad.errorCause, "h16.loadFailed")} />
+        <button className="button sm" type="button" onClick={wbLoad.reload}>{t(locale, "workspace.retry")}</button>
+      </>}
+      {!wbLoad.data && wbLoad.refreshing && <p role="status">{t(locale, "h16.loadingList")}</p>}
+      {wbLoad.data && !wbLoad.denied && <IdentifyParcel
+        key={packageId ?? "unselected"}
+        actor={actor} packageId={packageId} select={setPackageId} wbLoad={wbLoad}
+        rejected={rejected} rememberAccess={rememberAccess}
+      />}
+    </>
+  );
+}
+
+function IdentifyParcel({ actor, packageId, select, wbLoad, rejected, rememberAccess }: {
+  actor: Actor;
+  packageId: string | null | undefined;
+  select: (id: string) => void;
+  wbLoad: ReturnType<typeof useLoad>;
+  rejected: ReadonlySet<string>;
+  rememberAccess: (id: string, denied: boolean) => void;
+}) {
+  const { locale } = useLocale();
+  const pkgDetailLoad = useLoad(packageId ? `/staff/packages/${packageId}/identify` : null, { clearOnDenied: true });
+  const mismatch = !!pkgDetailLoad.data && pkgDetailLoad.data.parcel?.id !== packageId;
+  const reportDenied = useReportAccessDenial();
+  const sessionLost = pkgDetailLoad.errorCause instanceof RequestError && pkgDetailLoad.errorCause.status === 401;
+  const verified = !!pkgDetailLoad.data && !mismatch && !pkgDetailLoad.error && !pkgDetailLoad.refreshing;
+  useEffect(() => {
+    if (sessionLost) reportDenied(pkgDetailLoad.errorCause);
+    if (!packageId) return;
+    if (pkgDetailLoad.denied || mismatch) rememberAccess(packageId, true);
+    else if (verified) rememberAccess(packageId, false);
+  }, [sessionLost, pkgDetailLoad.errorCause, pkgDetailLoad.denied, mismatch, verified, packageId, reportDenied, rememberAccess]);
+  const unavailable = pkgDetailLoad.denied || mismatch || (!!packageId && rejected.has(packageId) && !verified);
+  const detail = unavailable ? undefined : pkgDetailLoad.data;
+  const parcel: Row | undefined = detail?.parcel;
+  const packages: Row[] = wbLoad.data?.packages ?? [];
+  // The workbench only lists the 60 most recent parcels. An older handoff needs its own
+  // authorized, ID-matched detail response, never the first option in the list.
+  const listed = packages.filter(p => !rejected.has(p.id) && (!unavailable || p.id !== packageId));
+  const isListed = listed.some(p => p.id === packageId);
+  const blocked = wbLoad.refreshing || pkgDetailLoad.refreshing || !!wbLoad.error || !!pkgDetailLoad.error ||
+    wbLoad.interrupted || pkgDetailLoad.interrupted;
+  const option = (p: Row, count: number | undefined) => (
+    <option key={p.id} value={p.id}>
+      {p.code} · {p.tracking_norm ?? t(locale, "h16.noTracking")} · {identifyLabel(locale, "count", p.unpack_status)}
+      {" · "}{t(locale, "h16.count", { count: count ?? "—" })}
+    </option>
+  );
+
+  if (sessionLost) return <ErrorBlock error={t(locale, "h16.accessChanged")} />;
+
+  return (
+    <>
+      <Panel title={t(locale, "h16.pickParcel")}>
+        <div className="actions flexwrap" style={{ gap: 12 }}>
+          <label>
+            {t(locale, "h16.parcel")}
+            <select
+              value={parcel || isListed ? packageId ?? "" : ""}
+              onChange={event => select(event.target.value)}
+            >
+              <option value="">{t(locale, "h16.selectParcel")}</option>
+              {parcel && !isListed && option(parcel, detail?.physical_units?.length)}
+              {listed.map(p => parcel && p.id === parcel.id
+                ? option(parcel, detail?.physical_units?.length) : option(p, p.physical_unit_count))}
+            </select>
+          </label>
+          {parcel && (
+            <>
+              <Tag tone={parcel.state === "checked_in" ? "green" : "red"}>
+                {t(locale, "h16.parcelState", { state: identifyLabel(locale, "parcel", parcel.state) })}
+              </Tag>
+              <Tag tone="blue">{t(locale, "h16.unpackState", { state: identifyLabel(locale, "count", parcel.unpack_status) })}</Tag>
+              <Tag tone="gray">{t(locale, "h16.outerState", { state: identifyLabel(locale, "carton", parcel.outer_condition) })}</Tag>
+              <span className="code">{t(locale, "h16.receivingCode", {
+                code: parcel.receiving_code ?? t(locale, parcel.org_id ? "h16.unknown" : "h16.unclaimed"),
+              })}</span>
+            </>
+          )}
+        </div>
+        {packageId === null && <ErrorBlock error={t(locale, "h16.invalidLink")} />}
+        {!listed.length && !parcel && !packageId && <Empty>{t(locale, "h16.noParcels")}</Empty>}
+      </Panel>
+      {(unavailable || pkgDetailLoad.error) && <>
+        <ErrorBlock error={unavailable ? t(locale, mismatch ? "h16.wrongParcel" : "h16.unavailable")
+          : pkgDetailLoad.interrupted ? t(locale, "h16.offline")
+          : identifyError(locale, pkgDetailLoad.errorCause, "h16.loadFailed")} />
+        <button className="button sm" type="button" onClick={pkgDetailLoad.reload}>{t(locale, "unpack.reload")}</button>
+      </>}
+      {packageId && !detail && pkgDetailLoad.refreshing && <p role="status">{t(locale, "h16.loadingParcel")}</p>}
+      {detail && parcel && <IdentifyOperations
+        actor={actor} parcel={parcel} detail={detail} locations={wbLoad.data?.locations ?? []}
+        blocked={blocked} loadedVersion={pkgDetailLoad.loadedVersion} reload={() => { pkgDetailLoad.reload(); wbLoad.reload(); }}
+      />}
+    </>
+  );
+}
+
+function IdentifyOperations({ actor, parcel, detail, locations, blocked, loadedVersion, reload }: {
+  actor: Actor;
+  parcel: Row;
+  detail: Row;
+  locations: Row[];
+  blocked: boolean;
+  loadedVersion?: number;
+  reload: () => void;
+}) {
+  const { locale } = useLocale();
+  const [selectedItemIds, setSelectedItemIds] = useState<string[]>([]);
+  const [status, setStatus] = useState<{
+    key: string; params?: Record<string, number | string>; job?: string;
+  }>();
+  const [printJobId, setPrintJobId] = useState("");
+  const canWrite = actor.roles.some((r) => ["receiver", "warehouse_admin"].includes(r));
+  const formatError = (cause: unknown) => identifyError(locale, cause);
+  const parcelLocs = locations.filter(
+    (l) => !parcel.warehouse_id || !l.warehouse_id || String(l.warehouse_id) === String(parcel.warehouse_id),
+  );
+  const physicalUnits: Row[] = detail.physical_units ?? [];
+  const intakeContext: Row | undefined = detail.intake_context;
+  const serviceGroups: Row[] = detail.service_groups ?? [];
+  const exceptions: Row[] = detail.exceptions ?? [];
+  const printJobs: Row[] = detail.print_jobs ?? [];
 
   const allOrders: Row[] = intakeContext?.orders ?? [];
   const orderLineChoices = allOrders.flatMap((ord) => {
@@ -585,7 +820,9 @@ export function WarehouseIdentifyWorkbench({ actor }: { actor: Actor }) {
       const identified = lines.reduce((sum, line) => sum + Number(line.identified_qty), 0);
       return {
         id, lines,
-        label: `${ord.public_no} · ${first.product_name || first.sku_code || "标准委托行"}（申报 ${expected} / 已核身 ${identified}）`,
+        label: `${ord.public_no} · ${first.product_name || first.sku_code || t(locale, "h16.orderLine")} · ${t(locale, "h16.lineCounts", {
+          declared: expected, identified,
+        })}`,
       };
     });
   });
@@ -598,80 +835,17 @@ export function WarehouseIdentifyWorkbench({ actor }: { actor: Actor }) {
 
   return (
     <>
-      <div className="page-head row">
-        <div>
-          <p className="eyebrow">PAGE-H16 / UNPACKING, IDENTIFICATION & LABEL READBACK</p>
-          <h1>拆包清点、批量核身与贴标回读工作台</h1>
-          <p className="muted">
-            物理实物件数（physical_unit）与套装组件（set_component）及客户计费单位严格分离；支持无外部 SKU 同范围批量核身、WH-02 异常分流及真实现场扫码回读门禁。
-          </p>
-        </div>
-        <div className="head-actions">
-          <Link className="button" href="/wh/receiving">
-            返回连续收货 (H15)
-          </Link>
-        </div>
-      </div>
-
-      <Panel title="选择作业包裹">
-        <div className="actions flexwrap" style={{ gap: 12 }}>
-          <label>
-            入仓包裹
-            <select
-              value={packageId}
-              onChange={(e) => {
-                setPackageId(e.target.value);
-                setSelectedItemIds([]);
-                setPrintJobId("");
-                setStatusMsg("");
-                setOpError("");
-              }}
-            >
-              <option value="">请选择包裹</option>
-              {packages.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.code} · {p.tracking_norm ?? "无运单"} · {labelZh(p.unpack_status)} ({p.physical_unit_count ?? 0} 主件)
-                </option>
-              ))}
-            </select>
-          </label>
-          {parcel && (
-            <>
-              <Tag tone={parcel.state === "unmatched" || parcel.state === "quarantined" ? "red" : "green"}>
-                包裹状态：{labelZh(parcel.state)}
-              </Tag>
-              <Tag tone="blue">拆包状态：{labelZh(parcel.unpack_status)}</Tag>
-              <Tag tone="gray">外箱：{labelZh(parcel.outer_condition)}</Tag>
-              <span className="code">收件码：{parcel.receiving_code ?? "未认领隔离"}</span>
-            </>
-          )}
-        </div>
-      </Panel>
-
-      {opError && (
-        <StatusBanner tone="error" title="操作被业务门禁拦截">
-          {opError}
-        </StatusBanner>
-      )}
-      {statusMsg && (
-        <StatusBanner tone="success" title="操作成功">
-          {statusMsg}
-        </StatusBanner>
-      )}
-
-      {pkgDetailLoad.error && <>
-        <ErrorBlock error={pkgDetailLoad.error} />
-        <button className="button sm" type="button" onClick={pkgDetailLoad.reload}>{t(locale, "unpack.reload")}</button>
-      </>}
-      {packageId && !detail && !pkgDetailLoad.error && <p role="status">正在加载包裹核身上下文…</p>}
-
-      {detail && parcel && (
+      {status && <StatusBanner tone="success" title={t(locale, "h16.saved")}>
+        {t(locale, status.key, status.params)}
+        {status.job && <>{" "}{t(locale, "h16.jobCreated", { job: status.job })}</>}
+      </StatusBanner>}
+      <fieldset disabled={blocked} style={{ display: "contents" }}>
         <div className="grid cols2" style={{ alignItems: "start" }}>
           <div style={{ display: "grid", gap: 16 }}>
-            <Panel title="左栏 · 客户委托与服务组对照" subtitle="不要求客户或仓库补建电商商品档案">
+            <Panel title={t(locale, "h16.compareOrders")} subtitle={t(locale, "h16.compareHint")}>
               {serviceGroups.length > 0 && (
                 <Table
-                  headers={["短码", "服务组名称", "关联订单", "预计/购检件数"]}
+                  headers={[t(locale, "h16.shortCode"), t(locale, "h16.group"), t(locale, "h16.order"), t(locale, "h16.quantities")]}
                   rows={serviceGroups.map((g) => [
                     <span key="c" className="code">{g.group_short_code ?? "—"}</span>,
                     g.group_label,
@@ -684,39 +858,40 @@ export function WarehouseIdentifyWorkbench({ actor }: { actor: Actor }) {
                 allOrders.map((ord) => (
                   <div key={ord.id} className="card" style={{ marginTop: 10 }}>
                     <strong>
-                      订单 <span className="code">{ord.public_no}</span>（{ord.state}）
+                      {t(locale, "h16.order")} <span className="code">{ord.public_no}</span> · {identifyLabel(locale, "order", ord.state)}
                     </strong>
                     <p className="small muted">
-                      申报 {ord.total_declared_qty} 件 · 已收建档 {ord.cumulative_received_qty} 件 · 待绑 {ord.remaining_unlinked_qty} 件 · 在途运单 {ord.in_transit_parcels_count} 单
+                      {t(locale, "h16.orderCounts", {
+                        declared: ord.total_declared_qty, received: ord.cumulative_received_qty,
+                        remaining: ord.remaining_unlinked_qty, parcels: ord.in_transit_parcels_count,
+                      })}
                     </p>
                   </div>
                 ))
               ) : (
-                <Empty>当前包裹暂无可绑定委托（无主隔离件需先核验客户归属）。</Empty>
+                <Empty>{t(locale, "h16.noOrders")}</Empty>
               )}
             </Panel>
 
-            <Panel title={`中栏 · 本包物理实物与套装组件 (${physicalUnits.length} 件)`}>
-              {canWrite && !pkgDetailLoad.error && !pkgDetailLoad.refreshing && parcel.id === packageId && (
+            <Panel title={t(locale, "h16.units", { count: physicalUnits.length })}>
+              {canWrite && (
                 <ParcelUnpackControls
-                  key={`${parcel.id}:${parcel.revision}`}
+                  key={`${parcel.id}:${parcel.revision}:${loadedVersion}`}
                   parcel={parcel}
                   items={detail.all_items}
                   reloadAction={() => {
-                    setOpError("");
-                    setStatusMsg("");
-                    pkgDetailLoad.reload();
-                    wbLoad.reload();
+                    setStatus(undefined);
+                    reload();
                   }}
                 >
                   <Form
+                    formatError={formatError}
                     label={t(locale, "unpack.batch")}
                     run={async (f) => {
-                      setOpError("");
-                      setStatusMsg("");
+                      setStatus(undefined);
                       const qty = Number(text(f, "qty"));
                       if (!Number.isInteger(qty) || qty < 1 || qty > 100) {
-                        throw new Error(t(locale, "unpack.qtyInvalid"));
+                        throw new IdentifyInputError("unpack.qtyInvalid");
                       }
                       const roles: string[] = [];
                       if (f.get("role_top") === "on") roles.push("top");
@@ -730,11 +905,10 @@ export function WarehouseIdentifyWorkbench({ actor }: { actor: Actor }) {
                         },
                         complete_unpack: f.get("complete_unpack") === "on",
                       })) as Row;
-                      setStatusMsg(t(locale, "unpack.added", {
+                      setStatus({ key: "unpack.added", params: {
                         count: res.physical_units_created, components: res.components_created,
-                      }));
-                      pkgDetailLoad.reload();
-                      wbLoad.reload();
+                      } });
+                      reload();
                     }}
                   >
                     <div className="fields two">
@@ -742,7 +916,7 @@ export function WarehouseIdentifyWorkbench({ actor }: { actor: Actor }) {
                       <Select
                         name="loc"
                         label={t(locale, "unpack.location")}
-                        choices={parcelLocs.map((l) => ({ id: String(l.id), label: `${l.code} (${l.zone})` }))}
+                        choices={parcelLocs.map((l) => ({ id: String(l.id), label: `${l.code} (${identifyLabel(locale, "zone", l.zone)})` }))}
                       />
                     </div>
                     <div className="actions flexwrap" style={{ gap: 14, marginBottom: 8 }}>
@@ -761,52 +935,55 @@ export function WarehouseIdentifyWorkbench({ actor }: { actor: Actor }) {
               )}
 
               <Table
-                headers={["选择", "实物码", "套装组件", "核身/归属状态", "标签回读"]}
+                headers={[
+                  t(locale, "h16.select"), t(locale, "h16.itemCode"), t(locale, "h16.components"),
+                  t(locale, "h16.assignment"), t(locale, "h16.readback"),
+                ]}
                 rows={physicalUnits.map((u) => [
                   <input
                     key="chk"
                     type="checkbox"
-                    aria-label={`选择实物 ${u.code}`}
+                    aria-label={t(locale, "h16.selectItem", { code: u.code })}
                     checked={selectedItemIds.includes(String(u.id))}
                     onChange={() => toggleItem(String(u.id))}
                   />,
                   <Link key="cd" className="code" href={`/wh/samples/${encodeURIComponent(u.code)}`}>{u.code}</Link>,
                   u.components?.length > 0
-                    ? u.components.map((c: Row) => `${c.code}(${c.component_role})`).join(" / ")
-                    : "单件",
+                    ? u.components.map((c: Row) => `${c.code} (${identifyLabel(locale, "component", c.component_role)})`).join(" / ")
+                    : t(locale, "h16.single"),
                   <div key="st" className="cell-stack">
                     <Tag tone={u.identity_state === "identified" ? "green" : u.identity_state === "mismatch" ? "red" : "yellow"}>
-                      {labelZh(u.identity_state)} · {labelZh(u.commission_state)}
+                      {identifyLabel(locale, "identity", u.identity_state)} · {identifyLabel(locale, "assignment", u.commission_state)}
                     </Tag>
                     {u.order_public_no && <small className="code">{u.order_public_no} #{u.expected_position}</small>}
                   </div>,
                   u.label_readback_verified_at ? (
-                    <Tag key="rb" tone="green">已回读</Tag>
+                    <Tag key="rb" tone="green">{t(locale, "h16.verified")}</Tag>
                   ) : u.label_readback_required ? (
-                    <Tag key="rb" tone="red">待扫码回读</Tag>
+                    <Tag key="rb" tone="red">{t(locale, "h16.scanRequired")}</Tag>
                   ) : (
-                    <Tag key="rb" tone="gray">无需/待打印</Tag>
+                    <Tag key="rb" tone="gray">{t(locale, "h16.scanNotRequired")}</Tag>
                   ),
                 ])}
-                empty="该包裹尚未拆包登记实物。"
+                empty={t(locale, "h16.noItems")}
               />
             </Panel>
           </div>
 
           <div style={{ display: "grid", gap: 16 }}>
             <Panel
-              title="右栏 · 同范围批量核身、异常分流与扫码回读"
-              subtitle={`当前已勾选 ${selectedItemIds.length} 件物理实物（组件随主件自动计入，不重复计费）。`}
+              title={t(locale, "h16.identifyAndScan")}
+              subtitle={t(locale, "h16.selection", { count: selectedItemIds.length })}
             >
               {canWrite && parcel.org_id && parcel.state !== "quarantined" ? (
                 <>
                   <Form
-                    label="执行批量核身与分流"
+                    formatError={formatError}
+                    label={t(locale, "h16.apply")}
                     run={async (f) => {
-                      setOpError("");
-                      setStatusMsg("");
+                      setStatus(undefined);
                       if (selectedItemIds.length === 0) {
-                        throw new Error("请先在中栏勾选至少 1 件物理实物。");
+                        throw new IdentifyInputError("h16.chooseItems");
                       }
                       const mode = text(f, "mode") || "same_scope_batch";
                       const orderLineId = text(f, "order_line_id");
@@ -819,53 +996,58 @@ export function WarehouseIdentifyWorkbench({ actor }: { actor: Actor }) {
                       const photoFile = f.get("label_photo");
                       const mediaIds: string[] = [];
                       if (photoFile instanceof File && photoFile.size > 0) {
-                        mediaIds.push(await upload(photoFile, "label_photo"));
-                      }
-                      try {
-                        const res = (await request(`/staff/packages/${parcel.id}/identify`, "POST", {
-                          revision: parcel.revision,
-                          mode,
-                          item_ids: selectedItemIds,
-                          ...(orderLineId ? { order_line_id: orderLineId } : {}),
-                          ...(serviceGroupId ? { service_group_id: serviceGroupId } : {}),
-                          ...(Object.keys(observed).length ? { observed_attributes: observed } : {}),
-                          ...(note ? { note } : {}),
-                          ...(mediaIds.length > 0 ? { evidence_media_ids: mediaIds } : {}),
-                          require_label_readback: true,
-                          auto_create_print_job: mode === "same_scope_batch" || mode === "single_item",
-                        })) as Row;
-                        if (res.print_job?.job?.id) {
-                          setPrintJobId(String(res.print_job.job.id));
+                        try {
+                          mediaIds.push(await upload(photoFile, "label_photo"));
+                        } catch (error) {
+                          if (error instanceof RequestError) throw error;
+                          throw new IdentifyInputError("h16.uploadFailed");
                         }
-                        setSelectedItemIds([]);
-                        setStatusMsg(
-                          `核身完成：物理主件 ${res.physical_unit_count} 件 / 组件 ${res.component_count} 个 / 计费单位 ${res.billing_unit_count}。${res.print_job?.job?.job_no ? ` 已生成标签任务 ${res.print_job.job.job_no}，请贴标后完成下方扫码回读。` : ""}`,
-                        );
-                        pkgDetailLoad.reload();
-                        wbLoad.reload();
-                      } catch (err) {
-                        setOpError(err instanceof Error ? err.message : "核身操作被拦截");
                       }
+                      const res = (await request(`/staff/packages/${parcel.id}/identify`, "POST", {
+                        revision: parcel.revision,
+                        mode,
+                        item_ids: selectedItemIds,
+                        ...(orderLineId ? { order_line_id: orderLineId } : {}),
+                        ...(serviceGroupId ? { service_group_id: serviceGroupId } : {}),
+                        ...(Object.keys(observed).length ? { observed_attributes: observed } : {}),
+                        ...(note ? { note } : {}),
+                        ...(mediaIds.length > 0 ? { evidence_media_ids: mediaIds } : {}),
+                        require_label_readback: true,
+                        auto_create_print_job: mode === "same_scope_batch" || mode === "single_item",
+                      })) as Row;
+                      if (res.print_job?.job?.id) {
+                        setPrintJobId(String(res.print_job.job.id));
+                      }
+                      setSelectedItemIds([]);
+                      setStatus({
+                        key: res.mode === "uncommissioned_extra" ? "h16.extraResult"
+                          : res.mode === "wrong_item_exception" ? "h16.holdResult" : "h16.identifiedResult",
+                        params: {
+                          units: res.physical_unit_count, components: res.component_count, billable: res.billing_unit_count,
+                        },
+                        job: res.print_job?.job?.job_no,
+                      });
+                      reload();
                     }}
                   >
                     <Select
                       name="mode"
-                      label="核身与分流动作"
+                      label={t(locale, "h16.mode")}
                       value="same_scope_batch"
                       choices={[
-                        { id: "same_scope_batch", label: "同范围批量核身并自动生成热敏签 (same_scope_batch)" },
-                        { id: "uncommissioned_extra", label: "多出未委托件转入待客处置 (uncommissioned_extra)" },
-                        { id: "wrong_item_exception", label: "真实错货暂扣并建异常工单 (wrong_item_exception)" },
+                        { id: "same_scope_batch", label: t(locale, "h16.batch") },
+                        { id: "uncommissioned_extra", label: t(locale, "h16.overage") },
+                        { id: "wrong_item_exception", label: t(locale, "h16.hold") },
                       ]}
                     />
                     <Select
                       name="order_line_id"
-                      label="目标已付款委托行"
+                      label={t(locale, "h16.targetLine")}
                       choices={orderLineChoices}
                       required={false}
                     />
                     {orderLineChoices.some(choice => choice.lines.length > 1) && <details className="small">
-                      <summary>查看各委托行的变体与申报数量</summary>
+                      <summary>{t(locale, "h16.variants")}</summary>
                       {orderLineChoices.filter(choice => choice.lines.length > 1).map(choice => <div key={choice.id}>
                         <strong>{choice.label}</strong>
                         <ul>
@@ -878,22 +1060,22 @@ export function WarehouseIdentifyWorkbench({ actor }: { actor: Actor }) {
                     </details>}
                     <Select
                       name="service_group_id"
-                      label="关联服务组（选填）"
+                      label={t(locale, "h16.linkGroup")}
                       choices={serviceGroups.map((g) => ({
                         id: String(g.id),
                         label: `${g.group_short_code ?? g.id.slice(0, 6)} · ${g.group_label}`,
                       }))}
                       required={false}
                     />
-                    <Field name="note" label="核身说明 / 错货与多收异常描述" required={false} />
+                    <Field name="note" label={t(locale, "h16.note")} required={false} />
                     <fieldset className="fields">
-                      <legend>本批实物观察值（不同变体请分批核身）</legend>
-                      <Field name="sku_code" label="实际商品 SKU" required={false} />
-                      <Field name="color" label="实际颜色" required={false} />
-                      <Field name="size" label="实际尺码" required={false} />
+                      <legend>{t(locale, "h16.observed")}</legend>
+                      <Field name="sku_code" label={t(locale, "h16.sku")} required={false} />
+                      <Field name="color" label={t(locale, "h16.color")} required={false} />
+                      <Field name="size" label={t(locale, "h16.size")} required={false} />
                     </fieldset>
                     <label>
-                      共用标签/实物核对照（选填，不强制逐件拍主图）
+                      {t(locale, "h16.photo")}
                       <FileInput name="label_photo" accept="image/jpeg,image/png,image/webp" />
                     </label>
                   </Form>
@@ -901,163 +1083,160 @@ export function WarehouseIdentifyWorkbench({ actor }: { actor: Actor }) {
                   <hr className="sep" />
 
                   <Form
-                    label="物理贴标扫码回读核验（未回读通过前禁止入质检队列）"
+                    formatError={formatError}
+                    label={t(locale, "h16.verify")}
                     run={async (f) => {
-                      setOpError("");
-                      setStatusMsg("");
+                      setStatus(undefined);
                       const rawScanned = text(f, "scanned_codes")
                         .split(/[\s,，;；]+/)
                         .map((s) => s.trim().toUpperCase())
                         .filter(Boolean);
                       if (rawScanned.length === 0) {
-                        throw new Error("请用扫码枪实际扫入已贴标签条码（禁止预填或空提交）。");
+                        throw new IdentifyInputError("h16.emptyScan");
                       }
                       const chosenJobId = printJobId.trim();
-                      try {
-                        await request("/staff/receiving/readback", "POST", {
-                          ...(chosenJobId ? { print_job_id: chosenJobId } : { package_id: parcel.id }),
-                          scanned_codes: rawScanned,
-                        });
-                        setStatusMsg(`扫码回读核验通过（共 ${rawScanned.length} 枚贴纸），已刷新所属订单就绪状态。`);
-                        pkgDetailLoad.reload();
-                        wbLoad.reload();
-                      } catch (err) {
-                        setOpError(err instanceof Error ? err.message : "扫码回读校验未通过");
-                      }
+                      await request("/staff/receiving/readback", "POST", {
+                        ...(chosenJobId ? { print_job_id: chosenJobId } : { package_id: parcel.id }),
+                        scanned_codes: rawScanned,
+                      });
+                      setStatus({ key: "h16.scanDone" });
+                      reload();
                     }}
                   >
                     <label>
-                      关联打印任务（留空则按本包在库实物编码校验）
+                      {t(locale, "h16.printJob")}
                       <select
                         name="print_job_id"
                         value={printJobId}
                         onChange={(e) => setPrintJobId(e.target.value)}
                       >
-                        <option value="">— 不指定打印任务（按本包已核身实物编码校验） —</option>
+                        <option value="">{t(locale, "h16.noJob")}</option>
                         {printJobs.map((pj) => (
                           <option key={pj.id} value={String(pj.id)}>
-                            {pj.job_no} · {pj.status} ({pj.verified_items}/{pj.total_items})
+                            {pj.job_no} · {identifyLabel(locale, "print", pj.status)} · {t(locale, "h16.verifiedCount", {
+                              verified: pj.verified_items, total: pj.total_items,
+                            })}
                           </option>
                         ))}
                       </select>
                     </label>
                     <Field
                       name="scanned_codes"
-                      label="扫码枪连续扫入贴标后实物码（空格或逗号分隔，严禁预填）"
+                      label={t(locale, "h16.scanHint")}
                     />
                   </Form>
                 </>
               ) : (
                 <p className="notice">
-                  {parcel.state === "unmatched"
-                    ? "请先在包裹详情页核验面单并绑定客户专属收件码后再进行拆包核身。"
-                    : "只读或隔离状态不可执行核身操作。"}
+                  {t(locale, parcel.state === "unmatched" ? "h16.verifyOwner" : "h16.readOnly")}
                 </p>
               )}
             </Panel>
 
-            <Panel title={`本包 WH-02 异常工单记录 (${exceptions.length})`}>
+            <Panel title={t(locale, "h16.exceptions", { count: exceptions.length })} subtitle={t(locale, "h16.shortageHint")}>
               {canWrite && (
                 <Form
-                  label="WH-02 异常上报（需先完成整包拆包核身方可确认 SKU 少件）"
+                  formatError={formatError}
+                  label={t(locale, "h16.report")}
                   run={async (f) => {
-                    setOpError("");
-                    setStatusMsg("");
+                    setStatus(undefined);
                     const excType = text(f, "exception_type");
                     const scopeLevel = text(f, "scope_level") || "item_level";
                     const orderLineId = text(f, "order_line_id");
                     const note = text(f, "exc_note").trim();
                     const expectedQty = text(f, "expected_qty");
                     const actualQty = text(f, "actual_qty");
-                    try {
-                      const created = (await request(`/staff/receiving/packages/${parcel.id}/exceptions`, "POST", {
-                        revision: parcel.revision,
-                        exception_type: excType,
-                        scope_level: scopeLevel,
-                        ...(orderLineId ? { order_line_id: orderLineId } : {}),
-                        ...(expectedQty ? { expected_qty: Number(expectedQty) } : {}),
-                        ...(actualQty ? { actual_qty: Number(actualQty) } : {}),
-                        note,
-                      })) as Row;
-                      setStatusMsg(`已提交 WH-02 收货异常工单 ${created.ticket_no ?? created.id}。`);
-                      pkgDetailLoad.reload();
-                      wbLoad.reload();
-                    } catch (err) {
-                      setOpError(err instanceof Error ? err.message : "WH-02 异常上报被拦截");
-                    }
+                    const created = (await request(`/staff/receiving/packages/${parcel.id}/exceptions`, "POST", {
+                      revision: parcel.revision,
+                      exception_type: excType,
+                      scope_level: scopeLevel,
+                      ...(orderLineId ? { order_line_id: orderLineId } : {}),
+                      ...(expectedQty ? { expected_qty: Number(expectedQty) } : {}),
+                      ...(actualQty ? { actual_qty: Number(actualQty) } : {}),
+                      note,
+                    })) as Row;
+                    setStatus(created.ticket_no
+                      ? { key: "h16.reported", params: { ticket: created.ticket_no } }
+                      : { key: "h16.reportNoTicket" });
+                    reload();
                   }}
                 >
                   <div className="fields two">
                     <Select
                       name="exception_type"
-                      label="异常类型"
+                      label={t(locale, "h16.exceptionType")}
                       value="shortage_confirmed"
                       choices={[
-                        { id: "shortage_confirmed", label: "实收少件 / 缺件 (shortage_confirmed)" },
-                        { id: "damaged_item", label: "实物到仓破损 (damaged_item)" },
-                        { id: "damaged_outer", label: "外箱破损压扁水渍 (damaged_outer)" },
-                        { id: "wrong_item", label: "错货争议 (wrong_item)" },
-                        { id: "mislabelled_item", label: "贴标错误作废重打 (mislabelled_item)" },
+                        { id: "shortage_confirmed", label: identifyLabel(locale, "exception", "shortage_confirmed") },
+                        { id: "damaged_item", label: identifyLabel(locale, "exception", "damaged_item") },
+                        { id: "damaged_outer", label: identifyLabel(locale, "exception", "damaged_outer") },
+                        { id: "wrong_item", label: identifyLabel(locale, "exception", "wrong_item") },
+                        { id: "mislabelled_item", label: identifyLabel(locale, "exception", "mislabelled_item") },
                       ]}
                     />
                     <Select
                       name="scope_level"
-                      label="异常归属层级"
+                      label={t(locale, "h16.scope")}
                       value="sku_level"
                       choices={[
-                        { id: "sku_level", label: "SKU / 委托行级 (sku_level)" },
-                        { id: "parcel_level", label: "包裹整包级 (parcel_level)" },
-                        { id: "item_level", label: "单件实物级 (item_level)" },
+                        { id: "sku_level", label: identifyLabel(locale, "scope", "sku_level") },
+                        { id: "parcel_level", label: identifyLabel(locale, "scope", "parcel_level") },
+                        { id: "item_level", label: identifyLabel(locale, "scope", "item_level") },
                       ]}
                     />
                   </div>
                   <div className="fields three">
                     <Select
                       name="order_line_id"
-                      label="关联委托行（选填）"
+                      label={t(locale, "h16.linkLine")}
                       choices={orderLineChoices}
                       required={false}
                     />
-                    <Field name="expected_qty" label="应收件数" type="number" min={0} required={false} />
-                    <Field name="actual_qty" label="实收件数" type="number" min={0} required={false} />
+                    <Field name="expected_qty" label={t(locale, "h16.expected")} type="number" min={0} required={false} />
+                    <Field name="actual_qty" label={t(locale, "h16.actual")} type="number" min={0} required={false} />
                   </div>
-                  <Field name="exc_note" label="异常事实说明（至少 4 字）" />
+                  <Field name="exc_note" label={t(locale, "h16.describe")} />
                 </Form>
               )}
               <Table
-                headers={["异常类型", "层级", "状态", "工单", "摘要", "操作"]}
+                headers={[
+                  t(locale, "h16.exceptionType"), t(locale, "h16.scope"), t(locale, "h16.status"),
+                  t(locale, "h16.ticket"), t(locale, "h16.summary"), t(locale, "h16.actions"),
+                ]}
                 rows={exceptions.map((ex) => [
-                  ex.exception_type,
-                  ex.scope_level,
-                  <Tag key="st" tone={ex.status === "resolved" ? "green" : "red"}>{labelZh(ex.status)}</Tag>,
+                  identifyLabel(locale, "exception", ex.exception_type),
+                  identifyLabel(locale, "scope", ex.scope_level),
+                  <Tag key="st" tone={ex.status === "resolved" ? "green" : "red"}>{identifyLabel(locale, "case", ex.status)}</Tag>,
                   <span key="tk" className="code">{ex.ticket_no ?? "—"}</span>,
                   ex.observed_summary,
                   canWrite && ex.status !== "resolved" ? (
                     <Action
-                      key="rs"
+                      key={ex.id}
+                      formatError={formatError}
                       sm
                       run={async () => {
+                        setStatus(undefined);
                         await request(`/staff/receiving/exceptions/${ex.id}/resolve`, "POST", {
+                          // Stored audit text, not a UI label. Never rewrite it on a locale switch.
                           note: "仓库核实后已妥善处理",
                         });
-                        pkgDetailLoad.reload();
-                        wbLoad.reload();
+                        setStatus({ key: "h16.resolved" });
+                        reload();
                       }}
                     >
-                      标记解决
+                      {t(locale, "h16.resolve")}
                     </Action>
                   ) : (
                     "—"
                   ),
                 ])}
-                empty="该包裹暂无异常记录。"
+                empty={t(locale, "h16.noExceptions")}
               />
             </Panel>
           </div>
         </div>
-      )}
-
-      {detail && parcel && <WarehouseSamplingSection packageId={String(parcel.id)} actor={actor} />}
+        <WarehouseSamplingSection packageId={String(parcel.id)} actor={actor} />
+      </fieldset>
     </>
   );
 }

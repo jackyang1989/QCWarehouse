@@ -337,60 +337,80 @@ export function FileInput({name="photo",accept="image/jpeg,image/png,image/webp,
     />
   </span>;
 }
-export function useLoad(path:string|null) {
+export function useLoad(path:string|null,{clearOnDenied=false}:{clearOnDenied?:boolean}={}) {
   const [result,setResult]=useState<{
-    path:string;version:number;data?:Row;error:string;interrupted?:boolean;denied?:boolean;
+    path:string;version:number;loadedVersion?:number;data?:Row;error:string;errorCause?:unknown;interrupted?:boolean;denied?:boolean;
   }>();
   const [version,tick]=useState(0);
   useEffect(()=>{
     if(!path)return;
     let active=true;
-    request(path).then(data=>{if(active)setResult({path,version,data,error:""});}).catch(e=>{
+    request(path).then(data=>{if(active)setResult({path,version,loadedVersion:version,data,error:""});}).catch(e=>{
       if(active)setResult(previous=>{
         const prior=previous?.path===path?previous:undefined;
         // A transport interruption can retain a verified draft, never a
         // denial or an HTTP response carrying a similarly named error code.
         const interrupted=e instanceof RequestError&&e.status===undefined&&e.code==="NETWORK_ERROR"
           &&!!prior?.data&&(!prior.error||prior.interrupted===true);
-        const denied=e instanceof RequestError&&[401,403,404].includes(e.status??0);
-        return {path,version,data:prior?.data,error:e.message,interrupted,denied};
+        // Failed refreshes cannot republish a previously denied object.
+        const denied=(clearOnDenied&&prior?.denied===true)||
+          (e instanceof RequestError&&[401,403,404].includes(e.status??0));
+        return {path,version,loadedVersion:prior?.loadedVersion,data:denied&&clearOnDenied ? undefined : prior?.data,error:e.message,errorCause:e,interrupted,denied};
       });
     });
     return ()=>{active=false;};
-  },[path,version]);
+  },[path,version,clearOnDenied]);
   const reload=useCallback(()=>tick(x=>x+1),[]);
   const current=result?.path===path?result:undefined;
-  return {data:current?.data,error:current?.error??"",reload,refreshing:!!path&&current?.version!==version,
+  return {data:current?.data,error:current?.error??"",errorCause:current?.errorCause,reload,loadedVersion:current?.loadedVersion,refreshing:!!path&&current?.version!==version,
     interrupted:current?.interrupted===true,denied:current?.denied===true};
 }
-export function Action({children,run,primary=false,disabled=false,sm=false,idempotent=false,onSettled}:{children:ReactNode;run:(key?:string)=>Promise<unknown>;primary?:boolean;disabled?:boolean;sm?:boolean;idempotent?:boolean;onSettled?:()=>void}) {
-  const [busy,set]=useState(false),[error,err]=useState("");
+type ErrorCopy=(cause:unknown, context:{idempotent:boolean})=>string;
+type VisibleFailure={cause:unknown;fallback:string};
+
+const AccessDenialContext=createContext<((error:RequestError)=>void)|undefined>(undefined);
+export function AccessDenialBoundary({onDenied,children}:{onDenied?:((error:RequestError)=>void);children:ReactNode}) {
+  return <AccessDenialContext.Provider value={onDenied}>{children}</AccessDenialContext.Provider>;
+}
+export function useReportAccessDenial() {
+  const notify=useContext(AccessDenialContext);
+  return useCallback((cause:unknown)=>{
+    if(cause instanceof RequestError && (cause.status===401||cause.status===403)) notify?.(cause);
+  },[notify]);
+}
+
+export function Action({children,run,primary=false,disabled=false,sm=false,idempotent=false,onSettled,formatError}:{children:ReactNode;run:(key?:string)=>Promise<unknown>;primary?:boolean;disabled?:boolean;sm?:boolean;idempotent?:boolean;onSettled?:()=>void;formatError?:ErrorCopy}) {
+  const [busy,set]=useState(false),[failure,err]=useState<VisibleFailure|null>(null);
+  const reportDenied=useReportAccessDenial();
+  const error=failure ? formatError?.(failure.cause,{idempotent})??failure.fallback : "";
   const inFlight=useRef(false),attempt=useRef<string|undefined>(undefined);
   const cls=["button",primary?"primary":"",sm?"sm":""].filter(Boolean).join(" ");
   return <span className="action-wrap" suppressHydrationWarning><button className={cls} type="button" suppressHydrationWarning disabled={busy||disabled} onClick={async()=>{
     if(inFlight.current||disabled)return;
-    inFlight.current=true;set(true);err("");
+    inFlight.current=true;set(true);err(null);
     if(idempotent)attempt.current??=crypto.randomUUID();
-    try {await run(attempt.current);}catch(e){err(e instanceof Error?e.message:"Failed");}finally{inFlight.current=false;set(false);onSettled?.();}
+    try {await run(attempt.current);}catch(e){reportDenied(e);err({cause:e,fallback:e instanceof Error?e.message:"Failed"});}finally{inFlight.current=false;set(false);onSettled?.();}
   }}>{busy?"…":children}</button>{error&&<span className="notice error" role="alert">{error}</span>}</span>;
 }
 export function Form({
   children, run, label, inline=false, idempotent=false, disabled=false, submitDisabled=false, clearErrorKey=0,
-  secondaryActions,
+  secondaryActions, formatError,
 }: {
   children:ReactNode; run:(f:FormData,key?:string)=>Promise<unknown>; label:string; inline?:boolean;
   idempotent?:boolean; disabled?:boolean; submitDisabled?:boolean; clearErrorKey?:number;
-  secondaryActions?:ReactNode;
+  secondaryActions?:ReactNode; formatError?:ErrorCopy;
 }) {
-  const [busy,set]=useState(false),[error,err]=useState("");
-  useEffect(()=>err(""),[clearErrorKey]);
+  const [busy,set]=useState(false),[failure,err]=useState<VisibleFailure|null>(null);
+  const reportDenied=useReportAccessDenial();
+  const error=failure ? formatError?.(failure.cause,{idempotent})??failure.fallback : "";
+  useEffect(()=>err(null),[clearErrorKey]);
   const inFlight=useRef(false),attempt=useRef<{fingerprint:string;key:string}|null>(null);
   async function submit(e:FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if(inFlight.current||disabled||submitDisabled)return;
     const fields=new FormData(e.currentTarget);
     inFlight.current=true;
-    set(true);err("");
+    set(true);err(null);
     try {
       if(idempotent) {
         const values=[];
@@ -401,8 +421,8 @@ export function Form({
       }
       await run(fields,idempotent?attempt.current?.key:undefined);
       attempt.current=null;
-    } catch(e){err(idempotent&&e instanceof RequestError&&e.code==="NETWORK_ERROR"
-      ?"Connection lost. Your request may already be saved. Retry to check the same request.":e instanceof Error?e.message:"Failed");}
+    } catch(e){reportDenied(e);err({cause:e,fallback:idempotent&&e instanceof RequestError&&e.code==="NETWORK_ERROR"
+      ?"Connection lost. Your request may already be saved. Retry to check the same request.":e instanceof Error?e.message:"Failed"});}
     finally{inFlight.current=false;set(false);}
   }
   const submitButton=<button type="submit" className="button primary"

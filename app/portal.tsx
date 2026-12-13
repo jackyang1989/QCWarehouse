@@ -62,6 +62,7 @@ import { AuditDesk } from "./audit-desk";
 import { NotificationInbox, StaffNotificationInbox, WorkspaceNotificationBell } from "./notifications";
 import { LocaleProvider, useLocale, WorkspaceLanguageSwitcher } from "./i18n-client";
 import { t } from "../packages/core/i18n/messages";
+import { BRAND_NAME } from "../packages/core/brand";
 import { localizePublicPath, type EnabledLocale } from "../packages/core/locale-contract";
 
 import { canOpenStaffPage, customerDestination, customerTabs, staffHome, staffTabs, withDestination, type PortalRoute } from "../packages/core/portal-routes";
@@ -116,6 +117,11 @@ export function Portal(props: PortalProps) {
 
 function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAccount}:PortalProps) {
   const { locale } = useLocale();
+  useEffect(() => {
+    if (route.view === "warehouse-identify") {
+      document.title = t(locale, "h16.title") + " · " + t(locale, "workspace.warehouseTitle") + " | " + BRAND_NAME;
+    }
+  }, [route.view, locale]);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const menuToggle=useRef<HTMLButtonElement>(null);

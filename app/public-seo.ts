@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { t } from "../packages/core/i18n/messages";
 import { BRAND_ASSETS, BRAND_NAME } from "../packages/core/brand";
 import {
   buildSsrLocaleMetadata,
@@ -255,7 +256,6 @@ const PORTAL_ROUTE_TITLES: Record<string, string> = {
   "/wh": "仓库总览 · 仓库作业中心",
   "/wh/scan": "扫码查询 · 仓库作业中心",
   "/wh/receiving": "连续收货工作台 · 仓库作业中心",
-  "/wh/identify": "拆包核身与贴标 · 仓库作业中心",
   "/wh/intake": "收货入库 · 仓库作业中心",
   "/wh/packages": "包裹台账 · 仓库作业中心",
   "/wh/samples": "样品建档 · 仓库作业中心",
@@ -307,7 +307,8 @@ const PORTAL_ROUTE_TITLES: Record<string, string> = {
   "/admin/media": "媒体与证据中心 · 运营管理后台",
 };
 
-export function portalTitleForRoute(path: string, route?: PortalRoute): string {
+export function portalTitleForRoute(path: string, route?: PortalRoute, staffLocale: EnabledLocale = "zh-CN"): string {
+  if (path === "/wh/identify") return t(staffLocale, "h16.title") + " · " + t(staffLocale, "workspace.warehouseTitle");
   const exact = PORTAL_ROUTE_TITLES[path];
   if (exact) return exact;
   if (route) {
@@ -351,6 +352,7 @@ export function metadataForPath(
   route?: PortalRoute,
   next?: string,
   cmsOverride?: { title?: string; description?: string; ogImage?: string | null; indexable?: boolean } | null,
+  staffLocale?: EnabledLocale,
 ): Metadata {
   const origin = publicSiteOrigin();
   const { locale, canonicalBasePath } = resolveLocalizedPublicPath(path);
@@ -361,7 +363,7 @@ export function metadataForPath(
 
   if (!isPublicMarketing || !seo) {
     return {
-      title: route?.view === "staff-login" ? staffLoginCopy(next).title : portalTitleForRoute(path, route),
+      title: route?.view === "staff-login" ? staffLoginCopy(next).title : portalTitleForRoute(path, route, staffLocale),
       robots: { index: false, follow: false },
     };
   }

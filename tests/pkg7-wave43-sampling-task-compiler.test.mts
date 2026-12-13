@@ -1459,7 +1459,37 @@ test("T43-6: Audit P1/P2 regression locks (compiled cancel cleanup, pre-unpack W
   }
 
   const trPre = `YT43R6PRE${Date.now().toString().slice(-5)}`;
-  await confirmTestBatchChoice(orderId,"independent_first");
+  const reconciliation = `/staff/orders/${orderId}/scope-reconciliation`;
+  const noConfig = await pool.query("SELECT 1 FROM order_send_items_configs WHERE order_id=$1",[orderId]);
+  assert.equal(noConfig.rowCount,0);
+  const unknownWarehouse = await receiverA.fetch(reconciliation,undefined,"GET",403);
+  assert.equal(unknownWarehouse.body.error.code,"WAREHOUSE_SCOPE_DENIED");
+  assert.equal(unknownWarehouse.body.lines,undefined);
+  // Test warehouse routing rather than inventing a config by writing it directly.
+  // The local DEMO default is otherwise not linked to either Wave 43 warehouse.
+  const linked = await pool.query(
+    "UPDATE warehouses SET legacy_warehouse_address_id=$2 WHERE id=$1 AND legacy_warehouse_address_id IS NULL",
+    [whAId,warehouseAddressId],
+  );
+  assert.equal(linked.rowCount,1);
+  try {
+    await confirmTestBatchChoice(orderId,"independent_first");
+    const {rows:[config]}=await pool.query(
+      "SELECT org_id,warehouse_id,warehouse_address_id FROM order_send_items_configs WHERE order_id=$1",[orderId],
+    );
+    assert.equal(config.org_id,custAOrgId);
+    assert.equal(config.warehouse_id,whAId);
+    assert.equal(config.warehouse_address_id,warehouseAddressId);
+    const authorized = await receiverA.fetch(reconciliation);
+    assert.equal(authorized.body.order_id,orderId);
+    assert.deepEqual(authorized.body.mismatch_details,[]);
+    const wrongWarehouse = await receiverB.fetch(reconciliation,undefined,"GET",403);
+    assert.equal(wrongWarehouse.body.error.code,"WAREHOUSE_SCOPE_DENIED");
+    assert.equal(wrongWarehouse.body.lines,undefined);
+  } finally {
+    await pool.query("UPDATE warehouses SET legacy_warehouse_address_id=NULL WHERE id=$1 AND legacy_warehouse_address_id=$2",
+      [whAId,warehouseAddressId]);
+  }
   await customerAClient.fetch(
     "/me/parcels",
     { tracking_no: trPre, address_id: warehouseAddressId, carrier_code: carrierCode, order_ids: [orderId] },

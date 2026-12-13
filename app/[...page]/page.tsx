@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { cache } from "react";
 import { cookies, headers } from "next/headers";
 import { notFound, redirect } from "next/navigation";
 import { actorForSession, customerWorkspaceProfile } from "../../packages/core/auth";
@@ -27,12 +28,29 @@ const PUBLIC_MARKETING_VIEWS = new Set([
   "legal",
 ]);
 
+// Share one request-scoped decision between H16 metadata and the rendered desk.
+// Staff without an explicit choice start in Chinese, regardless of browser language.
+const identifyContext = cache(async () => {
+  const jar = await cookies();
+  const actor = await actorForSession(jar.get("session")?.value);
+  const prefs = actor ? await getLocalePreferencesForActor(pool, actor).catch(() => null) : null;
+  const locale = resolveAccountLocalePreferences({
+    surface: "staff",
+    manualPreference: jar.get("qcw_locale")?.value ?? null,
+    accountUiLocale: prefs?.account_saved.ui_locale ?? null,
+  }).uiLocale;
+  return { actor, locale };
+});
+
 export async function generateMetadata({params,searchParams}:{params:Promise<{page:string[]}>;searchParams:Promise<Search>}): Promise<Metadata> {
   const {page} = await params;
   if (page.some(segment => segment.includes("/"))) return {};
   const path = "/" + page.join("/");
   const route = resolvePortalRoute(path);
   if (!route) return {};
+  if (route.view === "warehouse-identify") {
+    return metadataForPath(path, false, route, undefined, null, (await identifyContext()).locale);
+  }
   const isMarketing = route.area === "public" && PUBLIC_MARKETING_VIEWS.has(route.view);
   const next = route.view === "staff-login" ? (await searchParams).next : undefined;
   let cmsOverride: { title?: string; description?: string; ogImage?: string | null; indexable?: boolean } | null = null;
@@ -61,7 +79,8 @@ export default async function Page({params,searchParams}:{params:Promise<{page:s
 
   const jar=await cookies();
   const hdrs=await headers();
-  const actor=await actorForSession(jar.get("session")?.value);
+  const identification=route.view==="warehouse-identify"?await identifyContext():null;
+  const actor=identification?identification.actor:await actorForSession(jar.get("session")?.value);
   let target=path;
   if(route.area!=="public") {
     const search=new URLSearchParams();
@@ -108,9 +127,9 @@ export default async function Page({params,searchParams}:{params:Promise<{page:s
   }
 
   const profile=route.area==="customer"&&actor?.kind==="customer"?await customerWorkspaceProfile(pool,actor):null;
-  const acctPrefs=actor?await getLocalePreferencesForActor(pool,actor).catch(()=>null):null;
+  const acctPrefs=actor&&!identification?await getLocalePreferencesForActor(pool,actor).catch(()=>null):null;
   const surface=route.area==="public"?"public":route.area==="customer"?"customer":"staff";
-  const initialLocale=resolveAccountLocalePreferences({
+  const initialLocale=identification?.locale??resolveAccountLocalePreferences({
     surface,
     // Signed manual quote URLs intentionally have no language alias. Respect the
     // in-place language choice without changing, redirecting or copying the token.

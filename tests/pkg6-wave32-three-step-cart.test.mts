@@ -1989,6 +1989,10 @@ test("M08 freezes per-item and per-carton purchases and requires subject-specifi
   }
 
   const outer = await purchase("outer_carton", 2);
+  const {rows:[savedOuter]}=await pool.query("SELECT attributes FROM order_lines WHERE id=$1",[outer.lineId]);
+  const frozenCarton=savedOuter.attributes.module_coverages.find((entry:{module_code:string})=>entry.module_code==="M08");
+  assert.equal(frozenCarton.billing_unit,"per_carton");
+  assert(!savedOuter.attributes.module_coverages.some((entry:{variant_allocations?:unknown})=>entry.variant_allocations));
   const first = await receive(customerA.orgId, outer.groupId);
   const second = await receive(customerA.orgId, outer.groupId);
   const extra = await receive(customerA.orgId, outer.groupId);
@@ -2111,6 +2115,35 @@ test("M08 freezes per-item and per-carton purchases and requires subject-specifi
   assert.equal(pieceFacts.visual_observations[0].billing_unit, "per_piece");
   assert.equal(pieceFacts.visual_observations[0].photos[0].original_sha256, sha256(piecePhoto));
   assert.deepEqual(pieceFacts.visual_observations[0].piece_packaging, pieces.piece_packaging);
+
+  // Separate paid fixture: the historical shape must not change the live
+  // carton or piece order used for the end-to-end result/report assertions.
+  const historical = await purchase("outer_carton", 2);
+  const historicalReceipt = await receive(customerA.orgId, historical.groupId);
+  const historicalUpdate=await pool.query(
+    "UPDATE order_lines SET attributes=attributes-'weighing_execution' WHERE id=$1 AND attributes ? 'weighing_execution'",
+    [historical.lineId],
+  );
+  assert.equal(historicalUpdate.rowCount,1);
+  await receiver.fetch(`/staff/packages/${historicalReceipt.parcel.id}/identify`, {
+    revision: historicalReceipt.parcel.revision, mode:"same_scope_batch", item_ids:[historicalReceipt.item],
+    order_line_id:historical.lineId, auto_create_print_job:false, require_label_readback:false,
+  });
+  const {body:context}=await receiver.fetch(`/staff/sampling-plans/context?package_id=${historicalReceipt.parcel.id}`);
+  const inspectedLine=context.lines.find((entry:{order_line_id:string})=>entry.order_line_id===historical.lineId);
+  assert(inspectedLine,"The assigned parcel must expose its paid historical scope.");
+  const coverage=inspectedLine.module_coverages.find((entry:{module_code:string})=>entry.module_code==="M08");
+  assert.equal(coverage?.billing_unit,"per_carton");
+  assert.equal(coverage.coverage_qty,2);
+  const {body: historicalTask}=await receiver.fetch("/staff/sampling-plans/carton-tasks", {
+    order_line_id:historical.lineId, package_id:historicalReceipt.parcel.id, confirm_outer_carton:true,
+  }, "POST", 201);
+  const historicalWork=await open(historicalTask.id);
+  assert.equal(historicalWork.detail.carton_code,historicalReceipt.parcel.code);
+  assert.deepEqual(historicalWork.detail.content.checks.map((check:any)=>check.key),["CHK_M08_MASTER_CARTON_CHECK"]);
+  const historicalPhoto=await photo(historicalWork,{parcel:historicalReceipt.parcel.id});
+  await save(historicalWork,[observation(historicalWork.detail.content.checks[0],cartonResult,[historicalPhoto])]);
+  await submit(historicalWork,200);
 
   const { getDefaultReportTemplateSpecs } = await import("../packages/core/report-templates");
   const { buildCanonicalRenderDocument, renderReportHtml } = await import("../packages/core/report-renderer");
