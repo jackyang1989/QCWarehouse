@@ -1,4 +1,5 @@
 import Stripe from "stripe";
+import { reservePaypalReference } from "./paypal-receipt";
 import { audit, event, guard, idempotent, lock, one, organization, role, uuid, type Actor, isDemo, paymentAwaitingResolution, paypalCanceledReceiptAwaitingReview } from "./common";
 import { requireCustomerActive, requireStaffMfa } from "./auth";
 import { stripeCheckoutMode, stripeCheckoutReady, stripeSettingsFromDb, stripeSettlementCredentials } from "./integrations";
@@ -577,13 +578,8 @@ export async function recordPaypalManualReceipt(
     Math.floor(receivedAt.valueOf()/1000)>=Math.floor(p.created_at.valueOf()/1000),
     "INVALID_RECEIVED_AT","Enter the PayPal receipt time between the invoice request and the present.",422);
 
-  const dup = (
-    await db.query<{ id: string }>(
-      "select id from payments where provider='paypal_manual' and external_transaction_id=$1 and id<>$2 limit 1",
-      [txId, paymentId],
-    )
-  ).rows[0];
-  guard(!dup, "DUPLICATE_EXTERNAL_TRANSACTION", `PayPal Transaction ID '${txId}' is already linked to another payment.`, 409);
+  await reservePaypalReference(db, "primary", paymentId, txId);
+  await requireStaffMfa(db, actor, sessionHash, 15, "statement");
 
   if (input.evidence_media_id) {
     const asset = await one<{kind:string;status:string;uploaded_by:string}>(db,"select kind,status,uploaded_by from media_assets where id=$1",[input.evidence_media_id]);
@@ -782,6 +778,10 @@ export async function verifyPaypalManualPayment(
 
   const receivedAt=typeof p.provider_data.paypal_received_at==="string"?Date.parse(p.provider_data.paypal_received_at):NaN;
   guard(Number.isFinite(receivedAt)&&receivedAt>0,"RECEIPT_TIME_REQUIRED","Record the PayPal receipt time before verification.",409);
+  // Legacy receipts may already exist on both ledgers. Registration alone
+  // cannot protect those rows. A rejection above must remain possible.
+  await reservePaypalReference(db, "primary", paymentId, p.external_transaction_id!);
+  await requireStaffMfa(db, actor, sessionHash, 15, "statement");
   const receivedTimestamp=new Date(receivedAt).toISOString();
 
   await db.query(

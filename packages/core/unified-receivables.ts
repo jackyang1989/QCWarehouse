@@ -1,4 +1,5 @@
 import Stripe from "stripe";
+import { paypalReference, reservePaypalReference } from "./paypal-receipt";
 import { z } from "zod";
 import { transaction, type DB } from "../db";
 import { appOrigin, requireCustomerActive, requireStaffMfa } from "./auth";
@@ -69,19 +70,34 @@ export const statementCheckoutSchema = z.object({
   payer_email: z.string().trim().email().optional(),
 });
 
-export const recordPaypalReceiptSchema = z.object({
-  external_invoice_no: z.string().trim().min(2).max(120).optional(),
-  external_transaction_id: z.string().trim().min(3).max(128),
-  payer_email: z.string().trim().email().optional(),
-  received_amount_cents: z.number().int().min(1).max(50_000_000),
-  received_at: z.iso.datetime({ offset: true }).optional(),
-  notes: z.string().trim().min(2).max(500),
-});
+const invoiceNumber = z.string().trim().min(2).max(120);
+const receiptNotes = z.string().trim().min(2).max(500);
+const receivedMinor = z.number().int().min(1).max(50_000_000);
+export const recordPaypalReceiptSchema = z.union([
+  z.strictObject({
+    action: z.literal("issue_invoice"),
+    external_invoice_no: invoiceNumber,
+    issued_at: z.iso.datetime({ offset: true }),
+    notes: receiptNotes,
+  }),
+  z.object({
+    action: z.literal("record_receipt").optional(),
+    expected_receipt_version: z.uuid().optional(),
+    external_invoice_no: invoiceNumber.optional(),
+    external_transaction_id: z.string().trim().min(3).max(128),
+    payer_email: z.string().trim().email().optional(),
+    received_amount_cents: receivedMinor,
+    currency: z.string().trim().toUpperCase().regex(/^[A-Z]{3}$/).optional(),
+    received_at: z.iso.datetime({ offset: true }).optional(),
+    notes: receiptNotes,
+  }),
+]);
 
 export const verifyPaypalReceiptSchema = z.object({
-  decision: z.enum(["confirm_paid", "flag_discrepancy"]),
-  received_amount_cents: z.number().int().min(1).max(50_000_000).optional(),
-  notes: z.string().trim().min(2).max(500),
+  decision: z.enum(["confirm_paid", "flag_discrepancy", "reject_receipt"]),
+  received_amount_cents: receivedMinor.optional(),
+  expected_receipt_version: z.uuid().optional(),
+  notes: receiptNotes,
 });
 
 export const requestBillingRefundSchema = z.object({
@@ -1134,6 +1150,8 @@ export async function cancelOrExpireSecondaryStatement(
   nextState: "cancelled" | "expired" = "cancelled",
 ) {
   await requireStaffPermission(db, actor, "billing.obligations_manage");
+  const owner = await one<{org_id:string}>(db, "SELECT org_id FROM billing_statements WHERE id=$1", [statementId]);
+  await lock(db, "org:" + owner.org_id);
   const st = (
     await db.query<{ id: string; org_id: string; state: string }>(
       `SELECT id, org_id, state FROM billing_statements WHERE id = $1 FOR UPDATE`,
@@ -1168,6 +1186,16 @@ export async function cancelOrExpireSecondaryStatement(
   return updated;
 }
 
+// A cancelled statement is not evidence that an already reported payment
+// disappeared. Carry a pending receipt or unresolved cash over to replacements.
+const manualReceiptHold = `(p.provider='paypal_manual' AND (
+  (NOT p.confirmed_by_server AND (p.external_transaction_id IS NOT NULL OR
+      (p.state='requires_payment' AND p.manual_state='invoice_sent' AND EXISTS (
+        SELECT 1 FROM billing_statements active WHERE active.id=p.statement_id AND active.state='open'
+          AND active.expires_at>clock_timestamp()))))
+  OR (p.confirmed_by_server AND p.reconciliation_reason IS NOT NULL
+      AND p.state IN ('succeeded','partially_refunded'))))`;
+
 type PaymentReviewTarget = { id:string; org_id:string };
 
 // Resolve one authorized page of statements in one read, never one query per
@@ -1183,7 +1211,7 @@ export async function secondaryPaymentReviewIds(db:DB, targets:readonly PaymentR
     FROM requested s JOIN billing_payment_intents p ON p.org_id=s.org_id
     LEFT JOIN legacy old ON old.id=p.id
     WHERE ($3::boolean AND p.statement_id=s.id AND p.state='processing') OR
-      (p.provider='stripe' AND (
+      ((p.provider='stripe' AND (
         old.id IS NOT NULL OR
         (p.provider_ref IS NULL AND p.provider_data ? 'checkout_submitted_at'
           AND NOT (p.statement_id=s.id AND p.state='requires_payment' AND p.checkout_expires_at>clock_timestamp()))
@@ -1192,7 +1220,7 @@ export async function secondaryPaymentReviewIds(db:DB, targets:readonly PaymentR
             AND cash.state='refunded' AND cash.amount_cents=(SELECT sum(r.amount_cents) FROM billing_refunds r
               WHERE r.payment_intent_id=cash.id AND r.state='succeeded' AND r.currency=cash.currency
                 AND r.merchant_instance_id=cash.merchant_instance_id AND r.provider_ref IS NOT NULL)
-        )))
+        ))) OR ${manualReceiptHold})
         AND (p.statement_id=s.id OR EXISTS (
           SELECT 1 FROM billing_statement_items prev
           JOIN receivable_obligations o ON o.id=prev.obligation_id AND o.org_id=s.org_id
@@ -1304,24 +1332,25 @@ export async function initiateSecondaryStatementCheckout(
     409,
   );
 
+  let manualEnvironment: "sandbox" | "live" = "sandbox";
   if (input.provider === "paypal_manual") {
-    const ppProvider = (
-      await db.query<{ enabled: boolean; lifecycle_state: string }>(
-        `SELECT enabled, lifecycle_state FROM integration_providers WHERE provider_key = 'paypal_manual' LIMIT 1`,
-      )
-    ).rows[0];
-    guard(
-      ppProvider && ppProvider.enabled && ppProvider.lifecycle_state !== "disabled",
-      "CHANNEL_DISABLED",
-      "PayPal Manual Invoice is disabled by finance configuration.",
-      409,
-    );
+    const ppProvider = (await db.query<{ enabled: boolean; lifecycle_state: string; environment: "sandbox" | "live" }>(
+      `SELECT enabled, lifecycle_state, environment FROM integration_providers WHERE provider_key = 'paypal_manual'`,
+    )).rows[0];
+    guard(ppProvider?.enabled && ppProvider.lifecycle_state === "enabled",
+      "CHANNEL_DISABLED", "PayPal Manual Invoice is disabled by finance configuration.", 409);
+    manualEnvironment = isDemo() ? "sandbox" : ppProvider.environment;
   }
 
   await db.query(
     `UPDATE billing_payment_intents SET state='canceled', checkout_stop_reason='session_deadline', updated_at=now()
      WHERE statement_id=$1 AND provider='stripe' AND state='requires_payment'
        AND checkout_expires_at <= clock_timestamp()`, [st.id]);
+  if (!options?.sourceLinkId) {
+    const held = await db.query(`SELECT 1 FROM billing_payment_intents p
+      WHERE p.statement_id=$1 AND ${manualReceiptHold} LIMIT 1`, [st.id]);
+    guard(!held.rowCount, "MANUAL_RECEIPT_PENDING", "Finance must review the existing PayPal invoice before payment.", 409);
+  }
   guard(!await hasUnresolvedSecondaryCheckout(db,orgId,st.id,false),
     "CHECKOUT_UNAVAILABLE","Confirm the previous checkout with the original merchant before paying.",409);
   let existingOpen: Record<string,unknown> | undefined = (
@@ -1478,6 +1507,17 @@ export async function initiateSecondaryStatementCheckout(
         ...(options?.sourceLinkId ? { checkout_link_id: options.sourceLinkId } : {}),
       };
     }
+  }
+
+  if (input.provider === "paypal_manual") {
+    // The obligation's immutable accounting merchant is not necessarily the
+    // PayPal payee. Never infer that account from a Stripe statement.
+    envLabel = manualEnvironment;
+    const merchant = await resolvePrimaryActiveMerchant(db, "paypal_manual", envLabel);
+    guard(merchant ? merchant.legal_entity_id === st.legal_entity_id && merchant.entity_status === "active" &&
+      merchant.external_account_id.trim() : envLabel === "sandbox",
+      "ORIGINAL_MERCHANT_UNAVAILABLE", "No PayPal recipient is available for this legal entity.", 409);
+    providerData = { paypal_merchant_id: merchant?.id ?? null };
   }
 
   const intent = await one(
@@ -1739,7 +1779,8 @@ export async function settleSecondaryBillingIntent(
     obs.some((o) => o.quote_expires_at && o.quote_expires_at.getTime() <= receivedMs);
   // A delayed webhook may follow the automatic expiry sweep. Recover only the
   // exact original reservation, never a cancelled/replaced/voided obligation.
-  const recoverExpired = st.state === "expired" && st.expires_at.getTime() <= Date.now() && !isExpired &&
+  const historicalReview = intent.provider === "paypal_manual" && Boolean(intent.provider_data.historical_recorded_by);
+  const recoverExpired = !historicalReview && st.state === "expired" && st.expires_at.getTime() <= Date.now() && !isExpired &&
     !(await db.query(`SELECT 1 FROM billing_statement_items
       WHERE obligation_id=ANY($1::uuid[]) AND statement_id<>$2 AND is_active LIMIT 1`,
       [obs.map((o) => o.id), st.id])).rowCount;
@@ -1775,8 +1816,8 @@ export async function settleSecondaryBillingIntent(
     await resolveProviderConfirmation(db, intent.org_id,
       { payment_intent_id: intent.id, reason: "completed_pending_webhook" }, params.providerRef);
   }
-  if ((st.state !== "open" && !recoverExpired) || canceledAttempt || isExpired || competingSucceeded || anySettled) {
-    const reasonCode = isExpired
+  if (historicalReview || (st.state !== "open" && !recoverExpired) || canceledAttempt || isExpired || competingSucceeded || anySettled) {
+    const reasonCode = historicalReview ? "historical_manual_receipt" : isExpired
       ? "statement_expired_late_payment"
       : competingSucceeded || anySettled
         ? "concurrent_duplicate_payment"
@@ -1931,140 +1972,226 @@ export async function demoConfirmSecondaryStatementPayment(db: DB, actor: Actor,
   });
 }
 
+type ManualIntent = {
+  id: string; provider: string; state: string; statement_state: string; statement_open: boolean; created_at: Date;
+  amount_cents: number; currency: string; manual_state: string; confirmed_by_server: boolean;
+  external_invoice_no: string | null; external_transaction_id: string | null;
+  recorded_by: string | null; verified_by: string | null; received_amount_cents: number | null;
+  payer_email: string | null; provider_data: {
+    paypal_issued_by?: string; paypal_issued_at?: string; invoice_notes?: string;
+    paypal_received_at?: string | null; paypal_received_currency?: string; receipt_notes?: string;
+    receipt_version?: string; receipt_superseded?: boolean; verification_notes?: string;
+    historical_recorded_by?: string; historical_rejected_by?: string;
+  };
+};
+
+async function lockedSecondaryPaypal(db: DB, id: string) {
+  const owner = await one<{org_id:string;statement_id:string}>(db,
+    "SELECT org_id, statement_id FROM billing_payment_intents WHERE id=$1", [id]);
+  await lock(db, "org:" + owner.org_id);
+  await one(db, "SELECT id FROM billing_statements WHERE id=$1 AND org_id=$2 FOR UPDATE",
+    [owner.statement_id, owner.org_id]);
+  const intent = await one<ManualIntent>(db, `SELECT p.*, s.state AS statement_state,
+    (s.state='open' AND s.expires_at>clock_timestamp()) AS statement_open
+    FROM billing_payment_intents p JOIN billing_statements s ON s.id=p.statement_id AND s.org_id=p.org_id
+    WHERE p.id=$1 FOR UPDATE OF p`, [id]);
+  guard(intent.provider === "paypal_manual", "INVALID_REQUEST", "A PayPal Manual invoice is required.", 422);
+  return intent;
+}
+
+function receiptEvidence(intent: ManualIntent) {
+  const saved = intent.provider_data;
+  return {
+    // Old rows predate the token and cannot be superseded without a rejection.
+    receipt_version: saved.receipt_version ?? intent.id,
+    external_invoice_no: intent.external_invoice_no, external_transaction_id: intent.external_transaction_id,
+    received_amount_cents: intent.received_amount_cents, currency: saved.paypal_received_currency ?? intent.currency,
+    received_at: saved.paypal_received_at ?? null, recorded_by: intent.recorded_by, notes: saved.receipt_notes,
+    payer_email: intent.payer_email, issued_by: saved.paypal_issued_by, issued_at: saved.paypal_issued_at,
+  };
+}
+
 export async function recordSecondaryPaypalManualReceipt(
-  db: DB,
-  actor: Actor,
-  intentId: string,
-  rawInput: unknown,
+  db: DB, actor: Actor, intentId: string, rawInput: unknown, sessionHash: string,
 ) {
-  await requireStaffPermission(db, actor, "finance.manual_receipt_record");
   const input = recordPaypalReceiptSchema.parse(rawInput ?? {});
-  const intent = (
-    await db.query<{ id: string; org_id: string; provider: string; state: string; amount_cents: number }>(
-      `SELECT id, org_id, provider, state, amount_cents FROM billing_payment_intents WHERE id = $1 FOR UPDATE`,
-      [intentId],
-    )
-  ).rows[0];
-  guard(intent, "NOT_FOUND", `Billing payment intent '${intentId}' not found.`, 404);
-  guard(intent.provider === "paypal_manual", "INVALID_REQUEST", "Receipt recording applies only to PayPal Manual invoices.", 422);
-  guard(intent.state === "requires_payment", "STATEMENT_NOT_PAYABLE", "PayPal attempt is not awaiting receipt recording.", 409);
+  const intent = await lockedSecondaryPaypal(db, intentId);
+  await requireStaffPermission(db, actor, "finance.manual_receipt_record");
+  await requireStaffMfa(db, actor, sessionHash, 15, "statement");
+  const saved = intent.provider_data;
+  guard(!intent.confirmed_by_server && ["requires_payment", "canceled"].includes(intent.state),
+    "STATEMENT_NOT_PAYABLE", "This receipt is no longer editable.", 409);
 
+  if (input.action === "issue_invoice") {
+    const issuedAt = new Date(input.issued_at);
+    guard(intent.statement_open && intent.state === "requires_payment" && !intent.external_transaction_id,
+      "STATEMENT_NOT_PAYABLE", "Only an open request can be issued.", 409);
+    guard(issuedAt.getTime() <= Date.now() &&
+      Math.floor(issuedAt.getTime()/1000) >= Math.floor(intent.created_at.getTime()/1000),
+      "INVALID_RECEIVED_AT", "The invoice issue time must fall between request and now.", 422);
+    if (intent.external_invoice_no) {
+      guard(intent.external_invoice_no === input.external_invoice_no && saved.paypal_issued_by === actor.id &&
+        saved.paypal_issued_at === issuedAt.toISOString() && saved.invoice_notes === input.notes,
+        "PAYPAL_INVOICE_MISMATCH", "An issued invoice cannot be replaced.", 409);
+    } else {
+      const issue = { paypal_issued_by: actor.id, paypal_issued_at: issuedAt.toISOString(), invoice_notes: input.notes };
+      await db.query(`UPDATE billing_payment_intents SET manual_state='invoice_sent', external_invoice_no=$2,
+        provider_data=provider_data||$3::jsonb, updated_at=now() WHERE id=$1`,
+        [intent.id, input.external_invoice_no, issue]);
+      await audit(db, actor, "issue_secondary_paypal_invoice", "billing_payment_intent", intent.id, {
+        ...issue, external_invoice_no: input.external_invoice_no,
+      });
+    }
+    return { id: intent.id, manual_state: "invoice_sent", external_invoice_no: input.external_invoice_no };
+  }
+
+  const proof = receiptEvidence(intent);
+  const tx = paypalReference(input.external_transaction_id);
+  const currency = input.currency ?? intent.currency;
+  const invoice = input.external_invoice_no ?? intent.external_invoice_no;
   const receivedAt = input.received_at ? new Date(input.received_at) : null;
-  guard(!receivedAt || receivedAt.getTime() <= Date.now(), "INVALID_REQUEST", "Receipt time cannot be in the future.", 422);
+  const recovering = intent.manual_state === "historical_review";
+  guard(recovering || !intent.external_invoice_no || invoice === intent.external_invoice_no,
+    "PAYPAL_INVOICE_MISMATCH", "Use the number on the original PayPal invoice.", 409);
+  if (recovering) {
+    guard(saved.historical_rejected_by && saved.historical_rejected_by !== actor.id,
+      "SELF_REVIEW_FORBIDDEN", "A different finance user must correct the historical proof.", 403);
+    guard(input.expected_receipt_version === proof.receipt_version && intent.external_transaction_id &&
+      paypalReference(intent.external_transaction_id) === tx, "RECEIPT_CHANGED", "Review the original transaction.", 409);
+    guard(input.external_invoice_no && receivedAt && input.currency, "CANCELED_INVOICE_PROOF_REQUIRED",
+      "Provide the original invoice, currency and dated historical receipt.", 409);
+  } else if (intent.external_transaction_id || intent.recorded_by) {
+    guard(intent.recorded_by === actor.id && intent.external_transaction_id &&
+      paypalReference(intent.external_transaction_id) === tx && invoice === intent.external_invoice_no &&
+      (input.payer_email ?? intent.payer_email) === intent.payer_email &&
+      proof.received_amount_cents === input.received_amount_cents && proof.currency === currency &&
+      proof.received_at === (receivedAt?.toISOString() ?? null) && proof.notes === input.notes,
+      "RECEIPT_CHANGED", "Have another finance user reject the old evidence before correcting it.", 409);
+    return { id: intent.id, manual_state: intent.manual_state, receipt_version: proof.receipt_version };
+  }
+  if (!recovering && (!intent.statement_open || intent.state === "canceled")) {
+    guard(saved.paypal_issued_by && saved.paypal_issued_at && intent.external_invoice_no &&
+      input.external_invoice_no === intent.external_invoice_no && receivedAt,
+      "CANCELED_INVOICE_PROOF_REQUIRED", "Provide the original issued invoice and receipt time.", 409);
+  }
+  guard(!receivedAt || (receivedAt.getTime() > 0 && receivedAt.getTime() <= Date.now() &&
+    (!saved.paypal_issued_at || receivedAt.getTime() >= Date.parse(saved.paypal_issued_at))),
+    "INVALID_RECEIVED_AT", "Receipt time cannot precede invoice issue or be in the future.", 422);
 
-  const manualState =
-    input.received_amount_cents < intent.amount_cents
-      ? "underpaid"
-      : input.received_amount_cents > intent.amount_cents
-        ? "overpaid"
-        : "receipt_recorded";
-
-  const updated = await one(
-    db,
-    `UPDATE billing_payment_intents
-     SET manual_state = $2,
-         external_invoice_no = COALESCE($3, external_invoice_no),
-         external_transaction_id = $4,
-         payer_email = COALESCE($5, payer_email),
-         received_amount_cents = $6,
-         recorded_by = $7,
-         provider_data = provider_data || $8::jsonb,
-         updated_at = now()
-     WHERE id = $1
-     RETURNING *`,
-    [
-      intent.id,
-      manualState,
-      input.external_invoice_no ?? null,
-      input.external_transaction_id,
-      input.payer_email ?? null,
-      input.received_amount_cents,
-      actor.id,
-      canonicalJson({ receipt_notes: input.notes, paypal_received_at: receivedAt?.toISOString() ?? null }),
-    ],
-  );
+  await reservePaypalReference(db, "secondary", intent.id, tx);
+  await requireStaffMfa(db, actor, sessionHash, 15, "statement");
+  const manualState = currency !== intent.currency ? "discrepancy_flagged"
+    : input.received_amount_cents < intent.amount_cents ? "underpaid"
+    : input.received_amount_cents > intent.amount_cents ? "overpaid" : "receipt_recorded";
+  const version = uuid();
+  await db.query(`UPDATE billing_payment_intents SET manual_state=$2, external_invoice_no=$3,
+    external_transaction_id=$4, payer_email=coalesce($5,payer_email), received_amount_cents=$6,
+    recorded_by=$7, verified_by=NULL, provider_data=provider_data||$8::jsonb, updated_at=now() WHERE id=$1`,
+    [intent.id, manualState, invoice, tx, input.payer_email ?? null, input.received_amount_cents, actor.id, {
+      receipt_notes: input.notes, paypal_received_at: receivedAt?.toISOString() ?? null,
+      paypal_received_currency: currency, receipt_version: version,
+    }]);
   await audit(db, actor, "record_secondary_paypal_receipt", "billing_payment_intent", intent.id, {
-    external_transaction_id: input.external_transaction_id,
-    received_amount_cents: input.received_amount_cents,
-    manual_state: manualState,
-    received_at: receivedAt?.toISOString() ?? null,
+    external_invoice_no: invoice, external_transaction_id: tx, received_amount_cents: input.received_amount_cents,
+    currency, manual_state: manualState, received_at: receivedAt?.toISOString() ?? null, receipt_version: version,
+    ...(recovering ? { historical_review_version: proof.receipt_version, evidence: input.notes } : {}),
   });
-  return updated;
+  return { id: intent.id, manual_state: manualState, receipt_version: version };
 }
 
 export async function verifySecondaryPaypalManualPayment(
-  db: DB,
-  actor: Actor,
-  intentId: string,
-  rawInput: unknown,
-  sessionHash: string,
+  db: DB, actor: Actor, intentId: string, rawInput: unknown, sessionHash: string,
 ) {
-  await requireStaffPermission(db, actor, "finance.manual_receipt_verify");
-  await requireStaffMfa(db, actor, sessionHash, 15);
   const input = verifyPaypalReceiptSchema.parse(rawInput ?? {});
+  const intent = await lockedSecondaryPaypal(db, intentId);
+  await requireStaffPermission(db, actor, "finance.manual_receipt_verify");
+  await requireStaffMfa(db, actor, sessionHash, 15, "statement");
+  const proof = receiptEvidence(intent);
+  guard(intent.recorded_by && intent.external_transaction_id,
+    "PAYMENT_NOT_SERVER_CONFIRMED", "Record a receipt before verification.", 409);
+  guard(intent.manual_state !== "historical_review", "RECEIPT_CHANGED",
+    "A corrected historical receipt is required before verification.", 409);
+  guard(intent.recorded_by !== actor.id && proof.issued_by !== actor.id &&
+    intent.provider_data.historical_recorded_by !== actor.id, "SELF_REVIEW_FORBIDDEN",
+    "The verifier must not be the invoice issuer or receipt recorder.", 403);
+  guard(input.expected_receipt_version === proof.receipt_version ||
+    (!input.expected_receipt_version && !intent.provider_data.receipt_superseded &&
+      !proof.issued_by && input.decision !== "reject_receipt"),
+    "RECEIPT_CHANGED", "Refresh and review the current PayPal receipt.", 409);
+  guard(input.received_amount_cents === undefined || input.received_amount_cents === proof.received_amount_cents,
+    "PAYMENT_AMOUNT_MISMATCH", "The verifier cannot override the receipt amount.", 409);
 
-  const intent = (
-    await db.query<{
-      id: string;
-      org_id: string;
-      provider: string;
-      state: string;
-      amount_cents: number;
-      received_amount_cents: number | null;
-      recorded_by: string | null;
-      external_transaction_id: string | null;
-      provider_data: { paypal_received_at?: string | null };
-    }>(`SELECT * FROM billing_payment_intents WHERE id = $1 FOR UPDATE`, [intentId])
-  ).rows[0];
-  guard(intent, "NOT_FOUND", `Billing payment intent '${intentId}' not found.`, 404);
-  guard(intent.provider === "paypal_manual", "INVALID_REQUEST", "Only PayPal Manual attempts use finance SoD verification.", 422);
-  guard(intent.state === "requires_payment", "STATEMENT_NOT_PAYABLE", "PayPal payment attempt is no longer open for verification.", 409);
-  guard(intent.recorded_by, "PAYMENT_NOT_SERVER_CONFIRMED", "PayPal receipt must be recorded before independent verification.", 409);
-  guard(
-    intent.recorded_by !== actor.id,
-    "SELF_REVIEW_FORBIDDEN",
-    "Independent two-person finance SoD required: verifier cannot be the receipt recorder.",
-    403,
-  );
-  guard(
-    input.received_amount_cents === undefined || input.received_amount_cents === intent.received_amount_cents,
-    "PAYMENT_AMOUNT_MISMATCH",
-    "Verifier cannot silently override the recorded PayPal receipt amount.",
-    409,
-  );
+  if (intent.confirmed_by_server) {
+    guard(input.decision === "confirm_paid" && actor.id === intent.verified_by &&
+      intent.provider_data.verification_notes === input.notes,
+      "RECEIPT_CHANGED", "A verified receipt cannot be replaced.", 409);
+    return settleSecondaryBillingIntent(db, { paymentIntentId: intent.id, providerRef: intent.external_transaction_id,
+      confirmedByServerWebhookOrFinance: true, verifiedBy: actor.id });
+  }
+  guard(["requires_payment", "canceled", "failed"].includes(intent.state),
+    "STATEMENT_NOT_PAYABLE", "This payment is not awaiting review.", 409);
 
-  const actualReceived = intent.received_amount_cents ?? 0;
-  if (input.decision === "flag_discrepancy" || actualReceived !== intent.amount_cents) {
-    await db.query(
-      `UPDATE billing_payment_intents
-       SET state = 'failed', manual_state = 'discrepancy_flagged', verified_by = $2,
-           provider_data = provider_data || $3::jsonb, updated_at = now()
-       WHERE id = $1`,
-      [
-        intent.id,
-        actor.id,
-        canonicalJson({ verification_notes: input.notes, verified_amount_cents: actualReceived }),
-      ],
-    );
-    await audit(db, actor, "flag_secondary_paypal_discrepancy", "billing_payment_intent", intent.id, {
-      expected_cents: intent.amount_cents,
-      actual_cents: actualReceived,
+  if (input.decision === "reject_receipt") {
+    // A closed legacy invoice has no independently recorded issuance. Preserve
+    // its claim and rotate the token: never convert the old number into issue proof.
+    const issued = Boolean(proof.issued_by && proof.issued_at && intent.external_invoice_no);
+    const historical = !issued && (!intent.statement_open || intent.state === "canceled" || intent.state === "failed");
+    const reviewVersion = historical ? uuid() : null;
+    await audit(db, actor, "reject_secondary_paypal_receipt", "billing_payment_intent", intent.id, {
+      reason: input.notes, proof, manual_state: intent.manual_state, flagged_by: intent.verified_by,
+      previous_review: intent.provider_data.verification_notes, historical_review_version: reviewVersion,
     });
+    if (historical) {
+      await db.query(`UPDATE billing_payment_intents SET manual_state='historical_review',
+        state=CASE WHEN state='failed' THEN 'canceled' ELSE state END, verified_by=NULL,
+        provider_data=provider_data||$2::jsonb, updated_at=now() WHERE id=$1`, [intent.id, {
+          receipt_superseded: true, receipt_version: reviewVersion, verification_notes: input.notes,
+          historical_recorded_by: intent.provider_data.historical_recorded_by ?? intent.recorded_by,
+          historical_rejected_by: actor.id,
+        }]);
+      return { status: "historical_review", intent_id: intent.id, receipt_version: reviewVersion };
+    }
+    await db.query(`UPDATE billing_payment_intents SET
+        state=CASE WHEN state='failed' THEN 'canceled' ELSE state END,
+        manual_state=CASE WHEN $2 THEN 'invoice_sent' ELSE 'invoice_requested' END,
+        external_invoice_no=CASE WHEN $2 THEN external_invoice_no END,
+        external_transaction_id=NULL, received_amount_cents=NULL, recorded_by=NULL, verified_by=NULL,
+        provider_data=(provider_data-ARRAY['receipt_notes','paypal_received_at','paypal_received_currency',
+          'receipt_version','verification_notes','verified_amount_cents'])||'{"receipt_superseded":true}'::jsonb,
+        updated_at=now() WHERE id=$1`, [intent.id, issued]);
+    return { status: "receipt_rejected", intent_id: intent.id };
+  }
+
+  if (input.decision === "flag_discrepancy" || proof.received_amount_cents !== intent.amount_cents ||
+      proof.currency !== intent.currency || intent.manual_state === "discrepancy_flagged") {
+    if (!intent.verified_by) {
+      await db.query(`UPDATE billing_payment_intents SET manual_state='discrepancy_flagged', verified_by=$2,
+        provider_data=provider_data||$3::jsonb, updated_at=now() WHERE id=$1`,
+        [intent.id, actor.id, { verification_notes: input.notes, verified_amount_cents: proof.received_amount_cents }]);
+      await audit(db, actor, "flag_secondary_paypal_discrepancy", "billing_payment_intent", intent.id, {
+        expected_cents: intent.amount_cents, expected_currency: intent.currency, proof, reason: input.notes,
+      });
+    }
     return { status: "discrepancy_flagged", intent_id: intent.id };
   }
 
-  return settleSecondaryBillingIntent(db, {
-    paymentIntentId: intent.id,
-    providerRef: intent.external_transaction_id ?? `pp_manual_${intent.id}`,
-    confirmedByServerWebhookOrFinance: true,
-    confirmedAtSec: intent.provider_data.paypal_received_at ? Date.parse(intent.provider_data.paypal_received_at) / 1000 : Math.floor(Date.now() / 1000),
-    verifiedBy: actor.id,
-    details: {
-      verified_by: actor.id,
-      verification_notes: input.notes,
-      verified_received_at: intent.provider_data.paypal_received_at ?? null,
-    },
+  const receivedMs = proof.received_at ? Date.parse(proof.received_at) : NaN;
+  guard(receivedMs > 0 && receivedMs <= Date.now() &&
+    (!proof.issued_at || receivedMs >= Date.parse(proof.issued_at)),
+    "INVALID_RECEIVED_AT", "Review the original dated receipt before confirming payment.", 409);
+  await reservePaypalReference(db, "secondary", intent.id, intent.external_transaction_id);
+  await requireStaffMfa(db, actor, sessionHash, 15, "statement");
+  const settlement = await settleSecondaryBillingIntent(db, {
+    paymentIntentId: intent.id, providerRef: intent.external_transaction_id,
+    confirmedByServerWebhookOrFinance: true, confirmedAtSec: receivedMs / 1000, verifiedBy: actor.id,
+    details: { verified_by: actor.id, verification_notes: input.notes, verified_received_at: proof.received_at },
   });
+  await db.query("UPDATE billing_payment_intents SET manual_state='verified' WHERE id=$1", [intent.id]);
+  await audit(db, actor, "verify_secondary_paypal_receipt", "billing_payment_intent", intent.id, {
+    receipt_version: proof.receipt_version, decision: input.decision, reason: input.notes,
+    statement_state: intent.statement_state, reconciled_only: settlement.reconciled_only === true,
+  });
+  return settlement;
 }
 
 // ---------- 3. Original-Merchant Refunds, Disputes & Physical Custody Risk Flag ----------
@@ -3512,7 +3639,7 @@ export async function listStaffObligationsAndStatements(db: DB, actor: Actor, or
   return { obligations, statements:await withPaymentReview(db,statements) };
 }
 
-export async function listStaffSecondaryRefundsAndDisputes(db: DB, actor: Actor) {
+export async function listStaffSecondaryRefundsAndDisputes(db: DB, actor: Actor, manualPage = 1) {
   const access = await requireStaffPermission(db, actor, "finance.read_receivables");
   const receipts = (await db.query(
     `SELECT p.id, p.statement_id, s.statement_no, m.instance_code, p.merchant_instance_id,
@@ -3591,8 +3718,39 @@ export async function listStaffSecondaryRefundsAndDisputes(db: DB, actor: Actor)
      JOIN billing_statements s ON s.id=p.statement_id JOIN merchant_instances m ON m.id=p.merchant_instance_id
      JOIN organizations org ON org.id=p.org_id
      ORDER BY created_at DESC LIMIT 50`)).rows;
+  const canRecord = access.permissions.includes("finance.manual_receipt_record");
+  const canVerify = access.permissions.includes("finance.manual_receipt_verify");
+  const pageSize = 25;
+  const manualReceipts = !canRecord && !canVerify ? [] : (await db.query(
+    `SELECT p.id, s.statement_no, s.state AS statement_state, org.name AS customer, p.environment,
+       pp.instance_code AS paypal_account, p.currency, p.amount_cents, p.manual_state, p.external_invoice_no,
+       p.provider_data->>'paypal_issued_at' AS issued_at, p.provider_data->>'invoice_notes' AS invoice_notes,
+       p.external_transaction_id, p.received_amount_cents, p.provider_data->>'paypal_received_at' AS received_at,
+       coalesce(p.provider_data->>'paypal_received_currency',p.currency) AS received_currency,
+       p.provider_data->>'receipt_notes' AS receipt_notes, p.provider_data->>'verification_notes' AS review_notes,
+       CASE WHEN p.recorded_by IS NOT NULL THEN coalesce(p.provider_data->>'receipt_version',p.id::text) END AS receipt_version,
+       ($2::boolean AND p.external_invoice_no IS NULL AND p.recorded_by IS NULL AND p.state='requires_payment'
+         AND s.state='open' AND s.expires_at>clock_timestamp()) AS can_issue,
+       p.provider_data ? 'historical_recorded_by' AS reconciliation_only,
+       ($2::boolean AND p.state IN ('requires_payment','canceled') AND
+         (p.recorded_by IS NULL OR (p.manual_state='historical_review'
+           AND p.provider_data->>'historical_rejected_by'<>$1::uuid::text))) AS can_record,
+       ($3::boolean AND p.recorded_by IS NOT NULL AND p.recorded_by<>$1::uuid
+         AND p.manual_state IS DISTINCT FROM 'historical_review'
+         AND p.provider_data->>'historical_recorded_by' IS DISTINCT FROM $1::uuid::text
+         AND p.provider_data->>'paypal_issued_by' IS DISTINCT FROM $1::uuid::text) AS can_verify
+     FROM billing_payment_intents p JOIN billing_statements s ON s.id=p.statement_id AND s.org_id=p.org_id
+     JOIN organizations org ON org.id=p.org_id
+     LEFT JOIN merchant_instances pp ON pp.id::text=coalesce(p.provider_data->>'paypal_merchant_id',p.merchant_instance_id::text)
+       AND pp.provider='paypal_manual' AND pp.environment=p.environment
+     WHERE p.provider='paypal_manual' AND NOT p.confirmed_by_server AND
+       (p.recorded_by IS NOT NULL OR (p.external_invoice_no IS NOT NULL AND p.provider_data ? 'paypal_issued_at') OR
+         (p.state='requires_payment' AND s.state='open' AND s.expires_at>clock_timestamp()))
+     ORDER BY (p.recorded_by IS NOT NULL) DESC, (s.state='open') DESC, p.updated_at DESC, p.id LIMIT $4 OFFSET $5`,
+    [actor.id, canRecord, canVerify, pageSize + 1, (manualPage - 1) * pageSize])).rows;
   return {
-    receipts, refunds, disputes, pending,
+    receipts, refunds, disputes, pending, manual_receipts: manualReceipts.slice(0, pageSize),
+    manual_page: manualPage, manual_has_more: manualReceipts.length > pageSize,
     can_reconcile: actor.roles.some(role => role === "finance" || role === "super_admin"),
     can_request_refund: access.permissions.includes("finance.refund_request"),
     can_approve_refund: access.permissions.includes("finance.refund_approve"),

@@ -5621,16 +5621,27 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(staffStmtCancelRoute && method==="POST") {
     return extraWrite(req,path,actor,z.object({reason:z.string().trim().min(2).max(400),state:z.enum(["cancelled","expired"]).default("cancelled")}),(db,a,b)=>cancelOrExpireSecondaryStatement(db,a,idSchema.parse(staffStmtCancelRoute[1]),b.reason,b.state));
   }
-  const billIntentPaypalRecRoute=path.match(/^\/staff\/billing\/intents\/([a-f0-9-]{36})\/paypal-record$/i);
-  if(billIntentPaypalRecRoute && method==="POST") {
-    return extraWrite(req,path,actor,recordPaypalReceiptSchema,(db,a,b)=>recordSecondaryPaypalManualReceipt(db,a,idSchema.parse(billIntentPaypalRecRoute[1]),b));
-  }
-  const billIntentPaypalVerRoute=path.match(/^\/staff\/billing\/intents\/([a-f0-9-]{36})\/paypal-verify$/i);
-  if(billIntentPaypalVerRoute && method==="POST") {
-    return extraWrite(req,path,actor,verifyPaypalReceiptSchema,(db,a,b)=>verifySecondaryPaypalManualPayment(db,a,idSchema.parse(billIntentPaypalVerRoute[1]),b,hash(getCookie(req,"session")??"")));
+  const billIntentPaypal=path.match(/^\/staff\/billing\/intents\/([a-f0-9-]{36})\/paypal-(record|verify)$/i);
+  if(billIntentPaypal && method==="POST") {
+    csrf(req);
+    const a=actorRequired(actor), key=idSchema.parse(req.headers.get("idempotency-key"));
+    const id=idSchema.parse(billIntentPaypal[1]), record=billIntentPaypal[2].toLowerCase()==="record";
+    const data=(record ? recordPaypalReceiptSchema : verifyPaypalReceiptSchema).parse(await input(req));
+    const sessionHash=hash(getCookie(req,"session")??""), scope=a.id+":"+path;
+    return privateJson(await transaction(async db=>{
+      // Check the current session *after* any competing replay, even on cache hits.
+      await lock(db,scope+":"+key);
+      const {requireStaffPermission}=await import("./rbac-admin");
+      await requireStaffPermission(db,a,record?"finance.manual_receipt_record":"finance.manual_receipt_verify");
+      await requireStaffMfa(db,a,sessionHash,15,"statement");
+      return idempotent<unknown>(db,scope,key,data,()=>record
+        ? recordSecondaryPaypalManualReceipt(db,a,id,data,sessionHash)
+        : verifySecondaryPaypalManualPayment(db,a,id,data,sessionHash));
+    }));
   }
   if(path==="/staff/billing/refunds" && method==="GET") {
-    return json(await transaction(db=>listStaffSecondaryRefundsAndDisputes(db,actorRequired(actor))));
+    const manualPage=z.coerce.number().int().min(1).max(1_000_000).parse(url.searchParams.get("manual_page")??1);
+    return privateJson(await transaction(db=>listStaffSecondaryRefundsAndDisputes(db,actorRequired(actor),manualPage)));
   }
   const billIntentRefundReqRoute=path.match(/^\/staff\/billing\/intents\/([a-f0-9-]{36})\/refunds$/i);
   if(billIntentRefundReqRoute && method==="POST") {

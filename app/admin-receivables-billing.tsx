@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Action, Empty, ErrorBlock, Form, Panel, RequestError, Table, Tag, request, useLoad, type Row } from "./ui";
 import { useLocale } from "./locale-context";
+import { localizeErrorCode } from "../packages/core/i18n/messages";
 
 type BillingLabels = Record<string, [string, string]>;
 
@@ -22,6 +23,12 @@ const billingStates: BillingLabels = {
   superseded: ["已替代", "Replaced"], refunding: ["退款中", "Refund pending"],
   partially_refunded: ["部分退款", "Partially refunded"], refunded: ["已退款", "Refunded"],
   disputed: ["款项争议待核", "Payment disputed"],
+};
+const manualStates: BillingLabels = {
+  historical_review: ["历史凭证待补证", "Historical evidence required"],
+  invoice_requested: ["待登记已签发发票", "Awaiting invoice details"], invoice_sent: ["已签发，待凭证", "Issued, awaiting receipt"],
+  receipt_recorded: ["待独立复核", "Awaiting independent review"], underpaid: ["少收待核", "Short payment"],
+  overpaid: ["多收待核", "Overpayment"], discrepancy_flagged: ["差异未解决", "Unresolved discrepancy"],
 };
 const refundStates: BillingLabels = {
   requested: ["待独立审批", "Awaiting review"], approved: ["已批待渠道退款", "Approved, awaiting provider"],
@@ -56,6 +63,85 @@ export function stripeCheckWarning(result: Row, zh: boolean) {
   return `${reason} Confirmed paid ${paid}, confirmed unpaid ${unpaid}, still pending ${pending}. Keep unresolved cases open.`;
 }
 
+function PaypalInvoiceActions({ row, disabled, onSaved }: {
+  row: Row; disabled: boolean; onSaved: (status: string) => void;
+}) {
+  const { locale } = useLocale();
+  const label = (cn: string, en: string) => locale.startsWith("zh") ? cn : en;
+  const recovering = row.manual_state === "historical_review";
+  const reviewing = !recovering && Boolean(row.receipt_version);
+  if (reviewing ? !row.can_verify : !row.can_record) {
+    return label("待其他授权财务处理", "Awaiting another finance user");
+  }
+  const issue = !reviewing && row.can_issue;
+  const action = reviewing ? label("独立复核", "Review receipt")
+    : recovering ? label("补正历史凭证", "Correct historical receipt")
+    : issue ? label("登记已签发发票", "Record issued invoice") : label("登记到账凭证", "Record receipt");
+  const confirmable = row.received_at && row.currency === row.received_currency &&
+    row.amount_cents === row.received_amount_cents && row.manual_state !== "discrepancy_flagged";
+  return <details>
+    <summary>{action}</summary>
+    <Form idempotent disabled={disabled} label={label("确认保存", "Save decision")} run={async (data, key) => {
+      const notes = String(data.get("notes")).trim();
+      const payload = reviewing ? {
+        decision: data.get("decision"), expected_receipt_version: row.receipt_version, notes,
+      } : issue ? {
+        action: "issue_invoice", external_invoice_no: data.get("invoice"),
+        issued_at: new Date(String(data.get("time"))).toISOString(), notes,
+      } : {
+        action: "record_receipt", external_invoice_no: recovering ? data.get("invoice") : row.external_invoice_no,
+        ...(recovering ? { expected_receipt_version: row.receipt_version } : {}),
+        external_transaction_id: data.get("transaction"), received_amount_cents: Number(data.get("amount")),
+        currency: data.get("currency"), received_at: new Date(String(data.get("time"))).toISOString(), notes,
+      };
+      try {
+        const result = await request(`/staff/billing/intents/${row.id}/paypal-${reviewing ? "verify" : "record"}`, "POST", payload, key);
+        onSaved(result.reconciled_only
+          ? label("已记未分配实收，未解锁履约。请处理对账工单。", "Unapplied receipt recorded. No release. Review the reconciliation case.")
+          : result.status === "discrepancy_flagged"
+          ? label("差异待核，未入账。", "Discrepancy on hold. No receipt booked.")
+          : result.status === "historical_review"
+          ? label("原交易已保留，待另一位财务补证。只可对账，不解锁履约。", "Original transaction held for correction by another finance user. Reconciliation only.")
+          : result.status === "receipt_rejected"
+          ? label("凭证已退回并留档，可重新登记。", "Evidence returned and retained. Record a corrected receipt.")
+          : reviewing ? label("已核实到账并分配至原账单。", "Receipt verified and applied to the original statement.")
+          : issue ? label("已登记原发票，未发送通知。", "Invoice recorded. No notification sent.")
+          : label("已登记凭证，等待另一位财务复核。", "Evidence recorded for independent review."));
+      } catch (error) {
+        if (!(error instanceof RequestError)) throw error;
+        throw new Error(localizeErrorCode(error.code, locale,
+          label("无法保存，请刷新核对后重试。", "Could not save. Refresh, review and retry.")));
+      }
+    }}>
+      {reviewing ? <label>{label("复核决定", "Decision")}
+        <select name="decision" required defaultValue="">
+          <option value="" disabled>{label("请选择", "Choose")}</option>
+          {confirmable && <option value="confirm_paid">{label("已核实到账", "Confirm receipt")}</option>}
+          <option value="flag_discrepancy">{label("标记差异，暂停入账", "Flag discrepancy and hold")}</option>
+          <option value="reject_receipt">{label("退回错误凭证，保留记录", "Return incorrect evidence and retain history")}</option>
+        </select>
+      </label> : <>
+        {issue ? <label>{label("已签发的发票号", "Issued invoice number")}
+          <input name="invoice" required minLength={2} maxLength={120} /></label> : <>
+          {recovering && <label>{label("凭证上的原发票号", "Original invoice number on the receipt")}
+            <input name="invoice" required minLength={2} maxLength={120} defaultValue={row.external_invoice_no ?? ""} /></label>}
+          <label>{label("PayPal 原交易号", "PayPal transaction ID")}
+            <input name="transaction" required minLength={3} maxLength={128} readOnly={recovering}
+              defaultValue={recovering ? row.external_transaction_id : ""} /></label>
+          <label>{label("实收币种（三字母代码）", "Received currency (3-letter code)")}
+            <input name="currency" required pattern="[A-Za-z]{3}" maxLength={3} /></label>
+          <label>{label("实收金额（最小单位，如美分）", "Amount in minor units, e.g. cents")}
+            <input name="amount" type="number" min={1} max={50000000} step={1} required /></label>
+        </>}
+        <label>{issue ? label("签发时间（本地）", "Issue time (local)") : label("到账时间（本地）", "Receipt time (local)")}
+          <input type="datetime-local" step={1} name="time" required /></label>
+      </>}
+      <label>{reviewing ? label("复核依据或退回原因", "Review evidence or rejection reason") : label("核对依据", "Evidence")}
+        <textarea name="notes" minLength={2} maxLength={500} required /></label>
+    </Form>
+  </details>;
+}
+
 export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPayments }: {
   refreshVersion?: number;
   onRefreshPayments?: () => void;
@@ -66,7 +152,8 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
   const display = (names: BillingLabels, key: string) => Object.hasOwn(names, key) ? label(...names[key]) : key;
   const obLoad = useFinanceRead("/staff/billing/obligations", label("应收义务与账单", "Obligations and statements"));
   const recLoad = useFinanceRead("/staff/billing/reconciliation", label("商户对账与成本", "Merchant reconciliation and costs"));
-  const rfLoad = useFinanceRead("/staff/billing/refunds", label("待核收款、退款与争议", "Pending receipts, refunds and disputes"));
+  const [manualPage, setManualPage] = useState(1);
+  const rfLoad = useFinanceRead(manualPage === 1 ? "/staff/billing/refunds" : `/staff/billing/refunds?manual_page=${manualPage}`, label("待核收款、退款与争议", "Pending receipts, refunds and disputes"));
   const [feedback, setFeedback] = useState<{ source: "statements" | "cost" | "refunds"; status?: string; error?: string }>();
   const [stripeCheck, setStripeCheck] = useState<{ status: string } | { warning: string } | { error: string }>();
   const [costChannel, setCostChannel] = useState("cainiao_manual");
@@ -93,6 +180,7 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
   const byMerchant: Row[] = recLoad.data?.by_merchant ?? [];
   const agingByCur: Row[] = recLoad.data?.receivables_aging_by_currency ?? [];
   const aging = recLoad.data?.receivables_aging ?? {};
+  const manual: Row[] = rfLoad.data?.manual_receipts ?? [];
   const receipts: Row[] = rfLoad.data?.receipts ?? [];
   const refunds: Row[] = rfLoad.data?.refunds ?? [];
   const pending: Row[] = rfLoad.data?.pending ?? [];
@@ -139,6 +227,37 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
             {label("已签发免登录账单链接（仅展示一次）：", "Payment link issued. No sign-in needed. Shown once: ")}<code className="code">{staffPayUrl}</code>
           </p>
         )}
+
+        {rfLoad.data && (manual.length > 0 || manualPage > 1) && <section>
+          <h4>{label("PayPal 备用发票与到账核对", "PayPal backup invoices and receipt review")}</h4>
+          <p className="small muted">{label(
+            "只登记渠道已签发的发票和实收凭证，不发送发票、不扣款。须近期完成 MFA。签发人和登记人不得复核。已取消账单的实收只进入对账。",
+            "Record existing invoices and receipts only. No invoice is sent or charged. Recent MFA is required. Neither issuer nor recorder can verify. Cash on canceled statements goes to reconciliation only.")}</p>
+          <Table headers={[label("账单 / 客户", "Statement / customer"), label("原发票 / 应收", "Invoice / expected"),
+            label("到账凭证", "Receipt evidence"), label("处理", "Action")]}
+            rows={manual.map(r => [
+              <div key="statement"><strong>{r.statement_no}</strong><br/>{r.customer}<br/>{display(billingStates,r.statement_state)}
+                <br/>{r.environment === "live" ? label("正式", "Live") : label("沙盒", "Sandbox")} · {r.paypal_account ?? label("账户待核", "Check account")}</div>,
+              <div key="invoice">{r.external_invoice_no ?? label("待登记", "Not recorded")}<br/>{fmtCur(r.currency,r.amount_cents)}
+                {r.issued_at && <><br/>{new Date(r.issued_at).toLocaleString(locale)}</>}
+                {r.invoice_notes && <p>{r.invoice_notes}</p>}</div>,
+              <div key="proof"><Tag tone="yellow">{display(manualStates,r.manual_state)}</Tag>
+                {r.reconciliation_only && <p>{label("无签发记录，仅核对历史交易，不会解锁履约。", "No issuance record. Reconciliation only, no release.")}</p>}
+                {r.external_transaction_id && <><p>{r.external_transaction_id}</p>
+                  {r.received_currency} {r.received_amount_cents} {label("（最小单位）", "(minor units)")}<br/>
+                  {r.received_at ? new Date(r.received_at).toLocaleString(locale) : label("缺少到账时间", "Receipt time missing")}
+                  <p>{r.receipt_notes}</p>{r.review_notes && <p>{r.review_notes}</p>}</>}</div>,
+              <PaypalInvoiceActions key={r.id+":"+(r.receipt_version ?? r.external_invoice_no ?? "")} row={r} disabled={rfLoad.refreshing}
+                onSaved={status => { setFeedback({ source:"refunds",status }); refreshReconciliation(); }} />,
+            ])}/>
+          {(manualPage > 1 || rfLoad.data.manual_has_more) && <div className="form-actions">
+            <button className="button sm" type="button" disabled={rfLoad.refreshing || manualPage <= 1}
+              onClick={() => setManualPage(p => p - 1)}>{label("上一页", "Previous")}</button>
+            <span>{label(`第 ${manualPage} 页`, `Page ${manualPage}`)}</span>
+            <button className="button sm" type="button" disabled={rfLoad.refreshing || !rfLoad.data.manual_has_more}
+              onClick={() => setManualPage(p => p + 1)}>{label("下一页", "Next")}</button>
+          </div>}
+        </section>}
 
         {/* Keep the action and its single announcement ahead of rows that change on refresh. */}
         {rfLoad.data && (pending.length > 0 || stripeCheck) && <section style={{ marginTop: 14 }}>

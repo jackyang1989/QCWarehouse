@@ -381,7 +381,12 @@ before(async () => {
     ["admin", "receiving", "inspector"].map((n) => `${n}@qcw.test`),
   ]);
 
-  // Disable paypal_manual by default per baseline; later T58-3 enables & tests paypal_manual SoD cleanly
+  // 010 seeds the live label, and 011 disables the channel. Check that default
+  // before putting this disposable suite's synthetic receipts in the sandbox.
+  const backup = (await pool.query(`SELECT enabled,lifecycle_state FROM integration_providers
+    WHERE provider_key='paypal_manual'`)).rows[0];
+  assert.deepEqual(backup,{enabled:false,lifecycle_state:"disabled"});
+  await pool.query(`UPDATE integration_providers SET environment='sandbox' WHERE provider_key='paypal_manual'`);
   await pool.query(`UPDATE integration_providers SET enabled = true WHERE provider_key = 'stripe'`);
 
   superAdmin = await createStaff(["super_admin"], "sa-229");
@@ -2621,6 +2626,402 @@ test("T58-29 QC-AUD-003: stop review reminders before outbox, inbox and email tr
   } finally {
     for(const key of ["EMAIL_PROVIDER","POSTMARK_SERVER_TOKEN","EMAIL_FROM"]) {
       if(env[key]===undefined) delete process.env[key]; else process.env[key]=env[key];
+    }
+  }
+});
+
+async function manualStatement(amount = 825, org = custA) {
+  // Provider switch is confined to this suite's disposable database. No external payment API.
+  await pool.query(`UPDATE integration_providers SET enabled=true, lifecycle_state='enabled',environment='sandbox'
+    WHERE provider_key='paypal_manual'`);
+  const obligation = (await financeStaff.client.fetch("/staff/billing/obligations", {
+    org_id: org.orgId, purpose: "packing_handling", amount_cents: amount,
+    merchant_instance_id: merchantBId, legal_entity_id: leBId,
+    description_en: "Isolated backup invoice", description_zh: "隔离备用账单",
+  }, "POST", 201)).body.id;
+  const { statement } = (await org.client.fetch("/me/billing/statements",
+    { obligation_ids: [obligation] }, "POST", 201)).body;
+  const checkout = `/me/billing/statements/${statement.id}/checkout`;
+  const { intent } = (await org.client.fetch(checkout, { provider:"paypal_manual", payer_email: org.email })).body;
+  const base = `/staff/billing/intents/${intent.id}/paypal-`;
+  const invoice = "INV2-" + randomUUID();
+  const issue = { action:"issue_invoice", external_invoice_no: invoice, issued_at:new Date().toISOString(), notes:"Issued in isolated ledger" };
+  const receipt = (tx = "PP-" + randomUUID()) => ({
+    external_invoice_no: invoice, external_transaction_id: tx, received_amount_cents:amount,
+    currency:"USD", received_at:new Date().toISOString(), notes:"Original bank confirmation",
+  });
+  return { obligation, statement, intent, checkout, issue, receipt, record:base+"record", verify:base+"verify" };
+}
+
+async function primaryManualCharge(amount = 825) {
+  const batch = randomUUID(), quote = randomUUID(), charge = randomUUID();
+  await pool.query(`INSERT INTO dispatch_batches(id,org_id,destination_snapshot,action,revision,state)
+    VALUES ($1,$2,'{}','forward',1,'quoted')`,[batch,custB.orgId]);
+  await pool.query(`INSERT INTO dispatch_quote_versions(id,batch_id,revision,snapshot,amount_cents,expires_at,accepted_at)
+    VALUES ($1,$2,1,'{}',$3,now()+interval '1 hour',now())`,[quote,batch,amount]);
+  await pool.query(`INSERT INTO charge_items(id,org_id,purpose,dispatch_quote_id,amount_cents,currency,snapshot)
+    VALUES ($1,$2,'dispatch',$3,$4,'USD','{}')`,[charge,custB.orgId,quote,amount]);
+  const {payment_id}=(await custB.client.fetch(`/charges/${charge}/paypal-invoice`, {})).body;
+  const endpoint = `/staff/finance/paypal-invoices/${payment_id}`;
+  await financeStaff.client.fetch(endpoint + "/issue", {external_invoice_no:"INV2-"+randomUUID()});
+  return endpoint + "/record-receipt";
+}
+
+test("T58-30 QC-AUD-003: a manual receipt is unique across original and secondary records, even concurrently", async () => {
+  for (const order of ["primary", "secondary", "concurrent"] as const) {
+    const secondary=await manualStatement(), primary=await primaryManualCharge();
+    const tx="PP-W58-"+randomUUID();
+    const receipt=secondary.receipt(" "+tx.toLowerCase()+" ");
+    const first=()=>financeStaff.client.fetchRaw(primary,{
+      external_transaction_id: tx, received_amount_cents:825,received_at:receipt.received_at,
+    });
+    const second=()=>financeStaff.client.fetchRaw(secondary.record,receipt);
+    const results=order==="primary"?[await first(),await second()]:order==="secondary"?[await second(),await first()]:
+      await Promise.all([first(),second()]);
+    if (order!=="concurrent") assert.equal(results[0].status,200);
+    assert.deepEqual(results.map(r=>r.status).sort(),[200,409],JSON.stringify(results));
+    assert.equal(results.find(r=>r.status===409)!.body.error.code,"DUPLICATE_EXTERNAL_TRANSACTION");
+    const facts=await pool.query(`SELECT external_transaction_id FROM payments WHERE provider='paypal_manual'
+        AND upper(btrim(external_transaction_id))=$1
+      UNION ALL SELECT external_transaction_id FROM billing_payment_intents WHERE provider='paypal_manual'
+        AND upper(btrim(external_transaction_id))=$1`,[tx.toUpperCase()]);
+    assert.deepEqual(facts.rows,[{external_transaction_id:tx.toUpperCase()}]);
+  }
+  const a=await manualStatement(), b=await manualStatement(825,custB);
+  const tx="PP-W58-"+randomUUID();
+  const race=await Promise.all([a,b].map(x=>financeStaff.client.fetchRaw(x.record,x.receipt(tx))));
+  assert.deepEqual(race.map(r=>r.status).sort(),[200,409]);
+  // Same amount, different provider reference: a genuinely separate receipt must be retained.
+  const other=[a,b][race.findIndex(r=>r.status===409)]!;
+  await financeStaff.client.fetch(other.record,other.receipt());
+});
+
+test("T58-31 QC-AUD-003: pending proof survives cancellation; late cash never settles a replacement or unlocks work", async () => {
+  const f=await manualStatement(842);
+  const shared=await signedSummary(f.statement.id);
+  const gatewayCalls=stripeCallLog.length;
+  await noMfaSuperAdmin.client.fetch(f.record,f.issue,"POST",403);
+  await receiverStaff.client.fetch(f.record,f.issue,"POST",403);
+  await financeStaff.client.fetch(f.record,f.issue);
+  const proof=f.receipt();
+  await financeStaff.client.fetch(f.record,{...proof,external_invoice_no:"INV2-WRONG"},"POST",409);
+  const key=randomUUID();
+  const saved=(await financeStaff.client.fetchRaw(f.record,proof,"POST",key));
+  assert.equal(saved.status,200,JSON.stringify(saved.body));
+  assert.equal((await financeStaff.client.fetchRaw(f.record,proof,"POST",key)).status,200);
+  assert.equal((await financeStaff.client.fetch(f.record,proof)).body.receipt_version,saved.body.receipt_version);
+  await financeStaff.client.fetch(f.record,f.receipt(),"POST",409);
+  await assertBlockedLinkIssue(f.statement.id);
+  await shared.read("payment_review");
+  await shared.denied();
+  await financeStaff.client.fetch(`/staff/billing/statements/${f.statement.id}/cancel`,{reason:"Cancelled packing request"});
+  const replacement=await prepareBillingCheckout(842,f.obligation);
+  await assertBlockedLinkIssue(replacement.statement.id);
+  await custA.client.fetch(replacement.checkoutPath, requestStripe,"POST",409);
+  const approve={decision:"confirm_paid",expected_receipt_version:saved.body.receipt_version,notes:"Verified against original receipt"};
+  await financeStaff.client.fetch(f.verify,approve,"POST",403);
+  await noMfaSuperAdmin.client.fetch(f.verify,approve,"POST",403);
+  const queue=(await superAdmin.client.fetch("/staff/billing/refunds")).body.manual_receipts;
+  const row=queue.find((r:{id:string})=>r.id===f.intent.id);
+  assert.deepEqual([row.statement_state,row.can_verify,row.external_invoice_no,row.receipt_version],
+    ["cancelled",true,f.issue.external_invoice_no,saved.body.receipt_version]);
+  assert(!JSON.stringify(row).includes("provider_data"));
+  const idempotentKey=randomUUID();
+  const results=await Promise.all([1,2].map(()=>superAdmin.client.fetchRaw(f.verify,approve,"POST",idempotentKey)));
+  assert(results.every(r=>r.status===200 && r.body.reconciled_only===true),JSON.stringify(results));
+  const cash=(await pool.query(`SELECT p.confirmed_by_server,p.provider_data->>'verified_received_at' AS received_at,
+    p.manual_state,p.reconciliation_reason, s.state AS statement_state FROM billing_payment_intents p
+    JOIN billing_statements s ON s.id=p.statement_id WHERE p.id=$1`,[f.intent.id])).rows[0];
+  assert.deepEqual([cash.confirmed_by_server,cash.received_at,cash.manual_state,cash.statement_state],
+    [true,proof.received_at,"verified","cancelled"]);
+  assert(cash.reconciliation_reason);
+  assert.equal((await pool.query(`SELECT 1 FROM tickets WHERE details->>'payment_intent_id'=$1`,[f.intent.id])).rowCount,1);
+  assert.equal((await pool.query("SELECT 1 FROM billing_payment_allocations WHERE payment_intent_id=$1",[f.intent.id])).rowCount,0);
+  assert.equal((await pool.query("SELECT state FROM receivable_obligations WHERE id=$1",[f.obligation])).rows[0].state,"open");
+  assert.equal((await pool.query("SELECT count(*)::int n FROM payment_cash_movements WHERE source_kind='billing_payment_intent_id' AND source_id=$1",[f.intent.id])).rows[0].n,1);
+  assert.equal(stripeCallLog.length,gatewayCalls);
+  assert(!JSON.stringify((await custA.client.fetch("/me/billing/unified")).body).includes(proof.external_transaction_id.toUpperCase()));
+});
+
+test("T58-32 QC-AUD-003: discrepancy stays on hold, benefit is released only on independent review of current evidence", async () => {
+  const f=await manualStatement(856);
+  const incomplete={...f.receipt(),received_at:undefined};
+  const missing=(await financeStaff.client.fetch(f.record,incomplete)).body;
+  const verify={decision:"confirm_paid",notes:"Independent receipt verification",expected_receipt_version:missing.receipt_version};
+  await superAdmin.client.fetch(f.verify,verify,"POST",409);
+  const reject={...verify,decision:"reject_receipt",notes:"Payment date unsupported by original payer ledger"};
+  await superAdmin.client.fetch(f.verify,reject);
+  const next={...f.receipt(),received_amount_cents:853};
+  const corrected=(await financeStaff.client.fetch(f.record,next)).body;
+  await superAdmin.client.fetch(f.verify,verify,"POST",409);
+  const second={...verify,expected_receipt_version:corrected.receipt_version};
+  const flagged=(await superAdmin.client.fetch(f.verify,second)).body;
+  assert.equal(flagged.status,"discrepancy_flagged");
+  await assertBlockedLinkIssue(f.statement.id);
+  await superAdmin.client.fetch(f.verify,{...reject,expected_receipt_version:corrected.receipt_version,notes:"Incorrect amount transcribed"});
+  const paid=f.receipt();
+  const version=(await financeStaff.client.fetch(f.record,paid)).body.receipt_version;
+  await superAdmin.client.fetch(f.verify,second,"POST",409);
+  const accepted={...verify,expected_receipt_version:version};
+  await superAdmin.client.fetch(f.verify,accepted);
+  const dbRow=(await pool.query(`SELECT s.state,s.applied_payment_intent_id AS intent,
+      (SELECT count(*)::int FROM billing_payment_allocations WHERE payment_intent_id=$1) AS allocations,
+      (SELECT count(*)::int FROM audit_events WHERE entity_id=$1 AND action='reject_secondary_paypal_receipt') AS rejections
+      FROM billing_statements s WHERE s.id=$2`,[f.intent.id,f.statement.id])).rows[0];
+  assert.deepEqual(dbRow,{state:"paid",intent:f.intent.id,allocations:1,rejections:2});
+  const publicData=JSON.stringify((await custA.client.fetch("/me/billing/unified")).body);
+  for(const hidden of [paid.external_transaction_id.toUpperCase(),reject.notes,version]) assert(!publicData.includes(hidden));
+});
+
+test("T58-33 QC-AUD-003: after cancellation only an issued invoice can receive new evidence; repeats recheck MFA", async () => {
+  const unissued=await manualStatement();
+  const wrong={...unissued.receipt(),external_invoice_no:"INV2-WRONG"};
+  const wrongVersion=(await financeStaff.client.fetch(unissued.record,wrong)).body.receipt_version;
+  await superAdmin.client.fetch(unissued.verify,{decision:"reject_receipt",expected_receipt_version:wrongVersion,
+    notes:"Wrong invoice transcribed"});
+  const original=(await pool.query(`SELECT external_invoice_no,manual_state FROM billing_payment_intents WHERE id=$1`,
+    [unissued.intent.id])).rows[0];
+  assert.deepEqual(original,{external_invoice_no:null,manual_state:"invoice_requested"});
+  const archived=(await pool.query(`SELECT after FROM audit_events WHERE entity_id=$1
+    AND action='reject_secondary_paypal_receipt'`,[unissued.intent.id])).rows[0].after;
+  assert.deepEqual([archived.reason,archived.proof.external_invoice_no,archived.proof.receipt_version],
+    ["Wrong invoice transcribed","INV2-WRONG",wrongVersion]);
+  await financeStaff.client.fetch(`/staff/billing/statements/${unissued.statement.id}/cancel`,{reason:"Not issued"});
+  await financeStaff.client.fetch(unissued.record,wrong,"POST",409);
+  await financeStaff.client.fetch(unissued.record,unissued.issue,"POST",409);
+
+  const f=await manualStatement(882);
+  const recorder=await createStaff(["finance"],"fin-229-receipt");
+  await financeStaff.client.fetch(f.record,f.issue);
+  await financeStaff.client.fetch(f.record,{...f.issue,external_invoice_no:"INV2-REPLACEMENT"},"POST",409);
+  await financeStaff.client.fetch(`/staff/billing/statements/${f.statement.id}/cancel`,{reason:"Stop original shipment"});
+  const proof=f.receipt();
+  await recorder.client.fetch(f.record,{...proof,external_invoice_no:undefined},"POST",409);
+  await recorder.client.fetch(f.record,{...proof,received_at:undefined},"POST",409);
+  await recorder.client.fetch(f.record,{...proof,received_at:new Date(Date.now()+60_000).toISOString()},"POST",422);
+  await recorder.client.fetch(f.record,{...proof,received_at:new Date(Date.parse(f.issue.issued_at)-1).toISOString()},"POST",422);
+  const wrongCurrency={...proof,currency:"CNY"};
+  const first=(await recorder.client.fetch(f.record,wrongCurrency)).body;
+  const approve={decision:"confirm_paid",notes:"Checked against original merchant",expected_receipt_version:first.receipt_version};
+  await financeStaff.client.fetch(f.verify,approve,"POST",403); // issuer, not recorder
+  await recorder.client.fetch(f.verify,approve,"POST",403);
+  const flagged=(await superAdmin.client.fetch(f.verify,approve)).body;
+  assert.equal(flagged.status,"discrepancy_flagged");
+  const held=(await pool.query("SELECT state,confirmed_by_server,manual_state FROM billing_payment_intents WHERE id=$1",
+    [f.intent.id])).rows[0];
+  assert.deepEqual(held,{state:"canceled",confirmed_by_server:false,manual_state:"discrepancy_flagged"});
+  await superAdmin.client.fetch(f.verify,{...approve,decision:"reject_receipt",notes:"Original receipt was in USD"});
+  const key=randomUUID(), current=await recorder.client.fetchRaw(f.record,proof,"POST",key);
+  assert.equal(current.status,200,JSON.stringify(current.body));
+  const retry=await recorder.client.fetch(f.record,{...proof,external_transaction_id:" "+proof.external_transaction_id.toUpperCase()+" "});
+  assert.equal(retry.body.receipt_version,current.body.receipt_version);
+  await recorder.client.fetch(f.record,{...proof,notes:"New evidence"},"POST",409);
+  await financeStaff.client.fetch(f.record,proof,"POST",409);
+  await superAdmin.client.fetch(f.verify,approve,"POST",409);
+  const released={...approve,expected_receipt_version:current.body.receipt_version};
+  const checkKey=randomUUID();
+  const verify=await superAdmin.client.fetchRaw(f.verify,released,"POST",checkKey);
+  assert.equal(verify.status,200,JSON.stringify(verify.body));
+  assert.equal(verify.body.reconciled_only,true);
+  const verifyRetry=await superAdmin.client.fetch(f.verify,released);
+  assert.equal(verifyRetry.body.reconciled_only,true);
+  assert.equal(verifyRetry.body.idempotent,true);
+  await pool.query("UPDATE sessions SET mfa_at=now()-interval '16 minutes' WHERE user_id=ANY($1::uuid[])",
+    [[recorder.userId,superAdmin.userId]]);
+  try {
+    for (const denied of [await recorder.client.fetchRaw(f.record,proof,"POST",key),
+      await superAdmin.client.fetchRaw(f.verify,released,"POST",checkKey)]) {
+      assert.equal(denied.status,403);
+      assert.equal(denied.body.error.code,"STAFF_REAUTH_REQUIRED");
+    }
+  } finally {
+    await pool.query("UPDATE sessions SET mfa_at=now() WHERE user_id=ANY($1::uuid[])",[[recorder.userId,superAdmin.userId]]);
+  }
+  const cash=(await pool.query(`SELECT p.external_invoice_no,p.provider_ref,p.provider,p.recorded_by,p.verified_by,
+    p.provider_data->>'paypal_issued_by' AS issuer,s.state,
+    (SELECT count(*)::int FROM billing_payment_allocations WHERE payment_intent_id=p.id) AS allocations,
+    (SELECT count(*)::int FROM tickets WHERE details->>'payment_intent_id'=p.id::text) AS cases,
+    (SELECT count(*)::int FROM outbox_events WHERE type='billing.statement_paid' AND payload->>'payment_intent_id'=p.id::text) AS releases
+    FROM billing_payment_intents p JOIN billing_statements s ON s.id=p.statement_id WHERE p.id=$1`,[f.intent.id])).rows[0];
+  assert.deepEqual(cash,{external_invoice_no:f.issue.external_invoice_no,provider_ref:proof.external_transaction_id.toUpperCase(),
+    provider:"paypal_manual",recorded_by:recorder.userId,verified_by:superAdmin.userId,issuer:financeStaff.userId,
+    state:"cancelled",allocations:0,cases:1,releases:0});
+});
+
+test("T58-34 QC-AUD-003: natural expiry respects the original payment instant, forced closure never releases", async () => {
+  const { expireDueSecondaryStatements }=await import("../packages/core/unified-receivables");
+  for (const mode of ["ontime","late","forced"] as const) {
+    const f=await manualStatement(895);
+    await financeStaff.client.fetch(f.record,f.issue);
+    const proof={...f.receipt(),received_at:f.issue.issued_at};
+    if(mode==="forced") {
+      await financeStaff.client.fetch(`/staff/billing/statements/${f.statement.id}/cancel`,
+        {reason:"Withdraw before deadline",state:"expired"});
+    } else {
+      await pool.query(`UPDATE billing_statements SET expires_at=clock_timestamp() WHERE id=$1`,[f.statement.id]);
+      assert(await transaction(expireDueSecondaryStatements));
+    }
+    const receipt=mode==="ontime"?proof:f.receipt();
+    const saved=(await financeStaff.client.fetch(f.record,receipt)).body;
+    const decision={decision:"confirm_paid",expected_receipt_version:saved.receipt_version,notes:"Independent time review"};
+    const result=(await superAdmin.client.fetch(f.verify,decision)).body;
+    assert.equal(result.reconciled_only,mode!=="ontime",mode);
+    const state=(await pool.query("SELECT state FROM receivable_obligations WHERE id=$1",[f.obligation])).rows[0].state;
+    assert.equal(state,mode==="ontime"?"paid":"open",mode);
+  }
+});
+
+
+test("T58-35 QC-AUD-003: bind original payee, not payer org, Stripe merchant or later PayPal primary", async () => {
+  const addPayee=async (account:string) => (await superAdmin.client.fetch("/staff/admin/merchant-instances",{
+    instance_code:"pp-w58-"+randomUUID(),provider:"paypal_manual",environment:"sandbox",legal_entity_id:leBId,
+    external_account_id:account,supported_currencies:["USD"],settlement_account_masked:"Isolated ****5800",
+    status:"accepting_new",is_primary_for_new_orders:true,
+  },"POST",201)).body;
+  const tx="PP-"+randomUUID();
+  const first=await addPayee("QA-W58-MANUAL-A"), a=await manualStatement();
+  const ar=(await financeStaff.client.fetch(a.record,a.receipt(tx))).body;
+  await addPayee("qa-w58-manual-a");
+  const alias=await manualStatement(825,custB);
+  await financeStaff.client.fetch(alias.record,alias.receipt(tx),"POST",409);
+  const second=await addPayee("QA-W58-MANUAL-B"), b=await manualStatement(825,custB);
+  const br=(await financeStaff.client.fetch(b.record,b.receipt(tx))).body;
+  for (const [f,r,payee] of [[a,ar,first],[b,br,second]] as const) {
+    const data=(await pool.query(`SELECT p.provider_data->>'paypal_merchant_id' AS payee,
+      p.environment,p.merchant_instance_id FROM billing_payment_intents p WHERE p.id=$1`,[f.intent.id])).rows[0];
+    assert.deepEqual(data,{payee:payee.id,environment:"sandbox",merchant_instance_id:merchantBId});
+    const result=(await superAdmin.client.fetch(f.verify,{decision:"confirm_paid",expected_receipt_version:r.receipt_version,
+      notes:"Reviewed original PayPal account"})).body;
+    assert.equal(result.allocated_cents,825);
+  }
+});
+
+test("T58-36 QC-AUD-003: finance can reach older manual invoices without exposing internal processor data", async () => {
+  const entries=[];
+  for(let n=0;n<26;n++)entries.push((await manualStatement(830+n)).intent.id);
+  await receiverStaff.client.fetch("/staff/billing/refunds?manual_page=2",undefined,"GET",403);
+  await superAdmin.client.fetch("/staff/billing/refunds?manual_page=0",undefined,"GET",422);
+  const ids:string[]=[];
+  for(let page=1;page<=10;page++) {
+    const result=(await financeStaff.client.fetch("/staff/billing/refunds?manual_page="+page)).body;
+    assert.equal(result.manual_page,page);
+    assert(result.manual_receipts.length<=25);
+    if(page===1)assert.equal(result.manual_has_more,true);
+    for(const row of result.manual_receipts) {
+      assert(!("provider_data" in row));
+      assert(!("provider_ref" in row));
+      ids.push(row.id);
+    }
+    if(!result.manual_has_more)break;
+  }
+  assert(entries.every(id=>ids.includes(id)));
+  assert.equal(new Set(ids).size,ids.length);
+});
+
+test("T58-37 QC-AUD-003: a provider toggle alone cannot collect against an unidentified live payee", async () => {
+  const { initiateSecondaryStatementCheckout }=await import("../packages/core/unified-receivables");
+  const f=await prepareBillingCheckout(923);
+  const initialCalls=stripeCallLog.length;
+  const providerState=async()=> (await pool.query(`SELECT enabled,lifecycle_state,environment
+    FROM integration_providers WHERE provider_key='paypal_manual'`)).rows[0];
+  const original=await providerState();
+  assert.equal(original.environment,"sandbox");
+  for(const enabled of [false,true]) {
+    // Test the guard in an always-rolled-back transaction. No live merchant,
+    // credentials, provider dispatch, or exposure to other connections.
+    await assert.rejects(transaction(async db=>{
+      await db.query(`UPDATE integration_providers SET environment='live',enabled=$1,
+        lifecycle_state=CASE WHEN $1 THEN 'enabled' ELSE 'disabled' END WHERE provider_key='paypal_manual'`,[enabled]);
+      await initiateSecondaryStatementCheckout(db,{id:custA.userId,kind:"customer",org:custA.orgId,roles:[]},
+        f.statement.id,{provider:"paypal_manual"},randomUUID());
+      assert.fail("Checkout must stop before creating a manual intent");
+    }),{code:enabled?"ORIGINAL_MERCHANT_UNAVAILABLE":"CHANNEL_DISABLED",status:409});
+    assert.deepEqual(await providerState(),original);
+    assert.deepEqual(await statementIntents(f.statement.id),[]);
+    assert.equal(stripeCallLog.length,initialCalls);
+  }
+});
+
+test("T58-38 QC-AUD-003: legacy canceled receipt stays reserved through rejection and historical review", async () => {
+  const f=await manualStatement(931);
+  const proof=f.receipt();
+  await financeStaff.client.fetch(f.record,{...proof,received_at:undefined});
+  // Recreate the pre-version metadata format only; no success or money rows are seeded.
+  await pool.query(`UPDATE billing_payment_intents SET provider_data=provider_data-
+    ARRAY['receipt_version','paypal_received_currency','paypal_merchant_id'] WHERE id=$1`,[f.intent.id]);
+  await financeStaff.client.fetch(`/staff/billing/statements/${f.statement.id}/cancel`,{reason:"Legacy invoice withdrawn"});
+  const replay=await prepareBillingCheckout(931,f.obligation);
+  const verify={decision:"confirm_paid",notes:"Review original bank record",expected_receipt_version:f.intent.id};
+  await superAdmin.client.fetch(f.verify,verify,"POST",409);
+  const rejected=(await superAdmin.client.fetch(f.verify,{...verify,decision:"reject_receipt",notes:"Missing payment date"})).body;
+  assert.equal(rejected.status,"historical_review");
+  assert.notEqual(rejected.receipt_version,f.intent.id);
+  const lookup=async(client:Client)=>(await client.fetch("/staff/billing/refunds")).body.manual_receipts
+    .find((r:{id:string})=>r.id===f.intent.id);
+  const row=await lookup(financeStaff.client);
+  assert.deepEqual([row.manual_state,row.statement_state,row.can_issue,row.can_record,row.can_verify,
+    row.reconciliation_only,row.receipt_version,row.external_transaction_id,row.issued_at],
+    ["historical_review","cancelled",false,true,false,true,rejected.receipt_version,proof.external_transaction_id.toUpperCase(),null]);
+  assert.equal((await lookup(superAdmin.client)).can_record,false);
+  await assertBlockedLinkIssue(replay.statement.id);
+  const other=await manualStatement(931,custB);
+  await financeStaff.client.fetch(other.record,other.receipt(proof.external_transaction_id),"POST",409);
+  const correction={...proof,expected_receipt_version:rejected.receipt_version,notes:"Dated original transaction located"};
+  await superAdmin.client.fetch(f.record,correction,"POST",403);
+  await financeStaff.client.fetch(f.record,{...correction,expected_receipt_version:f.intent.id},"POST",409);
+  await financeStaff.client.fetch(f.record,{...correction,external_transaction_id:"PP-DIFFERENT"},"POST",409);
+  await financeStaff.client.fetch(f.record,{...correction,received_at:undefined},"POST",409);
+  await financeStaff.client.fetch(f.record,f.issue,"POST",409);
+  await superAdmin.client.fetch(f.verify,{...verify,expected_receipt_version:rejected.receipt_version},"POST",409);
+  assert.equal((await lookup(financeStaff.client)).receipt_version,rejected.receipt_version);
+  const corrector=await createStaff(["finance"],"historical-proof");
+  const current=(await corrector.client.fetch(f.record,correction)).body;
+  assert.notEqual(current.receipt_version,rejected.receipt_version);
+  const approve={...verify,expected_receipt_version:current.receipt_version};
+  await financeStaff.client.fetch(f.verify,approve,"POST",403); // original recorder
+  await corrector.client.fetch(f.verify,approve,"POST",403);
+  await superAdmin.client.fetch(f.verify,verify,"POST",409);
+  for(let i=0;i<2;i++)assert.equal((await superAdmin.client.fetch(f.verify,approve)).body.reconciled_only,true);
+  const fact=(await pool.query(`SELECT p.reconciliation_reason, p.confirmed_by_server, s.state, p.provider_data ? 'paypal_issued_by' AS fabricated,
+      (SELECT count(*)::int FROM billing_payment_allocations WHERE payment_intent_id=p.id) AS allocations,
+      (SELECT count(*)::int FROM tickets WHERE details->>'payment_intent_id'=p.id::text) AS cases,
+      (SELECT count(*)::int FROM audit_events WHERE entity_id=p.id AND action='reject_secondary_paypal_receipt'
+        AND after->>'historical_review_version'=$2) AS archived
+    FROM billing_payment_intents p JOIN billing_statements s ON s.id=p.statement_id WHERE p.id=$1`,
+    [f.intent.id,rejected.receipt_version])).rows[0];
+  assert.deepEqual(fact,{reconciliation_reason:"historical_manual_receipt",confirmed_by_server:true,state:"cancelled",
+    fabricated:false,allocations:0,cases:1,archived:1});
+  await assertBlockedLinkIssue(replay.statement.id);
+});
+
+test("T58-39 QC-AUD-003: prior cross-ledger collisions block verification in either direction, not rejection", async () => {
+  for(const accepted of ["secondary","primary"] as const) {
+    const f=await manualStatement();
+    const primary=await primaryManualCharge();
+    const pid=primary.split("/")[4];
+    const verifyPrimary=primary.replace("/record-receipt","/verify");
+    const tx="PP-OLD-"+randomUUID();
+    const primaryProof={external_transaction_id:tx,received_amount_cents:825,received_at:new Date().toISOString()};
+    const secProof=f.receipt();
+    const recorded=(await financeStaff.client.fetch(f.record,secProof)).body;
+    await financeStaff.client.fetch(primary,primaryProof);
+    const verifySecondary={decision:"confirm_paid",notes:"Original ledger review",expected_receipt_version:recorded.receipt_version};
+    if (accepted==="secondary") {
+      await superAdmin.client.fetch(f.verify,verifySecondary);
+      // Synthetic pending row: old code checked only its own table.
+      await pool.query("UPDATE payments SET external_transaction_id=$2 WHERE id=$1",[pid,secProof.external_transaction_id]);
+      const blocked=await superAdmin.client.fetch(verifyPrimary,{decision:"approve"},"POST",409);
+      assert.equal(blocked.body.error.code,"DUPLICATE_EXTERNAL_TRANSACTION");
+      await superAdmin.client.fetch(verifyPrimary,{decision:"reject",note:"Historical duplicate"});
+      assert.equal((await pool.query("SELECT 1 FROM payment_events WHERE event_id=$1",["verify:"+pid])).rowCount,0);
+      assert.equal((await pool.query("SELECT 1 FROM payment_settlements WHERE payment_id=$1",[pid])).rowCount,0);
+    } else {
+      await superAdmin.client.fetch(verifyPrimary,{decision:"approve"});
+      await pool.query("UPDATE billing_payment_intents SET external_transaction_id=$2 WHERE id=$1",[f.intent.id,tx]);
+      const blocked=await superAdmin.client.fetch(f.verify,verifySecondary,"POST",409);
+      assert.equal(blocked.body.error.code,"DUPLICATE_EXTERNAL_TRANSACTION");
+      await superAdmin.client.fetch(f.verify,{...verifySecondary,decision:"reject_receipt",notes:"Historical duplicate"});
+      assert.equal((await pool.query("SELECT 1 FROM billing_payment_allocations WHERE payment_intent_id=$1",[f.intent.id])).rowCount,0);
     }
   }
 });
