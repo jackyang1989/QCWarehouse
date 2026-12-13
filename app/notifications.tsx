@@ -472,361 +472,430 @@ export function WorkspaceNotificationBell({
   );
 }
 
-export function StaffNotificationInbox({
-  actor,
-  area,
-}: {
-  actor: Actor;
-  area: "warehouse" | "admin";
-}) {
-  const stamp = useWorkspaceStamp();
-  const [unreadOnly, setUnreadOnly] = useState(false);
-  const [category, setCategory] = useState("all");
-  const [selected, setSelected] = useState<Row | null>(null);
-  const [historyFilterChannel, setHistoryFilterChannel] = useState("all");
-  const [commDetail, setCommDetail] = useState<Row | null>(null);
+// Translate only interface text and known protocol values. A notification is a historical
+// snapshot: its subject, body, identifiers and provider responses must not be rewritten.
+type StaffCopy = readonly [en: string, zh: string];
+const staffTerms: Record<string, StaffCopy> = {
+  orders: ["Orders & inspections", "订单与质检"], reports: ["Reports", "报告"],
+  parcels: ["Parcels & tracking", "包裹与物流"], billing: ["Billing & quotes", "账单与报价"],
+  support: ["Support cases", "客服工单"], system: ["System & governance", "系统与主体治理"],
+  whatsapp: ["WhatsApp", "WhatsApp"], auto_event: ["Automatic event", "自动事件"],
+  manual_targeted: ["Targeted message", "定向消息"], group_targeted: ["Group message", "分组消息"],
+  security_alert: ["Security alert", "安全提醒"], announcement: ["Announcement", "公告"],
+  correction: ["Correction", "更正通知"], template_snapshot: ["Template snapshot", "模板快照"],
+  explicit_snapshot: ["Message snapshot", "内容快照"], legacy_unknown: ["Legacy source unknown", "历史来源未知"],
+  all_staff: ["All staff", "全体员工"], all_customers: ["All customers", "全体客户"],
+  explicit_users: ["Selected users", "指定用户"], customer_group: ["Customer group", "客户分组"],
+  staff_role_warehouse: ["Staff by role or warehouse", "指定岗位或仓库的员工"],
+  draft: ["Draft", "草稿"], scheduled: ["Scheduled", "已定时"], sending: ["Sending", "发送中"],
+  published: ["Published", "已发布"], delivering: ["In progress", "投递中"], completed: ["Completed", "已完成"],
+  partial_failure: ["Partially failed", "部分失败"], failed: ["Failed", "失败"], cancelled: ["Cancelled", "已取消"],
+  suppressed: ["Suppressed", "已抑制"], retired: ["Retired", "已停用"], unknown: ["Unknown", "未知"],
+  queued: ["Queued", "排队中"], submitted: ["Submitted", "已提交"], delivered: ["Delivered", "已送达"],
+  read: ["Read", "已读"], deferred: ["Deferred", "已延后"], bounced: ["Bounced", "退信"], complained: ["Complaint", "已投诉"],
+  sandbox: ["Sandbox", "沙盒"], live: ["Live", "正式环境"], verified: ["Verified", "已核验"],
+  unconfigured: ["Not configured", "未配置"], pending_verification: ["Verification pending", "待核验"],
+  suspended: ["Suspended", "已暂停"], APPROVED: ["Approved", "已批准"], PENDING: ["Pending", "待批准"],
+  REJECTED: ["Rejected", "已拒绝"], PAUSED: ["Paused", "已暂停"], DISABLED: ["Disabled", "已停用"],
+  UTILITY: ["Utility", "事务"], AUTHENTICATION: ["Authentication", "身份验证"], MARKETING: ["Marketing", "营销"],
+};
 
+function staffTerm(locale: EnabledLocale, value: unknown) {
+  if (value == null || value === "") return locale === "zh-CN" ? "未知" : "Unknown";
+  const code = String(value);
+  if (code === "security") return t(locale, "inbox.securityCategory");
+  if (code === "announcements") return t(locale, "inbox.announcementsCategory");
+  if (code === "in_app") return t(locale, "inbox.channelInApp");
+  if (code === "email") return t(locale, "inbox.channelEmail");
+  return Object.hasOwn(staffTerms, code) ? staffTerms[code][locale === "zh-CN" ? 1 : 0] : code;
+}
+
+function useStaffWords() {
+  const { locale } = useLocale();
+  const copy = (en: string, zh: string) => locale === "zh-CN" ? zh : en;
+  const term = (value: unknown) => staffTerm(locale, value);
+  const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? String(value) : term(null);
+  return { locale, copy, term, count };
+}
+
+function StaffReadout({ load, valid, children }: {
+  load: ReturnType<typeof useLoad>;
+  valid: (row: Row) => boolean;
+  children: (row: Row) => import("react").ReactNode;
+}) {
+  const { locale, copy } = useStaffWords();
+  if (load.refreshing) return <p role="status">{copy("Loading…", "正在加载…")}</p>;
+  if (load.error || !load.data || !valid(load.data)) {
+    return <>
+      <ErrorBlock error={load.denied
+        ? copy("This record is unavailable or outside your access scope.", "记录不可用或不在您的权限范围内。")
+        : copy("Could not load these records. Check your connection and try again.", "暂时无法加载记录，请检查连接后重试。")} />
+      <button type="button" className="button sm" onClick={load.reload}>{t(locale, "workspace.retry")}</button>
+    </>;
+  }
+  return children(load.data);
+}
+
+// Keep feedback in both languages so changing the UI language never resubmits a command.
+function useStaffFeedback() {
+  const { copy } = useStaffWords();
+  const [result, setResult] = useState<{ error: boolean; message: StaffCopy } | null>(null);
+  async function run(action: () => Promise<StaffCopy>) {
+    setResult(null);
+    try {
+      setResult({ error: false, message: await action() });
+    } catch (error) {
+      const code = error instanceof Error && "code" in error ? error.code : null;
+      const explain = (locale: EnabledLocale) => {
+        if (code === "NETWORK_ERROR") return locale === "zh-CN"
+          ? "连接中断，操作结果尚未确认。请先刷新核对，避免重复提交。"
+          : "Connection lost. Refresh and check the result before submitting again.";
+        if (code === "INVALID_STATE") return locale === "zh-CN"
+          ? "当前状态不允许此操作，请刷新后核对。" : "This action is unavailable in the current state. Refresh to check.";
+        const key = "error." + code;
+        const message = t(locale, key);
+        return message !== key ? message : t(locale, "error.SERVER_ERROR");
+      };
+      setResult({ error: true, message: [explain("en-US"), explain("zh-CN")] });
+    }
+  }
+  const feedback = result && (result.error ? <ErrorBlock error={copy(...result.message)} />
+    : <p className="notice" role="status">{copy(...result.message)}</p>);
+  return { run, feedback };
+}
+
+const staffSnapshotStyle = { fontSize: "0.8rem", whiteSpace: "pre-wrap", overflowWrap: "anywhere" } as const;
+const snapshotLanguage = (row: Row) => row.locale === "zh-CN" || row.locale === "en-US" ? row.locale : undefined;
+
+export function StaffNotificationInbox({ actor, area }: { actor: Actor; area: "warehouse" | "admin" }) {
+  const { locale, copy } = useStaffWords();
+  const warehouse = area === "warehouse";
   const isSuperAdmin = actor.roles.includes("super_admin");
   const canReadScopedHistory = isSuperAdmin || actor.roles.includes("support");
-
-  const params = new URLSearchParams();
-  if (unreadOnly) params.set("unread", "1");
-  if (category !== "all") params.set("category", category);
-  const { data, error, reload } = useLoad("/staff/me/notifications" + (params.size ? "?" + params : ""));
-  const historyUrl = canReadScopedHistory ? `/staff/admin/communications/history?channel=${historyFilterChannel}` : null;
-  const historyLoad = useLoad(historyUrl);
-  const overviewLoad = useLoad(canReadScopedHistory && area === "admin" ? "/staff/admin/notifications/overview" : null);
-  const rulesLoad = useLoad(canReadScopedHistory && area === "admin" ? "/staff/admin/notifications/rules" : null);
-  const campaignsLoad = useLoad(canReadScopedHistory && area === "admin" ? "/staff/admin/notifications/campaigns" : null);
-  const waCfgLoad = useLoad(isSuperAdmin && area === "admin" ? "/staff/admin/whatsapp/config" : null);
-  const [centerNotice, setCenterNotice] = useState("");
-
-  const rows = (data?.notifications ?? []) as Row[];
-  const homeHref = area === "warehouse" ? "/wh" : "/admin";
-
   return (
     <>
       <div className="page-head">
-        <Link href={homeHref}>← {area === "warehouse" ? "仓库总览" : "运营总览"}</Link>
-        <h1>{area === "warehouse" ? "仓库个人收件箱" : "员工收件箱与通信中心"}</h1>
-        <p className="muted">
-          按实际员工账号、角色、工单/任务与管理员安全事件精准投递；已读状态仅记录当前本人读取，不关闭未完成业务待办。
-        </p>
+        <Link href={warehouse ? "/wh" : "/admin"}>← {warehouse
+          ? copy("Warehouse overview", "仓库总览") : copy("Operations overview", "运营总览")}</Link>
+        <h1>{warehouse ? copy("Warehouse inbox", "仓库个人收件箱") : copy("Staff inbox & notification center", "员工收件箱与通知中心")}</h1>
+        <p className="muted">{copy(
+          "Your inbox reflects your account, roles, assigned tasks, support cases and security events.",
+          "通知按员工账号、角色、分配的任务、客服工单和安全事件投递。"
+        )} {t(locale, "bell.todoNotice")}</p>
       </div>
-
-      <Panel title={`个人收件箱 (${Number(data?.unread_count ?? 0)} 条未读)`}>
-        <div className="actions" style={{ flexWrap: "wrap" }}>
-          <button type="button" className={"button sm" + (!unreadOnly ? " primary" : "")} onClick={() => setUnreadOnly(false)}>
-            全部
-          </button>
-          <button type="button" className={"button sm" + (unreadOnly ? " primary" : "")} onClick={() => setUnreadOnly(true)}>
-            仅未读
-          </button>
-          <select value={category} onChange={(e) => setCategory(e.target.value)} aria-label="消息类别">
-            <option value="all">全部类别</option>
-            <option value="security">安全与权限</option>
-            <option value="support">客服工单</option>
-            <option value="orders">订单与质检</option>
-            <option value="system">系统与主体治理</option>
-            <option value="announcements">公告</option>
-          </select>
-          {(data?.unread_count ?? 0) > 0 && (
-            <Action
-              sm
-              primary
-              run={async () => {
-                await request("/staff/me/notifications/read-all", "POST", {});
-                reload();
-              }}
-            >
-              全部标为已读
-            </Action>
-          )}
-          <button type="button" className="button sm" onClick={reload}>
-            刷新
-          </button>
-        </div>
-
-        {error && <ErrorBlock error={error} />}
-        {!data && !error && <p role="status">加载个人通知…</p>}
-        {data && rows.length === 0 && <Empty>暂无通知消息。</Empty>}
-        {data && rows.length > 0 && (
-          <Table
-            headers={["标题 / 事件", "类别", "时间", "已读", "操作"]}
-            rows={rows.map((n) => [
-              <span className="cell-stack" key={String(n.id)}>
-                <strong style={{ fontWeight: n.read_at ? 500 : 750 }}>
-                  {n.is_test ? <Tag tone="yellow">[TEST]</Tag> : null}{" "}
-                  {String(n.title ?? n.title_snapshot ?? noticeTitles[n.template] ?? n.template)}
-                </strong>
-                {n.body_snapshot && <small className="muted">{String(n.body_snapshot)}</small>}
-              </span>,
-              <Tag tone="blue">{String(n.category ?? "system")}</Tag>,
-              stamp(n.created_at),
-              n.read_at ? "已读" : "未读",
-              <div className="actions">
-                <button
-                  type="button"
-                  className="button sm"
-                  onClick={async () => {
-                    const res = await request(`/staff/me/notifications/${n.id}`);
-                    setSelected(res as Row);
-                  }}
-                >
-                  详情
-                </button>
-                {n.action_path && <Link href={String(n.action_path)}>跳转对象</Link>}
-                {!n.read_at && (
-                  <Action
-                    sm
-                    run={async () => {
-                      await request(`/staff/me/notifications/${n.id}/read`, "POST", {});
-                      reload();
-                    }}
-                  >
-                    已读
-                  </Action>
-                )}
-              </div>,
-            ])}
-          />
-        )}
-      </Panel>
-
-      {selected && (
-        <Panel title={`消息详情 · ${String(selected.template)}`}>
-          <p>{String(selected.body_snapshot ?? "")}</p>
-          <pre style={{ fontSize: "0.8rem" }}>{JSON.stringify(selected.payload ?? {}, null, 2)}</pre>
-          <button type="button" className="button sm" onClick={() => setSelected(null)}>
-            关闭
-          </button>
-        </Panel>
-      )}
-
-      {canReadScopedHistory && area === "admin" && (
-        <Panel title="运营通信主记录与多渠道投递台账（范围受控）">
-          <div className="actions" style={{ marginBottom: 8 }}>
-            <select value={historyFilterChannel} onChange={(e) => setHistoryFilterChannel(e.target.value)} aria-label="渠道筛选">
-              <option value="all">全部渠道</option>
-              <option value="in_app">站内 (in_app)</option>
-              <option value="email">邮件 (email)</option>
-              <option value="whatsapp">WhatsApp (whatsapp)</option>
-            </select>
-            {isSuperAdmin && (
-              <Action
-                sm
-                run={async () => {
-                  await request("/staff/admin/communications/reconcile-legacy", "POST", {});
-                  historyLoad.reload();
-                }}
-              >
-                对账同步存量通知
-              </Action>
-            )}
-          </div>
-          {historyLoad.data && (
-            <>
-              <p className="muted small">
-                主记录：{String(historyLoad.data.summary?.master_count ?? 0)} · 接收人次：
-                {String(historyLoad.data.summary?.recipient_count ?? 0)} · 渠道投递：
-                {String(historyLoad.data.summary?.channel_delivery_count ?? 0)} · 尝试数：
-                {String(historyLoad.data.summary?.attempt_count ?? 0)}（失败{" "}
-                {String(historyLoad.data.summary?.failed_channel_count ?? 0)}，未知/延后{" "}
-                {String(historyLoad.data.summary?.unknown_channel_count ?? 0)}）
-              </p>
-              <Table
-                headers={["事件 / 来源", "对象", "语言", "状态", "渠道明细", ""]}
-                rows={((historyLoad.data.rows ?? []) as Row[]).map((m) => [
-                  <span className="cell-stack" key={String(m.id)}>
-                    <strong>{String(m.event_type)}</strong>
-                    <small className="muted">
-                      {String(m.source_kind)} · {String(m.content_origin)}
-                    </small>
-                  </span>,
-                  <span className="code">{`${String(m.entity_type)}:${String(m.entity_id ?? "-")}`}</span>,
-                  String(m.locale),
-                  <Tag tone={channelTone(String(m.status))}>{String(m.status)}</Tag>,
-                  <small>
-                    接收 {String(m.recipient_count)} · 投递 {String(m.channel_delivery_count)} · 尝试 {String(m.attempt_count)}
-                  </small>,
-                  <button
-                    type="button"
-                    className="button sm"
-                    onClick={async () => {
-                      const d = await request(`/staff/admin/communications/${m.id}`);
-                      setCommDetail(d as Row);
-                    }}
-                  >
-                    追溯详情
-                  </button>,
-                ])}
-              />
-            </>
-          )}
-        </Panel>
-      )}
-
-      {commDetail && (
-        <Panel title={`通信追溯详情 · ${String(commDetail.master?.event_type ?? "")}`}>
-          <p className="muted small">
-            Dedupe: <code className="code">{String(commDetail.master?.dedupe_key ?? "")}</code> · Status:{" "}
-            <strong>{String(commDetail.master?.status ?? "")}</strong>
-          </p>
-          {area === "admin" && canReadScopedHistory && (
-            <div className="actions" style={{ marginBottom: 8 }}>
-              <Action
-                sm
-                run={async () => {
-                  await request(`/staff/admin/notifications/${commDetail.master.id}/retract`, "POST", {
-                    reason: "Admin retracted in-app visibility via notification center.",
-                  });
-                  setCenterNotice("已撤回该通知的站内可见性，审计与投递快照保留。");
-                  historyLoad.reload();
-                  overviewLoad.reload();
-                }}
-              >
-                撤回站内展示
-              </Action>
-            </div>
-          )}
-          <pre style={{ fontSize: "0.8rem" }}>{JSON.stringify(commDetail.deliveries ?? [], null, 2)}</pre>
-          <button type="button" className="button sm" onClick={() => setCommDetail(null)}>
-            关闭追溯
-          </button>
-        </Panel>
-      )}
-
-      {canReadScopedHistory && area === "admin" && (
-        <>
-          {centerNotice && <p className="notice" role="status">{centerNotice}</p>}
-
-          <Panel title="运营通知中心总览与渠道成本口径" subtitle="严格区分逻辑通知数、接收人次、渠道投递数与尝试次数；未知费用明确标为 unknown，绝不伪造零元。">
-            {overviewLoad.data && (
-              <div className="metric-strip">
-                <div className="metric">
-                  <span>逻辑通知 / 接收人次</span>
-                  <strong>{overviewLoad.data.summary?.logical_notifications ?? 0} / {overviewLoad.data.summary?.total_recipients ?? 0}</strong>
-                  <small>站内及多渠道独立投递总数：{overviewLoad.data.summary?.total_channel_deliveries ?? 0}</small>
-                </div>
-                <div className="metric">
-                  <span>累计投递尝试 / 退信失败</span>
-                  <strong>{overviewLoad.data.summary?.total_attempts ?? 0} / {overviewLoad.data.summary?.failed_backlog ?? 0}</strong>
-                  <small>已抑制(suppressed)：{overviewLoad.data.summary?.suppressed_count ?? 0} · 未知状态：{overviewLoad.data.summary?.unknown_count ?? 0}</small>
-                </div>
-                <div className="metric">
-                  <span>WhatsApp Cloud API 状态</span>
-                  <strong>{overviewLoad.data.whatsapp_health?.enabled ? "已启用" : "未启用 / 受控关闭"}</strong>
-                  <small>认证：{overviewLoad.data.whatsapp_health?.verification_status ?? "unconfigured"} ({overviewLoad.data.whatsapp_health?.environment ?? "sandbox"})</small>
-                </div>
-              </div>
-            )}
-          </Panel>
-
-          <Panel title="定向发送、群组与公告草稿 / 定时批次" subtitle="支持指定用户、客户群或员工公告；逐收件人隔离生成投递，严禁跨客户泄漏名单。">
-            <Form
-              label="新建定向 / 公告通知草稿"
-              run={async (f) => {
-                const res = await request("/staff/admin/notifications/campaigns", "POST", {
-                  source_kind: text(f, "source_kind") || "announcement",
-                  audience_mode: text(f, "audience_mode") || "all_staff",
-                  channels: ["in_app"],
-                  category: text(f, "category") || "announcements",
-                  subject_en: text(f, "subject_en"),
-                  subject_zh: text(f, "subject_zh"),
-                  body_en: text(f, "body_en"),
-                  body_zh: text(f, "body_zh"),
-                });
-                setCenterNotice(`已创建草稿 ${res.campaign.campaign_code}（预览受众 ${res.preview.eligible_count} 人）。`);
-                campaignsLoad.reload();
-              }}
-            >
-              <Field label="来源类型 (manual_targeted / group_targeted / announcement)" name="source_kind" value="announcement" />
-              <Field label="受众范围 (all_staff / all_customers / customer_group)" name="audience_mode" value="all_staff" />
-              <Field label="分类 (announcements / system / support)" name="category" value="announcements" />
-              <Field label="英文标题" name="subject_en" />
-              <Field label="中文标题" name="subject_zh" />
-              <Field label="英文正文" name="body_en" />
-              <Field label="中文正文" name="body_zh" />
-            </Form>
-            <Table
-              headers={["批次编号", "受众 / 渠道", "状态", "预览 / 实发 / 跳过", "操作"]}
-              rows={((campaignsLoad.data?.campaigns ?? []) as Row[]).map((cmp) => [
-                <span className="code" key={cmp.id}>{cmp.campaign_code}</span>,
-                `${cmp.audience_mode} · ${(cmp.channels ?? []).join(",")}`,
-                <Tag key="st" tone={cmp.status === "completed" ? "green" : cmp.status === "cancelled" ? "gray" : "yellow"}>{cmp.status}</Tag>,
-                `${cmp.preview_recipient_count} / ${cmp.actual_sent_count} / ${cmp.skipped_count}`,
-                <div className="actions" key="acts">
-                  {cmp.status === "draft" && (
-                    <Action
-                      sm
-                      primary
-                      run={async () => {
-                        await request(`/staff/admin/notifications/campaigns/${cmp.id}/publish`, "POST", {});
-                        setCenterNotice(`批次 ${cmp.campaign_code} 已正式执行发送。`);
-                        campaignsLoad.reload();
-                        historyLoad.reload();
-                        overviewLoad.reload();
-                      }}
-                    >
-                      正式发布
-                    </Action>
-                  )}
-                  {["draft", "scheduled"].includes(cmp.status) && (
-                    <Action
-                      sm
-                      run={async () => {
-                        await request(`/staff/admin/notifications/campaigns/${cmp.id}/cancel`, "POST", {});
-                        setCenterNotice(`批次 ${cmp.campaign_code} 已取消。`);
-                        campaignsLoad.reload();
-                      }}
-                    >
-                      取消
-                    </Action>
-                  )}
-                </div>,
-              ])}
-            />
-          </Panel>
-
-          <Panel title="事件触发规则与必达交易保护" subtitle="必达安全与交易通知受 DB/服务双约束禁止全局停用，规则变更遵循草稿-独立审批（SoD+MFA）发布。">
-            <Table
-              headers={["规则编号", "事件", "版本 / 状态", "必达", "渠道"]}
-              rows={((rulesLoad.data?.rules ?? []) as Row[]).map((r) => [
-                <span className="code" key={r.id}>{r.rule_code}</span>,
-                r.event_type,
-                `v${r.version} · ${r.status}`,
-                r.is_mandatory_transactional ? <Tag key="m" tone="red">必达不可关</Tag> : <Tag key="o" tone="gray">可配置</Tag>,
-                (r.channels ?? []).join(", "),
-              ])}
-            />
-          </Panel>
-
-          {isSuperAdmin && waCfgLoad.data?.config && (
-            <Panel title="Meta WhatsApp Cloud API 渠道适配与模板核验"
-              badge={<Link className="button sm" href="/admin/integrations/whatsapp">管理渠道与投递回执</Link>}
-              subtitle="未完成商业账户/号码认证与加密令牌配置时通道保持关闭，禁止伪造启用状态。">
-              <div className="actions" style={{ marginBottom: 8 }}>
-                <Tag tone={waCfgLoad.data.config.enabled ? "green" : "yellow"}>
-                  启用：{String(waCfgLoad.data.config.enabled)}
-                </Tag>
-                <Tag tone="blue">环境：{waCfgLoad.data.config.environment}</Tag>
-                <Tag tone="blue">认证：{waCfgLoad.data.config.verification_status}</Tag>
-                <Tag tone="gray">API：{waCfgLoad.data.config.api_version}</Tag>
-              </div>
-              <Table
-                headers={["Meta 模板名", "语言", "分类", "Meta 审批状态"]}
-                rows={((waCfgLoad.data.templates ?? []) as Row[]).map((tpl) => [
-                  <span className="code" key={tpl.id}>{tpl.template_name}</span>,
-                  tpl.locale,
-                  tpl.category,
-                  <Tag key="ms" tone={tpl.meta_status === "APPROVED" ? "green" : "red"}>{tpl.meta_status}</Tag>,
-                ])}
-                empty="尚未同步 Meta WhatsApp 批准模板。"
-              />
-            </Panel>
-          )}
-        </>
-      )}
+      <StaffPersonalInbox key={actor.id} />
+      {!warehouse && canReadScopedHistory && <StaffCommunicationCenter key={actor.id + ":" + isSuperAdmin} isSuperAdmin={isSuperAdmin} />}
     </>
   );
+}
+
+function StaffPersonalInbox() {
+  const { locale, copy, term } = useStaffWords();
+  const stamp = useWorkspaceStamp();
+  const [unreadOnly, setUnreadOnly] = useState(false);
+  const [category, setCategory] = useState("all");
+  const [selectedId, select] = useState<string | null>(null);
+  const params = new URLSearchParams();
+  if (unreadOnly) params.set("unread", "1");
+  if (category !== "all") params.set("category", category);
+  const inbox = useLoad("/staff/me/notifications" + (params.size ? "?" + params : ""));
+  const read = useStaffFeedback();
+  const valid = (data: Row) => Array.isArray(data.notifications) && Number.isSafeInteger(data.unread_count) && data.unread_count >= 0;
+  const unread = !inbox.error && !inbox.refreshing && inbox.data && valid(inbox.data) ? inbox.data.unread_count : null;
+  const categories = ["security", "support", "orders", "reports", "parcels", "billing", "system", "announcements"];
+  const showUnread = (only: boolean) => { setUnreadOnly(only); select(null); };
+  return <>
+    <Panel title={copy("Personal inbox", "个人收件箱") + (unread === null ? "" : copy(" (" + unread + " unread)", "（" + unread + " 条未读）"))}>
+      <div className="actions">
+        <button type="button" className={"button sm" + (!unreadOnly ? " primary" : "")} aria-pressed={!unreadOnly} onClick={() => showUnread(false)}>
+          {copy("All", "全部")}
+        </button>
+        <button type="button" className={"button sm" + (unreadOnly ? " primary" : "")} aria-pressed={unreadOnly} onClick={() => showUnread(true)}>
+          {copy("Unread only", "仅未读")}
+        </button>
+        <select value={category} onChange={e => { setCategory(e.target.value); select(null); }} aria-label={copy("Notification category", "消息类别")}>
+          <option value="all">{copy("All categories", "全部类别")}</option>
+          {categories.map(code => <option value={code} key={code}>{term(code)}</option>)}
+        </select>
+        {unread > 0 && <Action sm primary run={() => read.run(async () => {
+          await request("/staff/me/notifications/read-all", "POST", {});
+          inbox.reload();
+          return ["All notifications marked as read.", "全部通知已标为已读。"];
+        })}>{copy("Mark all as read", "全部标为已读")}</Action>}
+        <button type="button" className="button sm" onClick={inbox.reload}>{copy("Refresh", "刷新")}</button>
+      </div>
+      {read.feedback}
+      <StaffReadout load={inbox} valid={valid}>{data =>
+        <Table
+          headers={[copy("Title / event", "标题 / 事件"), copy("Category", "类别"), copy("Received", "收到时间"), copy("Status", "状态"), copy("Actions", "操作")]}
+          empty={unreadOnly || category !== "all" ? copy("No matching notifications.", "没有符合筛选条件的通知。") : t(locale, "bell.empty")}
+          rows={data.notifications.map((n: Row) => [
+            <span className="cell-stack" key={n.id}>
+              <strong style={{ fontWeight: n.read_at ? 500 : 750 }}>
+                {n.is_test && <Tag tone="yellow">{copy("[TEST]", "[测试]")}</Tag>}{" "}
+                <span lang={snapshotLanguage(n)}>{n.title ?? n.title_snapshot ?? n.template ?? t(locale, "bell.untitled")}</span>
+              </strong>
+              {n.body_snapshot && <small className="muted" lang={snapshotLanguage(n)}>{String(n.body_snapshot)}</small>}
+            </span>,
+            <Tag tone="blue">{term(n.category)}</Tag>, stamp(n.created_at),
+            n.read_at ? term("read") : copy("Unread", "未读"),
+            <div className="actions">
+              <button type="button" className="button sm" aria-expanded={selectedId === n.id} onClick={() => select(n.id)}>
+                {copy("Details", "详情")}
+              </button>
+              {n.action_path && <Link href={String(n.action_path)}>{copy("Open record", "跳转对象")}</Link>}
+              {!n.read_at && <Action sm run={() => read.run(async () => {
+                await request("/staff/me/notifications/" + n.id + "/read", "POST", {});
+                inbox.reload();
+                return ["Notification marked as read.", "通知已标为已读。"];
+              })}>{copy("Mark as read", "标为已读")}</Action>}
+            </div>,
+          ])}
+        />
+      }</StaffReadout>
+    </Panel>
+    {selectedId && !inbox.error && <StaffNoticeDetail key={selectedId} id={selectedId} close={() => select(null)} />}
+  </>;
+}
+
+function StaffNoticeDetail({ id, close }: { id: string; close: () => void }) {
+  const { copy } = useStaffWords();
+  const detail = useLoad("/staff/me/notifications/" + id);
+  return <Panel title={copy("Notification details", "消息详情")}>
+    <StaffReadout load={detail} valid={row => row.id === id}>{row => <>
+      <p className="muted">{copy("Template", "模板")} · <code className="code">{row.template}</code></p>
+      <div lang={snapshotLanguage(row)} style={{ overflowWrap: "anywhere" }}>
+        <strong>{row.title ?? row.title_snapshot}</strong>
+        <p style={{ whiteSpace: "pre-wrap" }}>{row.body_snapshot}</p>
+      </div>
+      <h3>{copy("Event data", "事件数据")}</h3>
+      <pre style={staffSnapshotStyle}>{JSON.stringify(row.payload ?? {}, null, 2)}</pre>
+    </>}</StaffReadout>
+    <button type="button" className="button sm" onClick={close}>{copy("Close", "关闭")}</button>
+  </Panel>;
+}
+
+function StaffCommunicationCenter({ isSuperAdmin }: { isSuperAdmin: boolean }) {
+  const { copy, term, count } = useStaffWords();
+  const [channel, filterChannel] = useState("all");
+  const [traceId, selectTrace] = useState<string | null>(null);
+  const history = useLoad("/staff/admin/communications/history?channel=" + channel);
+  const overview = useLoad("/staff/admin/notifications/overview");
+  const reconcile = useStaffFeedback();
+  const reload = () => { history.reload(); overview.reload(); };
+  return <>
+    <Panel title={copy("Communication history & deliveries", "运营通信主记录与多渠道投递台账")}
+      subtitle={copy("Totals cover all records you can access. The channel filter applies to the list only.", "汇总统计您有权查看的全部记录，渠道筛选仅作用于列表。")}>
+      <div className="actions">
+        <select value={channel} onChange={e => { filterChannel(e.target.value); selectTrace(null); }} aria-label={copy("Filter by channel", "渠道筛选")}>
+          <option value="all">{copy("All channels", "全部渠道")}</option>
+          {["in_app", "email", "whatsapp"].map(code => <option value={code} key={code}>{term(code)}</option>)}
+        </select>
+        {isSuperAdmin && <Action sm run={() => reconcile.run(async () => {
+          await request("/staff/admin/communications/reconcile-legacy", "POST", {});
+          reload();
+          return ["Legacy records reconciled. No messages were resent.", "存量通知已对账，未重新发送。"];
+        })}>{copy("Reconcile legacy records", "对账同步存量通知")}</Action>}
+      </div>
+      {reconcile.feedback}
+      <StaffReadout load={history} valid={row => Array.isArray(row.rows)}>{({ summary, rows }) => <>
+        <p className="muted small">
+          {copy("Notifications", "主记录")} {count(summary?.master_count)} · {copy("Recipients", "接收人次")} {count(summary?.recipient_count)} ·{" "}
+          {copy("Channel deliveries", "渠道投递")} {count(summary?.channel_delivery_count)} · {copy("Attempts", "尝试次数")} {count(summary?.attempt_count)} ·{" "}
+          {copy("Failed deliveries", "失败投递")} {count(summary?.failed_channel_count)} · {copy("Unknown or deferred", "未知或延后")} {count(summary?.unknown_channel_count)}
+        </p>
+        <Table
+          headers={[copy("Event / source", "事件 / 来源"), copy("Record", "对象"), copy("Language", "语言"), copy("Status", "状态"), copy("Delivery details", "渠道明细"), copy("Actions", "操作")]}
+          empty={copy("No matching communication records.", "暂无符合条件的通信记录。")}
+          rows={rows.map((m: Row) => [
+            <span className="cell-stack" key={m.id}>
+              <strong>{m.event_type}</strong>
+              <small className="muted">{term(m.source_kind)} · {term(m.content_origin)}</small>
+            </span>,
+            <span className="code">{m.entity_type}:{m.entity_id ?? "—"}</span>, m.locale,
+            <Tag tone={channelTone(m.status)}>{term(m.status)}</Tag>,
+            <small>{copy("Recipients", "接收人次")} {count(m.recipient_count)} · {copy("Deliveries", "投递")} {count(m.channel_delivery_count)} · {copy("Attempts", "尝试")} {count(m.attempt_count)}</small>,
+            <button type="button" className="button sm" aria-expanded={traceId === m.id} onClick={() => selectTrace(m.id)}>
+              {copy("View trace", "追溯详情")}
+            </button>,
+          ])}
+        />
+      </>}</StaffReadout>
+    </Panel>
+    {traceId && !history.error && <StaffCommunicationTrace key={traceId} id={traceId} close={() => selectTrace(null)} reload={reload} />}
+    <Panel title={copy("Notification totals & channel health", "通知总览与渠道状态")}
+      subtitle={copy("Notifications, recipients, deliveries and attempts are counted separately. Unknown costs are not zero.",
+        "逻辑通知、接收人次、渠道投递与尝试次数分别统计。未知费用不计为零。")}>
+      <StaffReadout load={overview} valid={row => !!row.summary}>{({ summary, whatsapp_health: health }) =>
+        <div className="metric-strip" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 14rem), 1fr))", overflowWrap: "anywhere" }}>
+          <div className="metric">
+            <span>{copy("Notifications / recipients", "逻辑通知 / 接收人次")}</span>
+            <strong>{count(summary.logical_notifications)} / {count(summary.total_recipients)}</strong>
+            <small>{copy("Channel deliveries", "渠道投递总数")} · {count(summary.total_channel_deliveries)}</small>
+          </div>
+          <div className="metric">
+            <span>{copy("Attempts / failed deliveries", "尝试次数 / 失败投递")}</span>
+            <strong>{count(summary.total_attempts)} / {count(summary.failed_backlog)}</strong>
+            <small>{term("suppressed")} {count(summary.suppressed_count)} · {term("unknown")} {count(summary.unknown_count)}</small>
+          </div>
+          <div className="metric">
+            <span>{copy("WhatsApp Cloud API status", "WhatsApp Cloud API 状态")}</span>
+            <strong>{health?.enabled === true ? copy("Enabled", "已启用") : health?.enabled === false ? copy("Disabled", "未启用") : term(null)}</strong>
+            <small>{copy("Verification", "认证")} · {term(health?.verification_status)} ({term(health?.environment)})</small>
+          </div>
+        </div>
+      }</StaffReadout>
+    </Panel>
+    <StaffCampaigns reload={reload} />
+    <StaffRules />
+    {isSuperAdmin && <StaffChannelConfig />}
+  </>;
+}
+
+function StaffCommunicationTrace({ id, close, reload }: { id: string; close: () => void; reload: () => void }) {
+  const { copy, term, count } = useStaffWords();
+  const trace = useLoad("/staff/admin/communications/" + id);
+  const retract = useStaffFeedback();
+  return <Panel title={copy("Communication trace", "通信追溯详情")}>
+    {retract.feedback}
+    <StaffReadout load={trace} valid={row => row.master?.id === id && Array.isArray(row.deliveries)}>{({ master, deliveries }) => <>
+      <p className="muted small">
+        {copy("Event", "事件")} · <code className="code">{master.event_type}</code> ·{" "}
+        {copy("Deduplication key", "去重键")} · <code className="code">{master.dedupe_key}</code> ·{" "}
+        {copy("Status", "状态")} · <strong>{term(master.status)}</strong>
+      </p>
+      <div className="actions">
+        <Action sm run={() => retract.run(async () => {
+          await request("/staff/admin/notifications/" + master.id + "/retract", "POST", {
+            reason: "Admin retracted in-app visibility via notification center.",
+          });
+          trace.reload();
+          reload();
+          return ["In-app visibility withdrawn. Audit and delivery snapshots remain available.", "已撤回该通知的站内展示，审计与投递快照保留。"];
+        })}>{copy("Withdraw in-app notice", "撤回站内展示")}</Action>
+      </div>
+      <Table
+        headers={[copy("Channel", "渠道"), copy("Delivery status", "投递状态"), copy("Attempts", "尝试次数"), copy("Provider message ID", "渠道消息编号")]}
+        empty={copy("No channel deliveries recorded.", "暂无渠道投递记录。")}
+        rows={deliveries.map((d: Row) => [
+          term(d.channel), <Tag key={d.id} tone={channelTone(d.state)}>{term(d.state)}</Tag>,
+          count(d.attempts?.length), <span className="code">{d.provider_message_id ?? "—"}</span>,
+        ])}
+      />
+      <h3>{copy("Original delivery records and attempts", "原始投递与尝试记录")}</h3>
+      <pre style={staffSnapshotStyle}>{JSON.stringify(deliveries, null, 2)}</pre>
+    </>}</StaffReadout>
+    <button type="button" className="button sm" onClick={close}>{copy("Close trace", "关闭追溯")}</button>
+  </Panel>;
+}
+
+function StaffCampaigns({ reload }: { reload: () => void }) {
+  const { copy, term, count } = useStaffWords();
+  const campaigns = useLoad("/staff/admin/notifications/campaigns");
+  const command = useStaffFeedback();
+  return <Panel title={copy("Targeted notifications, announcements & schedules", "定向通知、公告草稿与定时批次")}
+    subtitle={copy("This form creates an in-app draft. Check the audience before publishing. Each recipient receives a separate copy.",
+      "此表单创建站内通知草稿。发布前请核对受众，系统会为每位接收人单独生成通知。")}>
+    <Form label={copy("Create notification draft", "新建通知草稿")} run={f => command.run(async () => {
+      const res = await request("/staff/admin/notifications/campaigns", "POST", {
+        source_kind: text(f, "source_kind") || "announcement",
+        audience_mode: text(f, "audience_mode") || "all_staff",
+        channels: ["in_app"],
+        category: text(f, "category") || "announcements",
+        subject_en: text(f, "subject_en"),
+        subject_zh: text(f, "subject_zh"),
+        body_en: text(f, "body_en"),
+        body_zh: text(f, "body_zh"),
+      });
+      campaigns.reload();
+      const code = res.campaign.campaign_code;
+      const eligible = res.preview.eligible_count;
+      return ["Draft " + code + " created. Eligible recipients: " + eligible + ".", "已创建草稿 " + code + "，符合条件的接收人数：" + eligible + "。"];
+    })}>
+      <Field label={copy("Source type", "来源类型") + " (manual_targeted / group_targeted / announcement)"} name="source_kind" value="announcement" />
+      <Field label={copy("Audience", "受众范围") + " (all_staff / all_customers / customer_group)"} name="audience_mode" value="all_staff" />
+      <Field label={copy("Category", "分类") + " (announcements / system / support)"} name="category" value="announcements" />
+      <Field label={copy("English subject", "英文标题")} name="subject_en" />
+      <Field label={copy("Chinese subject", "中文标题")} name="subject_zh" />
+      <Field label={copy("English message", "英文正文")} name="body_en" />
+      <Field label={copy("Chinese message", "中文正文")} name="body_zh" />
+    </Form>
+    {command.feedback}
+    <StaffReadout load={campaigns} valid={data => Array.isArray(data.campaigns)}>{data =>
+      <Table
+        headers={[copy("Campaign", "批次编号"), copy("Audience / channels", "受众 / 渠道"), copy("Status", "状态"),
+          copy("Preview / sent / skipped", "预览 / 实发 / 跳过"), copy("Actions", "操作")]}
+        empty={copy("No notification campaigns yet.", "暂无通知批次。")}
+        rows={data.campaigns.map((cmp: Row) => [
+          <span className="code" key={cmp.id}>{cmp.campaign_code}</span>,
+          term(cmp.audience_mode) + " · " + (cmp.channels ?? []).map(term).join(", "),
+          <Tag tone={cmp.status === "completed" ? "green" : cmp.status === "cancelled" ? "gray" : cmp.status === "partial_failure" ? "red" : "yellow"}>{term(cmp.status)}</Tag>,
+          [cmp.preview_recipient_count, cmp.actual_sent_count, cmp.skipped_count].map(count).join(" / "),
+          <div className="actions">
+            {cmp.status === "draft" && <Action sm primary run={() => command.run(async () => {
+              const res = await request("/staff/admin/notifications/campaigns/" + cmp.id + "/publish", "POST", {});
+              campaigns.reload();
+              reload();
+              const status = res.scheduled ? "scheduled" : res.campaign?.status;
+              return ["Campaign " + cmp.campaign_code + ": " + staffTerm("en-US", status) + ".",
+                "批次 " + cmp.campaign_code + "：" + staffTerm("zh-CN", status) + "。"];
+            })}>{copy("Publish", "正式发布")}</Action>}
+            {["draft", "scheduled"].includes(cmp.status) && <Action sm run={() => command.run(async () => {
+              await request("/staff/admin/notifications/campaigns/" + cmp.id + "/cancel", "POST", {});
+              campaigns.reload();
+              return ["Campaign " + cmp.campaign_code + " cancelled.", "批次 " + cmp.campaign_code + " 已取消。"];
+            })}>{copy("Cancel", "取消")}</Action>}
+          </div>,
+        ])}
+      />
+    }</StaffReadout>
+  </Panel>;
+}
+
+function StaffRules() {
+  const { copy, term } = useStaffWords();
+  const rules = useLoad("/staff/admin/notifications/rules");
+  return <Panel title={copy("Event rules & required notifications", "事件触发规则与必达通知保护")}
+    subtitle={copy("Required security and transaction notices cannot be disabled globally. Publishing a rule requires independent approval and MFA.",
+      "安全与交易必达通知不能全局停用。规则草稿发布前须独立审批并进行多因素认证。")}>
+    <StaffReadout load={rules} valid={data => Array.isArray(data.rules)}>{data =>
+      <Table
+        headers={[copy("Rule ID", "规则编号"), copy("Event", "事件"), copy("Version / status", "版本 / 状态"), copy("Required", "必达"), copy("Channels", "渠道")]}
+        empty={copy("No notification rules yet.", "暂无通知规则。")}
+        rows={data.rules.map((r: Row) => [
+          <span className="code" key={r.id}>{r.rule_code}</span>, r.event_type,
+          "v" + r.version + " · " + term(r.status),
+          r.is_mandatory_transactional ? <Tag tone="red">{copy("Required", "必达不可关")}</Tag> : <Tag tone="gray">{copy("Configurable", "可配置")}</Tag>,
+          (r.channels ?? []).map(term).join(", "),
+        ])}
+      />
+    }</StaffReadout>
+  </Panel>;
+}
+
+function StaffChannelConfig() {
+  const { copy, term } = useStaffWords();
+  const channel = useLoad("/staff/admin/whatsapp/config");
+  return <Panel title={copy("Meta WhatsApp Cloud API & templates", "Meta WhatsApp Cloud API 渠道与模板核验")}
+    badge={<Link className="button sm" href="/admin/integrations/whatsapp">{copy("Channel & receipts", "管理渠道与投递回执")}</Link>}
+    subtitle={copy("The channel stays off until the business account and phone number are verified and encrypted credentials are configured.",
+      "商业账户与号码完成认证并配置加密令牌后，才可启用该渠道。")}>
+    <StaffReadout load={channel} valid={row => !!row.config && Array.isArray(row.templates)}>{({ config, templates }) => <>
+      <div className="actions">
+        <Tag tone={config.enabled ? "green" : "yellow"}>{config.enabled === true ? copy("Enabled", "已启用") : config.enabled === false ? copy("Disabled", "未启用") : term(null)}</Tag>
+        <Tag tone="blue">{copy("Environment", "环境")}: {term(config.environment)}</Tag>
+        <Tag tone="blue">{copy("Verification", "认证")}: {term(config.verification_status)}</Tag>
+        <Tag tone="gray">API: {config.api_version ?? "—"}</Tag>
+      </div>
+      <Table
+        headers={[copy("Meta template", "Meta 模板名"), copy("Language", "语言"), copy("Category", "分类"), copy("Meta approval", "Meta 审批状态")]}
+        rows={templates.map((tpl: Row) => [
+          <span className="code" key={tpl.id}>{tpl.template_name}</span>, tpl.locale, term(tpl.category),
+          <Tag tone={tpl.meta_status === "APPROVED" ? "green" : "red"}>{term(tpl.meta_status)}</Tag>,
+        ])}
+        empty={copy("No Meta WhatsApp templates synced yet.", "尚未同步 Meta WhatsApp 模板。")}
+      />
+    </>}</StaffReadout>
+  </Panel>;
 }
