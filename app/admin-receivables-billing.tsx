@@ -166,10 +166,21 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
           <Table headers={[label("客户 / 账单", "Customer / statement"), label("原商户", "Merchant"), label("待核金额", "Pending amount"), label("跟进工单", "Case")]}
             rows={pending.map((p) => [
               <div key={p.ticket_no}><strong>{p.statement_no}</strong><br/>{p.customer}<br/>
-                <small>{p.reason === "checkout_creation_unknown"
-                  ? label("创建结果待核，请勿重复收款", "Creation unconfirmed. Do not charge again.")
-                  : label("收银台已完成，待确认到账", "Checkout completed. Payment not yet confirmed.")}</small></div>,
-              p.instance_code, fmtCur(p.currency, p.amount_cents), p.ticket_no,
+                <small>{p.reason === "stripe_amount_review"
+                  ? label("金额或币种不一致，待原商户核对。请勿重复收款。", "Amount or currency differs. Check with the original merchant. Do not charge again.")
+                  : p.reason === "checkout_creation_unknown"
+                    ? label("创建结果待核，请勿重复收款", "Creation unconfirmed. Do not charge again.")
+                    : label("收银台已完成，待确认到账", "Checkout completed. Payment not yet confirmed.")}</small></div>,
+              p.instance_code, p.reason === "stripe_amount_review" ? (
+                <div key="pending-amount">
+                  {label("账单应收：", "Expected: ")}{fmtCur(p.currency, p.amount_cents)}
+                  {Number.isSafeInteger(p.received_minor) && p.received_minor > 0 &&
+                    typeof p.received_currency === "string" && /^[A-Z]{3}$/.test(p.received_currency) && (
+                    <small><br/>{label("渠道原值（最小单位，未入账）：", "Provider amount (minor units, not booked): ")}
+                      {p.received_minor} {p.received_currency}</small>
+                  )}
+                </div>
+              ) : fmtCur(p.currency, p.amount_cents), p.ticket_no,
             ])} />
         </section>}
 
@@ -219,9 +230,18 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
               label("处理", "Action"),
             ]} rows={receipts.map((r) => [
               <div key="account"><strong>{r.statement_no}</strong><br/>{r.customer}
-                {r.reconciliation_reason && <div><Tag tone="yellow">{label("未分配款", "Unapplied")}</Tag></div>}</div>,
+                {r.reconciliation_reason && <div><Tag tone="yellow">
+                  {r.reconciliation_reason === "stripe_amount_discrepancy"
+                    ? label("差额实收 · 未分配", "Discrepant receipt · Unapplied")
+                    : label("未分配款", "Unapplied")}
+                </Tag></div>}</div>,
               <div key="source">{r.instance_code}<br/><small>{r.confirmed_at ? new Date(r.confirmed_at).toLocaleString(locale) : label("日期待核", "Date pending")}</small></div>,
-              <div key="amount">{fmtCur(r.currency, r.amount_cents)}<br/>{fmtCur(r.currency, r.refundable_cents)}</div>,
+              <div key="amount">{fmtCur(r.currency, r.amount_cents)}<br/>{fmtCur(r.currency, r.refundable_cents)}
+                {r.reconciliation_reason === "stripe_amount_discrepancy" &&
+                  Number.isSafeInteger(r.expected_amount_cents) && (r.expected_currency === "USD" || r.expected_currency === "CNY") && (
+                  <small><br/>{label("账单应收：", "Expected: ")}{fmtCur(r.expected_currency, r.expected_amount_cents)}</small>
+                )}
+              </div>,
               <div key="balance">{fmtCur(r.currency, r.fee_cents)}<br/>{fmtCur(r.currency, r.net_cents)}
                 {r.settled_at && r.settlement_currency !== r.currency && <small><br/>{label("原币实结", "Settled")} {fmtCur(r.settlement_currency, r.net_minor)}</small>}</div>,
               r.refundable_cents > 0 && rfLoad.data?.can_request_refund ? (
