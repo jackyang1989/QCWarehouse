@@ -10,6 +10,10 @@ import {
   confirmedInspectionDraft, inspectionBindings, inspectionDraftReading, sameInspectionTarget,
   type InspectionDraft, type InspectionTarget,
 } from "./warehouse-inspection-focus";
+import {
+  advanceInspectionQueue, readOfflineQueue, saveInspectionItem, verifiedInspectionReplay, writeOfflineQueue,
+  type OfflineQueueItem, type OfflineQueueStore, type SaveReceipt,
+} from "./warehouse-inspection-queue";
 import { OperationNotes } from "./operation-notes";
 import { PcCaptureConsole } from "./pc-capture-console";
 import { useLocale } from "./locale-context";
@@ -33,19 +37,6 @@ import {
   type Row,
 } from "./ui";
 
-type OfflineQueueItem = {
-  client_seq: number;
-  revision: number;
-  active_camera_preset_code?: string | null;
-  results: Array<Record<string, unknown>>;
-  created_at: string;
-};
-
-type OfflineQueueStore = {
-  next_seq: number;
-  pending: OfflineQueueItem[];
-};
-
 const TOLERANCE_COLORS: Record<string, string> = {
   pending: "#64748b",
   pass: "#16a34a",
@@ -61,30 +52,6 @@ const TOLERANCE_TAGS: Record<string, "gray" | "green" | "yellow" | "red" | "blue
   fail: "red",
   recorded: "blue",
 };
-
-function readOfflineQueue(storageKey: string): OfflineQueueStore {
-  if (typeof window === "undefined") return { next_seq: 1, pending: [] };
-  try {
-    const raw = window.localStorage.getItem(storageKey);
-    if (!raw) return { next_seq: 1, pending: [] };
-    const parsed = JSON.parse(raw) as Partial<OfflineQueueStore>;
-    return {
-      next_seq: typeof parsed.next_seq === "number" && parsed.next_seq >= 1 ? parsed.next_seq : 1,
-      pending: Array.isArray(parsed.pending) ? parsed.pending : [],
-    };
-  } catch {
-    return { next_seq: 1, pending: [] };
-  }
-}
-
-function writeOfflineQueue(storageKey: string, store: OfflineQueueStore) {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(storageKey, JSON.stringify(store));
-  } catch {
-    // Ignore storage quota errors in restricted browser modes
-  }
-}
 
 const stateLabels: Record<string, [string, string]> = {
   PENDING: ["待就绪", "Not ready"],
@@ -170,7 +137,9 @@ const piecePackagingFields = [
   ["accessories", "随包配件", "Enclosed accessories"],
 ] as const;
 
-export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; actor: Row }) {
+export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChange }: {
+  id: string; actor: Row; onSwitchBlockedChange?: (blocked: boolean) => void;
+}) {
   const { locale, say, formatStateLabel } = useInspectionLabels();
   const zh = locale === "zh-CN";
   const { data, error, reload } = useLoad(`/staff/inspection-tasks/${id}`);
@@ -201,13 +170,16 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [savingKey, setSavingKey] = useState<string | null>(null);
-  const [offlineStore, setOfflineStore] = useState<OfflineQueueStore>(() => readOfflineQueue(storageKey));
+  const [offlineStore, setOfflineStore] = useState<OfflineQueueStore | null>(null);
+  const [editedRows, setEditedRows] = useState<Record<string, number>>({});
+  const writing = useRef(false);
+  const lastAcceptedSeq = useRef(0);
 
   const rightInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   useEffect(() => {
-    setOfflineStore(readOfflineQueue(storageKey));
-  }, [storageKey]);
+    setOfflineStore(actor.id ? readOfflineQueue(storageKey) : null);
+  }, [storageKey, actor.id]);
 
   const pointsState = useMemo<Row[]>(
     () => (Array.isArray(data?.measurement_diagram_state?.points_state) ? data.measurement_diagram_state.points_state : []),
@@ -237,16 +209,17 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
   const canStart = Boolean(data?.can_claim && actor.roles?.includes("inspector"));
 
   useEffect(() => {
-    if (!data || data.id !== id) return;
+    if (!data || data.id !== id || !offlineStore) return;
     setDraftValues(current => {
       const confirmed = Object.keys(current).filter(key =>
+        !offlineStore.pending.some(item => item.client_seq === current[key].submitted?.seq) &&
         confirmedInspectionDraft(current[key], data.id, data.last_sync_client_seq, pointsState));
       if (!confirmed.length) return current;
       const remaining = { ...current };
       for (const key of confirmed) delete remaining[key];
       return remaining;
     });
-  }, [id, data, pointsState]);
+  }, [id, data, pointsState, offlineStore]);
 
   // A filter change mounts the input in the same commit. Never leave a
   // deferred jump armed across a task switch, read-only view or later edit.
@@ -263,77 +236,134 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
     input.scrollIntoView({ block: "center", behavior: "smooth" });
   }, [focusRequest, id, data?.id, writable]);
 
-  const persistAutosavePayload = useCallback(
-    async (resultsPayload: Array<Record<string, unknown>>, cameraPresetOverride?: string | null) => {
-      if (!data || !writable) return;
-      const currentQueue = readOfflineQueue(storageKey);
-      const nextSeq = Math.max(currentQueue.next_seq, Number(data.last_sync_client_seq ?? 0) + 1);
-      const item: OfflineQueueItem = {
-        client_seq: nextSeq,
-        revision: Number(data.revision),
-        ...(cameraPresetOverride !== undefined ? { active_camera_preset_code: cameraPresetOverride } : {}),
-        results: resultsPayload,
-        created_at: new Date().toISOString(),
-      };
-      try {
-        setSaveError(null);
-        const res = await request(`/staff/inspection-tasks/${id}/autosave`, "POST", {
-          revision: item.revision,
-          client_seq: item.client_seq,
-          active_camera_preset_code: item.active_camera_preset_code,
-          results: item.results,
-        });
-        const updatedStore: OfflineQueueStore = { next_seq: nextSeq + 1, pending: currentQueue.pending };
-        writeOfflineQueue(storageKey, updatedStore);
-        setOfflineStore(updatedStore);
-        setStatusMessage(say(`已自动保存 (seq #${res.last_sync_client_seq ?? nextSeq})`, `Autosaved (#${res.last_sync_client_seq ?? nextSeq})`));
-        reload();
-      } catch (e) {
-        if (e instanceof RequestError && typeof e.status === "number" && e.status >= 400 && e.status < 500) {
-          setSaveError(e.message);
-          throw e;
-        }
-        const queuedStore: OfflineQueueStore = {
-          next_seq: nextSeq + 1,
-          pending: [...currentQueue.pending, item],
-        };
-        writeOfflineQueue(storageKey, queuedStore);
-        setOfflineStore(queuedStore);
-        setSaveError(say("网络或服务端暂不可用，测量草稿已暂存本地队列，联网后点击同步即可按序幂等补传。", "Connection unavailable. Sync the pending measurements in order when you are back online."));
-      }
-      return nextSeq;
-    },
-    [data, id, reload, storageKey, writable, say],
-  );
+  const queueError = say("无法核实本机草稿队列。请勿离开，检查浏览器存储后重试。",
+    "Local drafts could not be verified. Stay here, check browser storage and retry.");
+  const receiptError = say("保存回执与本次记录不符或无法核实。请保留草稿，核对任务和原件后再试。",
+    "The receipt does not verify this entry. Keep the draft and check the task and originals before retrying.");
+  const leaveError = say("当前实物仍有未保存的修改，请先保存再切换。", "Save changes to this sample before switching tasks.");
+  const switchBlocked = !!savingKey || !!pendingProof || Object.keys(editedRows).length > 0;
+  const pendingCount = offlineStore?.pending.length ?? 0;
+  const blockReview = switchBlocked || !offlineStore || pendingCount > 0;
+  const dirtyRef = useRef(false);
+  useLayoutEffect(() => {
+    dirtyRef.current = switchBlocked;
+    onSwitchBlockedChange?.(switchBlocked);
+    return () => { dirtyRef.current = true; };
+  }, [switchBlocked, onSwitchBlockedChange]);
+  useEffect(() => {
+    if (!switchBlocked) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = true; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [switchBlocked]);
 
-  const flushOfflineQueue = useCallback(async () => {
-    if (!data || !writable) return;
-    const queue = readOfflineQueue(storageKey);
-    if (queue.pending.length === 0) return;
-    let currentRev = Number(data.revision);
-    const remaining: OfflineQueueItem[] = [];
-    for (let i = 0; i < queue.pending.length; i += 1) {
-      const entry = queue.pending[i]!;
-      try {
-        const res = await request(`/staff/inspection-tasks/${id}/autosave`, "POST", {
-          revision: currentRev,
-          client_seq: entry.client_seq,
-          active_camera_preset_code: entry.active_camera_preset_code,
-          results: entry.results,
-        });
-        if (res.task?.revision) currentRev = Number(res.task.revision);
-      } catch (e) {
-        remaining.push(entry, ...queue.pending.slice(i + 1));
-        setSaveError(e instanceof Error ? e.message : say("离线队列同步中断，请刷新任务版本后重试。", "Sync interrupted. Refresh the task before retrying."));
-        break;
-      }
+  function markEdited(key: string) {
+    setEditedRows(old => ({ ...old, [key]: (old[key] ?? 0) + 1 }));
+  }
+  function guardSwitch(event: { preventDefault(): void }) {
+    if (!dirtyRef.current) return;
+    event.preventDefault();
+    setSaveError(leaveError);
+  }
+
+  async function sendEntry(entry: OfflineQueueItem): Promise<SaveReceipt> {
+    const path = `/staff/inspection-tasks/${id}`;
+    let response;
+    try {
+      response = await request(`${path}/autosave`, "POST", {
+        revision: entry.revision, client_seq: entry.client_seq,
+        active_camera_preset_code: entry.active_camera_preset_code, results: entry.results,
+      });
+    } catch (error) {
+      if (error instanceof RequestError && error.status && error.status >= 400 && error.status < 500) throw error;
+      return "unavailable";
     }
-    const nextStore: OfflineQueueStore = { next_seq: queue.next_seq, pending: remaining };
-    writeOfflineQueue(storageKey, nextStore);
-    setOfflineStore(nextStore);
-    if (remaining.length === 0) setStatusMessage(say("离线队列已全部幂等同步完成。", "All queued measurements have been synced."));
-    reload();
-  }, [data, id, reload, storageKey, writable, say]);
+    if (response.ok !== true || response.task?.id !== id || response.last_sync_client_seq !== entry.client_seq ||
+        response.task.revision !== entry.revision + 1) return "conflict";
+    if (response.idempotent === false) return "accepted";
+    if (response.idempotent !== true) return "conflict";
+    try {
+      const task = await request(path);
+      return verifiedInspectionReplay(entry, id, actor.id, task) ? "accepted" : "conflict";
+    } catch {
+      return "conflict";
+    }
+  }
+
+  async function persistAutosavePayload(results: Array<Record<string, unknown>>) {
+    if (!data || data.id !== id || !writable || !actor.id) { setSaveError(queueError); return; }
+    setSaveError(null);
+    setStatusMessage(null);
+    const queue = readOfflineQueue(storageKey);
+    setOfflineStore(queue);
+    if (!queue) { setSaveError(queueError); return; }
+    const nextSeq = Math.max(queue.next_seq, Number(data.last_sync_client_seq ?? 0) + 1, lastAcceptedSeq.current + 1);
+    const item = { client_seq: nextSeq, revision: Number(data.revision), results, created_at: new Date().toISOString() };
+    const result = await saveInspectionItem(queue, item, sendEntry,
+      next => writeOfflineQueue(storageKey, queue, next));
+    if (result === "storage-failed") {
+      setSaveError(say("未能确认本地保存。读数和已选原件仍在此页，请勿切换，检查浏览器存储后重试。",
+        "Local save failed verification. Your entry and selected originals remain on screen. Check browser storage and retry before leaving."));
+      setOfflineStore(readOfflineQueue(storageKey));
+      return;
+    }
+    if (result === "blocked") {
+      setSaveError(say("本项已有待同步读数。请先同步，再保存本次修改。", "Sync the pending reading for this check before saving another."));
+      return;
+    }
+    if (result === "conflict") { setSaveError(receiptError); return; }
+    if (result === "accepted") {
+      lastAcceptedSeq.current = nextSeq;
+      setStatusMessage(say(`已自动保存 (seq #${nextSeq})`, `Autosaved (#${nextSeq})`));
+      reload();
+    } else {
+      setOfflineStore(result);
+      setStatusMessage(say("本次记录已保存在此浏览器，尚未同步至服务器。请联网后按序同步。",
+        "Saved in this browser only. Sync the queued entries in order when online."));
+    }
+    return nextSeq;
+  }
+
+  async function flushOfflineQueue() {
+    if (!data || data.id !== id || !writable || !actor.id || writing.current) return;
+    writing.current = true;
+    setSavingKey("queue");
+    setStatusMessage(null);
+    setSaveError(null);
+    let confirmed = false;
+    try {
+      let queue = readOfflineQueue(storageKey);
+      setOfflineStore(queue);
+      if (!queue) { setSaveError(queueError); return; }
+      while (queue.pending.length) {
+        const entry = queue.pending[0];
+        const result = await sendEntry(entry);
+        if (result !== "accepted") {
+          setSaveError(result === "conflict" ? receiptError :
+            say("同步已中断，待同步记录仍保留在本地。", "Sync interrupted. Pending entries remain in this browser."));
+          return;
+        }
+        confirmed = true;
+        lastAcceptedSeq.current = entry.client_seq;
+        const next = advanceInspectionQueue(queue);
+        if (!writeOfflineQueue(storageKey, queue, next)) {
+          setOfflineStore(readOfflineQueue(storageKey));
+          setSaveError(say("服务器已接收记录，但本机队列更新未核实，已停止后续同步。请检查浏览器存储后重试。",
+            "The server accepted an entry, but the local queue update could not be verified. Sync stopped. Check browser storage and retry."));
+          return;
+        }
+        queue = next;
+        setOfflineStore(queue);
+      }
+      setStatusMessage(say("离线队列已按序同步完成。", "All queued measurements have been synced in order."));
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : receiptError);
+    } finally {
+      writing.current = false;
+      setSavingKey(null);
+      if (confirmed) reload();
+    }
+  }
 
   if (error) return <ErrorBlock error={error} />;
   if (!data) return <div className="panel">{say("正在加载专业三栏质检台…", "Loading inspection workbench…")}</div>;
@@ -367,13 +397,19 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
     const draft = draftValues[rowKey], target = bindings.get(rowKey);
     return (!target && !draft?.target) || sameInspectionTarget(draft?.target, target) ? draft : undefined;
   }
+  function locallyQueued(rowKey: string) {
+    const seq = draftValues[rowKey]?.submitted?.seq;
+    return !!seq && !!offlineStore?.pending.some(item => item.client_seq === seq);
+  }
   function previewReading(point?: Row) {
     if (!point) return null;
     const target = bindings.get(`${point.component}:${point.check_key}`);
     if (!target || target.pointId !== point.point_id) return null;
     if ((draftStatuses[target.rowKey] ?? (point.result_id ? point.status : "RECORDED")) !== "RECORDED") return null;
     const text = inspectionDraftReading(target, draftValues[target.rowKey], point.unit);
-    return text === null ? null : say(`${text}（未保存）`, `${text} (unsaved)`);
+    if (text === null) return null;
+    return locallyQueued(target.rowKey) ? say(`${text}（本地待同步）`, `${text} (local, not synced)`)
+      : say(`${text}（未保存）`, `${text} (unsaved)`);
   }
 
   const currentView = diagramViews.find((v) => v.view_key === activeViewKey) ?? diagramViews[0] ?? null;
@@ -395,7 +431,8 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
     nextFocusKey: string | null,
   ) => {
     const rowKey = `${compId}:${chk.key}`;
-    if(pendingProof===rowKey || proofError?.key===rowKey) return;
+    if (writing.current || pendingProof === rowKey || proofError?.key === rowKey) return;
+    writing.current = true;
     const initialFocus = document.activeElement;
     setSavingKey(rowKey);
     try {
@@ -484,7 +521,14 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
       };
 
       const seq = await persistAutosavePayload([itemPayload]);
-      if (seq !== undefined && status === "RECORDED" && draft?.target) {
+      if (seq === undefined) return;
+      setEditedRows(current => {
+        if (current[rowKey] !== editedRows[rowKey]) return current;
+        const remaining = { ...current };
+        delete remaining[rowKey];
+        return remaining;
+      });
+      if (status === "RECORDED" && draft?.target) {
         // Never acknowledge a newer edit typed while the request was in flight.
         setDraftValues(current => current[rowKey] === draft
           ? { ...current, [rowKey]: { ...draft, submitted: { seq, attempt: attemptsCount + 1 } } }
@@ -492,12 +536,17 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
       }
       // This proof belongs to the just-saved attempt (or its queued draft),
       // never to a subsequent reading, including after a targeted QA return.
-      if(data.reinspection) setDraftEvidenceIds(prev=>({...prev,[rowKey]:[]}));
+      if (data.reinspection) setDraftEvidenceIds(prev => ({
+        ...prev, [rowKey]: (prev[rowKey] ?? []).filter(evidence => !evidenceIds.includes(evidence)),
+      }));
       if (nextFocusKey && document.activeElement === initialFocus &&
           (!(initialFocus instanceof HTMLInputElement) || initialFocus.value === rawVal)) {
         rightInputRefs.current[nextFocusKey]?.focus();
       }
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : receiptError);
     } finally {
+      writing.current = false;
       setSavingKey(null);
     }
   };
@@ -571,8 +620,8 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
               {say("领取并开始质检", "Claim and start inspection")}
             </Action>
           )}
-          <Link className="button" href="/wh/queue">{locale==="zh-CN"?"返回检查队列":"Inspection queue"}</Link>
-          <Link className="button" href={`/wh/orders/${data.public_no}/inspect`}>
+          <Link className="button" onNavigate={guardSwitch} href="/wh/queue">{locale==="zh-CN"?"返回检查队列":"Inspection queue"}</Link>
+          <Link className="button" onNavigate={guardSwitch} href={`/wh/orders/${data.public_no}/inspect`}>
             {say("同单任务调度视图", "All tasks for this order")}
           </Link>
         </div>
@@ -616,7 +665,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
         ? "已付范围缺少原始凭证，暂停质检。请仓管核查原单，由另一位复核人审批。"
         : "Original paid scope is missing. Warehouse and independent review are required before inspection."}</p>}
       {statusMessage && <div className="notice">{statusMessage}</div>}
-      {saveError && <div className="panel" style={{ borderColor: "#dc2626", color: "#991b1b" }}>{saveError}</div>}
+      {saveError && <div role="alert" className="panel" style={{ borderColor: "#dc2626", color: "#991b1b" }}>{saveError}</div>}
 
       <PcCaptureConsole
         inspectionTaskId={id}
@@ -672,12 +721,14 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
               inline
               label={say("扫码定位样品", "Find sample")}
               run={async (f) => {
+                if (dirtyRef.current) throw new Error(leaveError);
                 const hit = await request(
                   `/staff/inspection-tasks/lookup?${new URLSearchParams({
                     code: text(f, "item_scan"),
                     order_id: String(data.order_id),
                   })}`,
                 );
+                if (dirtyRef.current) throw new Error(leaveError);
                 location.assign(`/wh/inspect/${hit.task_id}`);
               }}
             >
@@ -688,6 +739,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                 <Link
                   key={String(st.id)}
                   href={`/wh/inspect/${st.id}`}
+                  onNavigate={guardSwitch}
                   className={st.id === id ? "button primary sm" : "button sm"}
                   aria-current={st.id===id?"page":undefined}
                   style={st.original_inspection||st.reinspection_code
@@ -1056,9 +1108,14 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                   </button>
                 ))}
               </div>
-              {offlineStore.pending.length > 0 && (
-                <Action primary run={flushOfflineQueue}>
-                  {say("同步离线队列", "Sync offline records")} ({offlineStore.pending.length})
+              {!offlineStore && writable && <div className="notice warning" role="alert">{queueError}{" "}
+                <button type="button" className="button sm" onClick={() => {
+                  setOfflineStore(actor.id ? readOfflineQueue(storageKey) : null);
+                }}>{say("重新检查", "Check again")}</button>
+              </div>}
+              {pendingCount > 0 && writable && (
+                <Action primary run={flushOfflineQueue} disabled={savingKey !== null}>
+                  {say("同步离线队列", "Sync offline records")} ({pendingCount})
                 </Action>
               )}
             </div>
@@ -1130,7 +1187,8 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                             {c.functional_test_group && <span className="small muted">{locale === "zh-CN" ? `测试组 ${c.functional_test_group}` : `Test group ${c.functional_test_group}`}</span>}
                             <span className="small muted code">{c.method_zh || data.reinspection ? c.unit : `(${c.key}${c.unit ? `, ${c.unit}` : ""})`}</span>
                           </div>
-                          {previewReading(pointState) && <Tag tone="yellow">{say("未保存", "Unsaved")}</Tag>}
+                          {previewReading(pointState) && <Tag tone="yellow">{locallyQueued(rowKey)
+                            ? say("本地待同步", "Local, not synced") : say("未保存", "Unsaved")}</Tag>}
                           <Tag tone={TOLERANCE_TAGS[tolStatus] ?? "gray"}>{formatStateLabel(tolStatus)}</Tag>
                         </div>
 
@@ -1159,7 +1217,10 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                         )}
 
                         {writable && (
-                          <div style={{ display: "grid", gap: 6, marginTop: 8 }}>
+                          <div style={{ display: "grid", gap: 6, marginTop: 8 }}
+                            onChangeCapture={event => {
+                              if (!(event.target instanceof HTMLInputElement && event.target.type === "file")) markEdited(rowKey);
+                            }}>
                             <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                               <select
                                 value={currentStatus}
@@ -1344,7 +1405,8 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                                     const input=e.currentTarget;
                                     const file = input.files?.[0];
                                     if (!file) return;
-                                    if(data.reinspection){setProofError(null);setPendingProof(rowKey);}
+                                    setProofError(null);
+                                    setPendingProof(rowKey);
                                     try {
                                       const uploadedId = await upload(
                                         file,
@@ -1352,18 +1414,24 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                                         { task_id:id,component:String(m.id),point_code:String(c.key) },
                                         data.reinspection?"reinspection":undefined,
                                       );
+                                      markEdited(rowKey);
                                       setDraftEvidenceIds((prev) => ({
                                         ...prev,
                                         [rowKey]: [...(prev[rowKey] ?? []), uploadedId],
                                       }));
                                     } catch(error) {
-                                      if(!data.reinspection) throw error;
+                                      if (!data.reinspection) {
+                                        setProofError({ key: rowKey, message: say("原件未上传，请检查照片后重试。",
+                                          "The original was not uploaded. Check the photo and retry.") });
+                                        return;
+                                      }
                                       const blocked=error instanceof RequestError && error.code==="PRODUCTION_OBJECT_STORAGE_REQUIRED";
                                       setProofError({key:rowKey,message:blocked
                                         ?say("未配置已验证的私有存储。原件未归档，暂不能提交复测。请联系仓库主管。","Verified private storage is unavailable. The original was not saved. Contact the warehouse supervisor before submitting.")
                                         :say("复测原件未上传，请核对照片后重试。","The reinspection original was not uploaded. Check the photo and retry.")});
                                     } finally {
-                                      if(data.reinspection){setPendingProof(null);input.value="";}
+                                      setPendingProof(null);
+                                      input.value = "";
                                     }
                                   }}
                                 />
@@ -1371,7 +1439,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                               {proofError?.key===rowKey&&<span role="alert" className="bad small">{proofError.message}</span>}
                               <Action
                                 primary
-                                disabled={savingKey === rowKey||pendingProof===rowKey||proofError?.key===rowKey}
+                                disabled={savingKey !== null || pendingProof === rowKey || proofError?.key === rowKey}
                                 run={() => saveSingleCheck(String(m.id), c, attempts.length, nextFocusKey)}
                               >
                                 {savingKey === rowKey ? say("保存中…", "Saving…") : say("保存实测 (Enter)", "Save result (Enter)")}
@@ -1386,7 +1454,10 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                               mediaId={String(latestResult.evidence_ids[0])}
                               annotations={annotationsByKey[rowKey] ?? (Array.isArray(latestResult.details?.annotations) ? latestResult.details.annotations : [])}
                               onChange={(next) => {
-                                if (writable) setAnnotationsByKey((prev) => ({ ...prev, [rowKey]: next }));
+                                if (writable) {
+                                  markEdited(rowKey);
+                                  setAnnotationsByKey(prev => ({ ...prev, [rowKey]: next }));
+                                }
                               }}
                             />
                           </div>
@@ -1584,9 +1655,10 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
             })}
           </Panel>}
           <Panel title={say("提交复核前检查", "Ready for review?")}>
-            {offlineStore.pending.length > 0 && <p role="status">{say("离线记录尚未同步。请先联网同步，再提交复核。", "Sync offline records before submitting for review.")}</p>}
+            {switchBlocked && <p role="status">{leaveError}</p>}
+            {pendingCount > 0 && <p role="status">{say("离线记录尚未同步。请先联网同步，再提交复核。", "Sync offline records before submitting for review.")}</p>}
             {openExceptions.length > 0 && <p role="status">{say("请先处理未关闭的异常", "Resolve open exceptions before submission")}: {openExceptions.length}</p>}
-            {completeness.ok && openExceptions.length === 0 && offlineStore.pending.length === 0 ? (
+            {completeness.ok && openExceptions.length === 0 && !blockReview ? (
               <div className="notice">{say("所有必测项、证据图、追加指令已读确认与阻断异常均已齐备。", "Required checks, photos and acknowledgements are complete. No blocking exceptions remain.")}</div>
             ) : (
               <div style={{ display: "grid", gap: 4, marginBottom: 8 }}>
@@ -1599,7 +1671,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
             )}
             <Action
               primary
-              disabled={!writable || !completeness.ok || openExceptions.length > 0 || offlineStore.pending.length > 0 || pendingProof!==null || Boolean(proofError)}
+              disabled={!writable || !completeness.ok || openExceptions.length > 0 || blockReview || Boolean(proofError)}
               run={async () => {
                 await request(`/staff/inspection-tasks/${id}/submit`, "POST", { revision: Number(data.revision) });
                 reload();
@@ -1618,6 +1690,7 @@ export function OrderInspectionRouter({ orderRef, actor }: { orderRef: string; a
   const { say, formatStateLabel } = useInspectionLabels();
   const { data, error, reload } = useLoad(`/staff/orders/${encodeURIComponent(orderRef)}/inspection`);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [switchBlocked, setSwitchBlocked] = useState(false);
 
   if (error) return <ErrorBlock error={error} />;
   if (!data) return <div className="panel">{say("正在加载订单质检工作台调度…", "Loading inspection tasks…")}</div>;
@@ -1640,12 +1713,14 @@ export function OrderInspectionRouter({ orderRef, actor }: { orderRef: string; a
   return (
     <div style={{ display: "grid", gap: 12 }}>
       <Panel title={say(`订单 ${data.order?.public_no ?? orderRef} · 多任务切换索引 (${tasks.length} 项)`, `Order ${data.order?.public_no ?? orderRef} · Inspection tasks (${tasks.length})`)}>
+        {switchBlocked && <p role="status">{say("当前实物仍有未保存的修改，请先保存再切换。", "Save changes to this sample before switching tasks.")}</p>}
         <div className="actions" style={{ flexWrap: "wrap" }}>
           {tasks.map((t: Row) => (
             <button
               key={String(t.id)}
               type="button"
               className={String(t.id) === activeTaskId ? "button sm primary" : "button sm"}
+              disabled={switchBlocked && String(t.id) !== activeTaskId}
               onClick={() => setSelectedTaskId(String(t.id))}
             >
               {t.reinspection_code?`${say("复测","Reinspection")} ${t.reinspection_code} · `:t.original_inspection?say("原检 · ","Original inspection · "):""}
@@ -1654,7 +1729,7 @@ export function OrderInspectionRouter({ orderRef, actor }: { orderRef: string; a
           ))}
         </div>
       </Panel>
-      <ThreeColumnInspectionWorkbench key={activeTaskId} id={activeTaskId} actor={actor} />
+      <ThreeColumnInspectionWorkbench key={activeTaskId} id={activeTaskId} actor={actor} onSwitchBlockedChange={setSwitchBlocked} />
     </div>
   );
 }

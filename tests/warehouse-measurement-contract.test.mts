@@ -3,6 +3,10 @@ import { test } from "node:test";
 import {
   confirmedInspectionDraft, inspectionBindings, inspectionDraftReading, inspectionFocusTarget, sameInspectionTarget,
 } from "../app/warehouse-inspection-focus";
+import {
+  advanceInspectionQueue, readOfflineQueue, saveInspectionItem, verifiedInspectionReplay, writeOfflineQueue,
+  type OfflineQueueItem, type OfflineQueueStore,
+} from "../app/warehouse-inspection-queue";
 import { evaluateBenchmarkMeasurement, parseMeasurementSelection } from "../packages/core/measurement-execution";
 
 test("QC-AUD-010: archived methods and asymmetric limits determine the signed deviation in the actual unit", () => {
@@ -131,4 +135,75 @@ test("H08: preview only the bound edit, preserving typed precision, zero and a c
   for (const mismatch of [{ taskId: "new" }, { pointId: "P03" }, { component: "a" }, { checkKey: "height" }]) {
     assert.equal(inspectionDraftReading({ ...target, ...mismatch }, draft, "cm"), null);
   }
+});
+
+function queueItem(client_seq: number, item_key: string): OfflineQueueItem {
+  return { client_seq, revision: 4, created_at: "2026-12-13T00:00:00Z", results: [
+    { component: "measurement", item_key, attempt: 2, method: "Flat tape", status: "RECORDED",
+      typed_value: 54.5, unit: "cm", evidence_ids: ["new-photo"], details: { note_zh: "平铺" } },
+  ] };
+}
+
+test("H09: unavailable, damaged, changed and non-persistent storage must not report a saved draft", async () => {
+  const denied = () => { throw new Error("denied"); };
+  const empty: OfflineQueueStore = { next_seq: 1, pending: [] };
+  const entry = queueItem(1, "chest");
+  const next = { next_seq: 2, pending: [entry] };
+  let raw: string | null = null;
+  const storage = { getItem: () => raw, setItem: (_: string, value: string) => { raw = value; } };
+  assert.deepEqual(readOfflineQueue("task", () => storage), empty);
+  assert.equal(readOfflineQueue("task", denied), null);
+  for (const invalid of ["", "{", "{}", "null", JSON.stringify({ next_seq: 2, pending: [entry, entry] }),
+    JSON.stringify({ next_seq: 1, pending: [entry] }), JSON.stringify({ next_seq: 2, pending: [{}] }),
+    JSON.stringify({ next_seq: 3, pending: [entry, { ...entry, client_seq: 2 }] })]) {
+    raw = invalid;
+    assert.equal(readOfflineQueue("task", () => storage), null);
+    assert.equal(writeOfflineQueue("task", empty, next, () => storage), false);
+    assert.equal(raw, invalid);
+  }
+  raw = null;
+  for (const fail of [denied, () => undefined]) {
+    const status = await saveInspectionItem(empty, entry, async () => "unavailable",
+      updated => writeOfflineQueue("task", empty, updated, () => ({ ...storage, setItem: fail })));
+    assert.equal(status, "storage-failed");
+    assert.deepEqual(entry.results[0].evidence_ids, ["new-photo"]);
+  }
+  assert.equal(writeOfflineQueue("task", empty, next, () => storage), true);
+  assert.equal(writeOfflineQueue("task", empty, empty, () => storage), false);
+  assert.deepEqual(readOfflineQueue("task", () => storage), next);
+});
+
+test("H09: a failed first upload keeps later saves behind it, even after transport recovers", async () => {
+  let queue: OfflineQueueStore = { next_seq: 1, pending: [] };
+  const sent: number[] = [];
+  const persist = (next: OfflineQueueStore) => { queue = next; return true; };
+  const original = queueItem(1, "chest");
+  await saveInspectionItem(queue, original, async entry => { sent.push(entry.client_seq); return "unavailable"; }, persist);
+  const online = async (entry: OfflineQueueItem) => { sent.push(entry.client_seq); return "accepted" as const; };
+  await saveInspectionItem(queue, queueItem(2, "sleeve"), online, persist);
+  assert.equal(await saveInspectionItem(queue, queueItem(3, "chest"), online, persist), "blocked");
+  assert.equal(await saveInspectionItem(queue, queueItem(3, "length"), online, () => false), "storage-failed");
+  assert.deepEqual(sent, [1]);
+  assert.deepEqual(queue.pending.map(item => item.client_seq), [1, 2]);
+  assert.deepEqual(queue.pending[0], original);
+  const tail = advanceInspectionQueue(queue);
+  assert.deepEqual(tail.pending.map(item => [item.client_seq, item.revision]), [[2, 5]]);
+  assert.equal(queue.pending[1].revision, 4);
+  assert.deepEqual(advanceInspectionQueue(tail), { next_seq: 3, pending: [] });
+});
+
+test("H09: a sequence replay alone cannot consume another actor's, round's or sample's evidence", async () => {
+  const entry = queueItem(1, "chest");
+  const row = { ...entry.results[0], id: "saved", recorded_by: "operator", current_round: true };
+  const task = { id: "task", revision: 5, last_sync_client_seq: "1", results: [row] };
+  assert.equal(verifiedInspectionReplay(entry, "task", "operator", task), true);
+  for (const mismatch of [{ id: "sibling" }, { revision: 6 }, { last_sync_client_seq: "2" }, { results: [] }]) {
+    assert.equal(verifiedInspectionReplay(entry, "task", "operator", { ...task, ...mismatch }), false);
+  }
+  for (const mismatch of [{ recorded_by: "other" }, { current_round: false }, { component: "sample-b" },
+    { attempt: 1 }, { typed_value: 55 }, { evidence_ids: ["old-photo"] }, { details: { note_zh: "不同" } }]) {
+    assert.equal(verifiedInspectionReplay(entry, "task", "operator", { ...task, results: [{ ...row, ...mismatch }] }), false);
+  }
+  assert.equal(await saveInspectionItem({ next_seq: 1, pending: [] }, entry, async () => "conflict",
+    () => assert.fail("unverified receipt must not be treated as saved")), "conflict");
 });
