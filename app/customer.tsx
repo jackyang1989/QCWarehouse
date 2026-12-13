@@ -331,7 +331,8 @@ function CustomerBatchDrawer({
   const activeItems:Row[]=(d?.items??[]).filter((i:Row)=>!i.released_at);
   const unshippedItems=activeItems.filter((i:Row)=>!i.shipped);
   const hasShipped=activeItems.some((i:Row)=>Boolean(i.shipped));
-  const canAmend=Boolean(d&&["draft","confirmed","quoted","paid"].includes(d.state)&&unshippedItems.length>0);
+  const pickup=typeof d?.pickup_channel==="string" && Boolean(d.pickup_channel);
+  const canAmend=Boolean(d&&!pickup&&["draft","confirmed","quoted","paid"].includes(d.state)&&unshippedItems.length>0);
   const dest=d?.destination_snapshot??{};
   const signedShipment=d?.shipments?.find((shipment:Row)=>shipment.pickup_receipt);
   const allBatchItems:Row[]=d?.items??[];
@@ -355,13 +356,18 @@ function CustomerBatchDrawer({
     {d&&<>
       <div className="panel" style={{margin:0}}>
         <div className="row">
-          <div><strong>{signedShipment?shipmentPresentation(signedShipment,locale).method:label(d.action)}</strong> <span className="code">#{d.id.slice(0,8)}</span></div>
+          <div><strong>{signedShipment?shipmentPresentation(signedShipment,locale).method:pickup?copy("预约取件","Scheduled pickup"):label(d.action)}</strong> <span className="code">#{d.id.slice(0,8)}</span></div>
           <Tag>{label(d.state)}</Tag>
         </div>
-        {!signedShipment&&<p className="small muted" style={{marginTop:8}}>
+        {!signedShipment&&!pickup&&<p className="small muted" style={{marginTop:8}}>
           <strong>{copy("目的地","Destination")}:</strong> {dest.recipient??"—"} · {dest.phone??"—"} · {dest.address??"—"}{dest.member_code?` · ${copy("会员号","Member")} ${dest.member_code}`:""}
         </p>}
-        {d.state==="draft"&&<Action primary run={async()=>{
+        {pickup&&!["completed","cancelled","superseded"].includes(d.state)&&<p className="small">
+          {copy("请从待取件预约管理取件人、授权或取消未取实物。不在这里改寄送地址。",
+            "Manage collectors, authorization or cancellation of uncollected items from your pickup bookings, not from the shipping address form.")}
+          {" "}<Link href="/shipments" onClick={onClose}>{copy("发运与取件","Shipments and pickup")}</Link>
+        </p>}
+        {!pickup&&d.state==="draft"&&<Action primary run={async()=>{
           await request(`/dispatch-batches/${d.id}/confirm`,"POST",{revision:d.revision});
           view.reload();onSaved?.();
         }}>Confirm batch for warehouse quoting</Action>}
