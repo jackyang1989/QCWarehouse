@@ -736,8 +736,15 @@ test("T47-3 (ADR-02/REG12): immutable dispatch/quote snapshots on address edit, 
   assert(settled.funds_received_at instanceof Date);
   assert.equal(settled.batch_state,"paid");
 
-  const paidAmended = await custA.client.fetch(`/dispatch-batches/${batch.body.batch_id}/amend`, {
+  const paidBatch = await custA.client.fetch(`/dispatch-batches/${batch.body.batch_id}`);
+  const staleAmend = await custA.client.fetch(`/dispatch-batches/${batch.body.batch_id}/amend`, {
     revision: reQuoted.body.revision,
+    address_book_id: editedAddr1.body.id,
+    reason: "Changed forwarder after payment before packing",
+  }, "POST", 409);
+  assert.equal(staleAmend.body.error.code,"VERSION_CONFLICT");
+  const paidAmended = await custA.client.fetch(`/dispatch-batches/${batch.body.batch_id}/amend`, {
+    revision: paidBatch.body.revision,
     address_book_id: editedAddr1.body.id,
     reason: "Changed forwarder after payment before packing",
   });
