@@ -18,7 +18,7 @@ import {
 import { staffAccess } from "./staff-access";
 import { reinspectionSummarySql } from "./report-reinspection";
 import { computeEffectiveStaffPermissions } from "./rbac-admin";
-import { caseDetail, currentPublicReviewResult, customerTeamLabels, needsPublicReviewResult } from "./tickets";
+import { caseDetail, currentPublicReviewResult, customerTeamLabels, needsPublicReviewResult, writeStaffTicket } from "./tickets";
 import {
   createReceivableObligation,
   createSecondaryBillingStatement,
@@ -1581,6 +1581,18 @@ export const mergeTicketsSchema = z.object({
 const duplicateContextKeys = [
   "parcel_advice_id", "shipment_id", "statement_id", "follow_up_of_ticket_id",
   "business_report_id", "warehouse_item_id", "affected_release_id", "report_review_intent", "after_sales_kind",
+  "discrepancy_resolution", "public_inquiry", "contact_email", "category_id", "sample_count",
+];
+// Only ordinary support and verified review writers are eligible. In particular,
+// ownership proofs, late parcels and inspection instructions have independent
+// decision records. Reclassification must never turn those into generic cases.
+const supportDetailKeys = [
+  ...duplicateContextKeys, "follow_up_of_public_no", "proactive", "manual_external_log", "channel",
+  "category_labels", "email_key", "browser_key",
+];
+const reinspectionDetailKeys = [
+  "after_sales_kind", "reinspection_scope", "reinspection_item_ids", "reason", "platform_fault", "restricted_item",
+  "stage", "refundable_ratio", "recommended_refund_cents", "follow_up_of_ticket_id", "follow_up_of_public_no",
 ];
 const reviewMergeSource = z.object({
   business_report_id: z.uuid(), warehouse_item_id: z.uuid(), affected_release_id: z.uuid(),
@@ -1591,12 +1603,15 @@ async function eligibleDuplicateTargets(
   db: DB, actor: Actor, sourceId: string, orgId: string | null, details: Record<string, unknown>, targetId?: string,
 ) {
   if (!orgId || !STAFF_SUPPORT_ROLES.some(role => actor.roles.includes(role))) return [];
+  if (!details || typeof details !== "object" || Array.isArray(details)) return [];
   // A legacy request with an unknown scope must remain independently actionable.
-  const review = needsPublicReviewResult(details);
-  if (details.after_sales_kind === "re_inspect") {
+  const orderReview = details.after_sales_kind === "re_inspect";
+  const review = needsPublicReviewResult(details) || "business_report_id" in details ||
+    "affected_release_id" in details || "report_review_intent" in details;
+  if (orderReview) {
     const items = z.array(z.uuid()).min(1).safeParse(details.reinspection_item_ids);
     if (!items.success || new Set(items.data).size !== items.data.length) return [];
-  } else if (review && !reviewMergeSource.safeParse(details).success) return [];
+  } else if ("after_sales_kind" in details || (review && !reviewMergeSource.safeParse(details).success)) return [];
 
   // Filter before pagination. On writes both tickets are already locked in UUID
   // order; re-evaluate the exact selected primary, not the last displayed list.
@@ -1608,7 +1623,13 @@ async function eligibleDuplicateTargets(
        AND s.state IN ('open','waiting_internal','waiting_customer')
        AND p.state IN ('open','waiting_internal','waiting_customer')
        AND (s.assignee_id IS NULL OR s.assignee_id=$4 OR $5)
-       AND s.category=p.category AND s.taxonomy_code IS NOT DISTINCT FROM p.taxonomy_code
+       AND (coalesce(p.assignee_id,s.assignee_id) IS NULL OR EXISTS (
+         SELECT 1 FROM users u JOIN staff_roles r ON r.user_id=u.id
+         WHERE u.id=coalesce(p.assignee_id,s.assignee_id) AND u.status='active' AND r.role IN ('support','super_admin')))
+       AND s.category<>'identity_unclear' AND s.category=p.category AND s.taxonomy_code IS NOT DISTINCT FROM p.taxonomy_code
+       AND CASE WHEN jsonb_typeof(s.details)='object' AND jsonb_typeof(p.details)='object'
+                THEN (s.details - $8::text[])='{}'::jsonb AND (p.details - $8::text[])='{}'::jsonb
+                ELSE false END
        AND s.warehouse_id IS NOT DISTINCT FROM p.warehouse_id
        AND s.order_id IS NOT DISTINCT FROM p.order_id AND (NOT $6 OR s.order_id IS NOT NULL)
        AND NOT EXISTS (SELECT 1 FROM unnest($7::text[]) AS scope(key)
@@ -1623,7 +1644,8 @@ async function eligibleDuplicateTargets(
                        AND c.status NOT IN ('completed','cancelled'))
        AND NOT EXISTS (SELECT 1 FROM ticket_merge_links l WHERE l.target_ticket_id=s.id)
      ORDER BY p.created_at DESC, p.id DESC LIMIT 100`,
-    [sourceId, orgId, targetId ?? null, actor.id, actor.roles.includes("super_admin"), review, duplicateContextKeys],
+    [sourceId, orgId, targetId ?? null, actor.id, actor.roles.includes("super_admin"), review, duplicateContextKeys,
+      orderReview ? reinspectionDetailKeys : supportDetailKeys],
   )).rows;
 }
 
@@ -1643,9 +1665,12 @@ export async function mergeDuplicateTickets(db: DB, actor: Actor, sourceTicketId
       public_no: string;
       org_id: string | null;
       state: string;
+      revision: number;
+      assignee_id: string | null;
       merged_into_ticket_id: string | null;
       details: Record<string, unknown>;
-    }>(`SELECT id, public_no, org_id, state, merged_into_ticket_id, details FROM tickets WHERE id IN ($1, $2) ORDER BY id ASC FOR UPDATE`, [
+    }>(`SELECT id, public_no, org_id, state, revision, assignee_id, merged_into_ticket_id, details
+        FROM tickets WHERE id IN ($1, $2) ORDER BY id ASC FOR UPDATE`, [
       firstId,
       secondId,
     ])
@@ -1664,6 +1689,15 @@ export async function mergeDuplicateTickets(db: DB, actor: Actor, sourceTicketId
   const eligible = await eligibleDuplicateTargets(db, actor, source.id, source.org_id, source.details, target.id);
   guard(eligible.length === 1, "SUPPORT_CONTEXT_MISMATCH",
     "Keep both cases open unless they cover the same issue and scope without leaving work behind.", 409);
+
+  // Keep an existing primary owner. If only the duplicate was claimed, transfer
+  // responsibility through the normal assignment checks and history atomically.
+  if (source.assignee_id && !target.assignee_id) {
+    await writeStaffTicket(db, actor, target.id, {
+      kind: "assign", revision: target.revision, assignee_id: source.assignee_id,
+      body: `Retained the owner of merged case ${source.public_no}.`,
+    });
+  }
 
   await db.query(
     `INSERT INTO ticket_merge_links (source_ticket_id, target_ticket_id, org_id, reason, merged_by)

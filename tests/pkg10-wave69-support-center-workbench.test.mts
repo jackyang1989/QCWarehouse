@@ -1298,6 +1298,15 @@ test("COM21: merge only a live duplicate of the same review, preserving its hist
   assert.equal(duplicate.related_cases.find((t:{relation:string})=>t.relation==="primary").id,primary.id);
   assert.deepEqual(duplicate.events,original.events);
   assert.equal(kept.state,"open");
+  assert.equal(kept.assigned,true);
+  assert.equal(kept.events.length,1);
+  const handoff=(await staff.fetch(work(primary.id))).body;
+  assert.equal(handoff.assignee_id,support1.userId);
+  assert.equal(handoff.revision,primary.revision+1);
+  const assigned=handoff.lifecycle_history.filter((h:{event_type:string})=>h.event_type==="staff_assign");
+  assert.equal(assigned.length,1);
+  assert.equal(assigned[0].from_assignee_id,null);
+  assert.equal(assigned[0].to_assignee_id,support1.userId);
   assert.equal(kept.review_result_required,true);
   assert.equal(kept.review_result_event_id,null);
   await admin.fetch("/staff/tickets/"+primary.id+"/events",{
@@ -1312,6 +1321,78 @@ test("COM21: merge only a live duplicate of the same review, preserving its hist
   assert.equal((await read(primary.id)).state,"closed");
   assert.equal((await read(source.id)).merged_into_ticket_id,primary.id);
   await deny(follow.id,successor.id);
+});
+
+test("COM21: dedicated decisions and unknown business scopes cannot be closed by a duplicate merge", async () => {
+  const c=custA.client, staff=support1.client;
+  const work=(id:string)=>"/staff/support/tickets/"+id;
+  const verifySeparate=async(first:string,second:string)=>{
+    assert.notEqual(first,second);
+    for(const [from,to] of [[first,second],[second,first]]) {
+      const original=(await staff.fetch(work(from))).body;
+      assert.ok(!original.duplicate_candidates.some((row:{id:string})=>row.id===to));
+      const denied=await staff.fetch(work(from)+"/merge",{
+        target_ticket_id:to,reason:"Checking duplicate eligibility.",
+      },"POST",409);
+      assert.equal(denied.body.error.code,"SUPPORT_CONTEXT_MISMATCH");
+      const current=(await staff.fetch(work(from))).body;
+      assert.equal(current.merged_into_ticket_id,null);
+      assert.equal(current.revision,original.revision);
+      assert.equal(current.state,original.state);
+      assert.deepEqual(current.lifecycle_history,original.lifecycle_history);
+    }
+  };
+  const claim=async()=>photoPost(c,"/me/intake-claims",{
+    tracking_no:"QCW69"+randomUUID().slice(0,8).toUpperCase(),carrier_code:"zto",
+  });
+  const a=await claim(), b=await claim();
+  const ownership=async(id:string)=>(await c.fetch("/cases/"+id)).body.ownership_review;
+  const first=await ownership(a.id), second=await ownership(b.id);
+  assert.notEqual(first.proof_id,second.proof_id);
+  await verifySeparate(a.id,b.id);
+  assert.deepEqual(await ownership(a.id),first);
+  assert.deepEqual(await ownership(b.id),second);
+
+  const order=await seedOrderWithReport(custA.orgId,custA.userId,"stored");
+  const instruction=async(body:string)=>
+    (await c.fetch("/orders/"+order.orderId+"/inspection-instructions",{body},"POST",201)).body;
+  const sleeve=await instruction("请确认袖口的缝线。"),zip=await instruction("请确认拉链的缝线。");
+  assert.notEqual(sleeve.instruction_id,zip.instruction_id);
+  await verifySeparate(sleeve.id,zip.id);
+  assert.equal((await c.fetch("/cases/"+sleeve.id)).body.order_instruction.decision,null);
+
+  // Isolated historical intake and legacy records, not a new intake or a decision.
+  const historical=async(details:Record<string,unknown>)=>{
+    const id=randomUUID();
+    await pool.query(`INSERT INTO tickets(id,public_no,org_id,order_id,category,state,subject,details)
+      VALUES($1,$2,$3,$4,'receipt_mismatch','waiting_customer','Check the parcel',$5)`,
+      [id,"C-69-"+id.slice(0,8),custA.orgId,order.orderId,details]);
+    return id;
+  };
+  const late=()=>historical({late_comparison_parcel:true,package_id:randomUUID(),scope_revision_id:randomUUID()});
+  await verifySeparate(await late(),await late());
+  const ordinary=await historical({});
+  await verifySeparate(ordinary,await historical({proof_id:first.proof_id}));
+  await verifySeparate(ordinary,await historical({unmapped_case_id:randomUUID()}));
+});
+
+test("COM21: a merge preserves an existing primary owner and inherits the source owner, not the supervising admin", async () => {
+  const c=custA.client, admin=superAdmin.client;
+  const create=async(owner?:Client)=>{
+    const t=(await c.fetch("/me/support/cases",{subject:"Same shipping question",message:"Please check my shipping date."},"POST",201)).body;
+    if(owner)await owner.fetch("/staff/tickets/"+t.id+"/events",{revision:t.revision,kind:"claim"});
+    return "/staff/support/tickets/"+t.id;
+  };
+  for(const owner of [undefined,support2.client]){
+    const source=await create(support1.client),primary=await create(owner);
+    const before=(await admin.fetch(primary)).body;
+    await admin.fetch(source+"/merge",{target_ticket_id:before.id,reason:"Same shipping question confirmed."});
+    const after=(await admin.fetch(primary)).body;
+    assert.equal(after.assignee_id,owner?support2.userId:support1.userId);
+    assert.equal(after.revision,before.revision+(owner?0:1));
+    assert.equal(after.state,before.state);
+    assert.equal(after.lifecycle_history.filter((h:{event_type:string})=>h.event_type==="staff_assign").length,owner?0:1);
+  }
 });
 
 test("COM21: order reinspection merges compare the original sample set, not today's entire order", async () => {
