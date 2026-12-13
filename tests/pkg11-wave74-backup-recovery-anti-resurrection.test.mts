@@ -747,7 +747,8 @@ test("T74-6 controlled schedule captures an encrypted independent dump and media
 test("T74-7 PAGE-M28 shows only current verified recovery evidence and does not mistake configured storage for proof", async () => {
   const { createElement } = await import("react");
   const { renderToStaticMarkup } = await import("react-dom/server");
-  const { BackupOverviewPanel } = await import("../app/admin-backups");
+  const { BackupOverviewPanel, settleBackupOverviewWrite } = await import("../app/admin-backups");
+  const { RequestError } = await import("../app/ui");
   const { LocaleContext } = await import("../app/locale-context");
   const pending = { id: "current-approval", requested_by: "requester", target_environment: "safe-test-target",
     status: "pending_approval", evidence_verified: false };
@@ -763,6 +764,9 @@ test("T74-7 PAGE-M28 shows only current verified recovery evidence and does not 
   const configured = render("en-US");
   assert.match(configured, /class="tag yellow">Configured; recoverability not verified/);
   assert.match(configured, /The recovery evidence is not currently verified/);
+  assert.match(configured, /Latest recoverable snapshot and targets/);
+  assert.doesNotMatch(configured, /最近可恢复快照与目标|awaiting_restore_drill/);
+  assert.match(render("zh-CN"), /最近可恢复快照与目标/);
   assert.doesNotMatch(configured, /Approve recovery runbook/);
   assert.match(configured, /candidate-recovery-verified-step/);
 
@@ -778,4 +782,21 @@ test("T74-7 PAGE-M28 shows only current verified recovery evidence and does not 
   assert.match(verified, /class="tag green">Current copy verified/);
   assert.match(verified, /Approve recovery runbook/);
   assert.doesNotMatch(verified, /candidate-recovery-verified-step/);
+
+  const writes: string[] = [];
+  const reload = () => { writes.push("reload"); };
+  for (const status of [401, 403, 409, undefined]) {
+    writes.length = 0;
+    const result = await settleBackupOverviewWrite(async () => {
+      writes.push("write rejected");
+      throw new RequestError("Approval is no longer current", "BACKUP_NOT_RESTORE_VERIFIED", status);
+    }, reload);
+    assert.deepEqual(result, { ok: false, error: "Approval is no longer current" });
+    assert.deepEqual(writes, ["write rejected", "reload"]);
+  }
+  writes.length = 0;
+  await settleBackupOverviewWrite(async () => { throw new RequestError("Missing reason", "VALIDATION_FAILED", 422); }, reload);
+  assert.deepEqual(writes, [], "Validation must not erase entered fields by reloading the overview");
+  assert.deepEqual(await settleBackupOverviewWrite(async () => { writes.push("write succeeded"); }, reload), { ok: true });
+  assert.deepEqual(writes, ["write succeeded", "reload"]);
 });
