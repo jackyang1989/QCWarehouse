@@ -2191,6 +2191,22 @@ button.option-card.disabled, .option-card.disabled {
   .workspace-main { padding-top: 20px; }
   .fields, .fields.three, .grid.cols2, .grid.cols3, .grid.cols4, .land-services, .land-process, .land-report, .report-guide, .process-detail { grid-template-columns: 1fr; }
   .wizard-categories, .wizard-services { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+
+  /* H16: shrink the grid tracks, not the scrollable tables inside the panels. */
+  .view-warehouse-identify .grid.cols2,
+  .view-warehouse-identify .grid.cols2 > div,
+  .view-warehouse-identify .form,
+  .view-warehouse-identify .fields,
+  .view-warehouse-identify .panel label:not(.check) { grid-template-columns: minmax(0, 1fr); }
+  .view-warehouse-identify .fields { min-width: 0; }
+  .view-warehouse-identify .card > .action-wrap { max-width: 100%; flex-wrap: wrap; }
+  .view-warehouse-identify .form .button {
+    max-width: 100%;
+    height: auto;
+    padding-block: 8px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 @media (max-width: 767px) {
   .steps .step span:not(.n) { display: none; }

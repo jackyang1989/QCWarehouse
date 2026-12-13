@@ -1619,7 +1619,8 @@ test("T42-9: a verified late comparison parcel returns to counting, never to the
   const denied=await receiverB.fetch(path+"/late-sample-review",review,"POST",403);
   assert.equal(denied.body.error.code,"WAREHOUSE_SCOPE_DENIED");
   assert.deepEqual(await intakeEvidence(late.id),held);
-  const {body:released}=await receiverA.fetch(path+"/late-sample-review",review);
+  const reviewKey=randomUUID(),countKey=randomUUID(),finishKey=randomUUID();
+  const {body:released}=await receiverA.fetch(path+"/late-sample-review",review,"POST",200,reviewKey);
   const cleared=await intakeEvidence(late.id);
   assert.equal(cleared.state,"checked_in");
   assert.equal(cleared.unpack_status,"pending");
@@ -1637,16 +1638,15 @@ test("T42-9: a verified late comparison parcel returns to counting, never to the
   };
   await restoreHistoricalFlag(late.id,"pending");
   assert.equal(await effective(late.id),"pending");
-  const {body:counted}=await receiverA.fetch(path+"/items",{
-    revision:released.revision,items:[oldIntakeItem(locPostAId)],
-  },"POST",201);
+  const count={revision:released.revision,items:[oldIntakeItem(locPostAId)]};
+  const {body:counted}=await receiverA.fetch(path+"/items",count,"POST",201,countKey);
   assert.equal(counted.item_ids.length,1);
   assert.equal((await intakeEvidence(late.id)).unpack_status,"in_progress");
   await restoreHistoricalFlag(late.id,"in_progress");
   assert.equal(await effective(late.id),"in_progress");
-  const {body:finished}=await receiverA.fetch(`/staff/receiving/packages/${late.id}/unpack`,{
-    revision:counted.revision,complete_unpack:true,
-  },"POST",201);
+  const modern=`/staff/receiving/packages/${late.id}/unpack`;
+  const finish={revision:counted.revision,complete_unpack:true};
+  const {body:finished}=await receiverA.fetch(modern,finish,"POST",201,finishKey);
   assert.equal(finished.physical_units_created,0);
   assert.equal(finished.unpack_status,"contents_mapped");
   assert.equal((await intakeEvidence(late.id)).units,1);
@@ -1679,4 +1679,99 @@ test("T42-9: a verified late comparison parcel returns to counting, never to the
   assert.equal(quarantined.location_id,locQuarAId);
   assert.equal(quarantined.warehouse_id,whAId);
   assert.deepEqual(await signedScope(),before);
+
+  // All three receipts belong to the same staff identity and parcel. A new
+  // session after reassignment must honor today's warehouse scope, while
+  // returning to A must still yield the original receipts without new stock.
+  const receipts=[
+    [path+"/late-sample-review",review,reviewKey,200,released],
+    [path+"/items",count,countKey,201,counted],
+    [modern,finish,finishKey,201,finished],
+  ] as const;
+  const facts=async()=>({
+    parcel:await intakeEvidence(late.id),
+    ticket:(await pool.query(`select id,revision,state,details->>'warehouse_verified_at' verified,
+        (select count(*) from ticket_events where ticket_id=k.id) messages,
+        (select count(*)::int from outbox_events where type='ticket.reply'
+          and payload->>'dedupe_key'='late-parcel-verified:'||k.id::text) replies
+      from tickets k where k.order_id=$1 and k.details->>'package_id'=$2 and k.details->>'late_comparison_parcel'='true'`,[orderId,late.id])).rows,
+    keys:(await pool.query(`select key,request_hash,created_at from idempotency_keys
+      where key=any($1::text[]) order by key`,[[reviewKey,countKey,finishKey]])).rows,
+  });
+  const sealed=await facts();
+  assert.equal(sealed.ticket.length,1);
+  assert.equal(sealed.ticket[0].replies,1);
+  assert.equal(sealed.keys.length,3);
+  const replay=async(session:Client,allowed:boolean)=>{
+    for(const [route,body,key,status,original] of receipts) {
+      const result=await session.fetch(route,body,"POST",allowed?status:403,key);
+      if(allowed) assert.deepEqual(result.body,original);
+      else {
+        assert.deepEqual(Object.keys(result.body),["error"]);
+        assert.equal(result.body.error.code,"WAREHOUSE_SCOPE_DENIED");
+      }
+    }
+    assert.deepEqual(await facts(),sealed);
+    assert.deepEqual(await signedScope(),before);
+  };
+  await replay(receiverA,true);
+  const changed=await receiverA.fetch(modern,{...finish,revision:finish.revision+1},"POST",409,finishKey);
+  assert.equal(changed.body.error.code,"IDEMPOTENCY_CONFLICT");
+  await receiverA.fetch(modern,{...finish,revision:0},"POST",422,finishKey);
+  const reassign=async(from:string,to:string)=>{
+    const updated=await pool.query(`update staff_profiles set allowed_warehouse_ids=array[$2::text]
+      where user_id=$1 and allowed_warehouse_ids=array[$3::text] returning work_email::text email`,[receiverAId,to,from]);
+    assert.equal(updated.rowCount,1);
+    const email=`w42-rec-a-${receiverAId.slice(0,8)}@qcw.test`;
+    assert.equal(updated.rows[0].email,email);
+    const current=new Client();
+    await current.loginEmail(email);
+    return current;
+  };
+  // Wait for the actual synthetic transaction, not a guessed interval. Sign
+  // out normally while a read of the old receipt is queued behind each lock.
+  const logoutDuringRetry=async(session:Client,barrier:"key"|"parcel")=>{
+    const [route,body,key]=barrier==="key"?receipts[1]:receipts[2];
+    const blocker=await pool.connect();
+    let pending:ReturnType<Client["fetch"]>|undefined;
+    try {
+      await blocker.query("begin");
+      if(barrier==="key") {
+        const {lock}=await import("../packages/core/common");
+        await lock(blocker,receiverAId+":POST:"+route+":"+key);
+      } else {
+        assert.equal((await blocker.query("select id from packages where id=$1 for update",[late.id])).rowCount,1);
+      }
+      pending=session.fetch(route,body,"POST",401,key);
+      // Defer assertion failures until after releasing the test barrier.
+      void pending.catch(()=>{});
+      let waiting=false;
+      const deadline=Date.now()+5000;
+      while(!waiting && Date.now()<deadline) {
+        waiting=(await blocker.query(`select exists(
+          select 1 from pg_locks b join pg_locks w on b.locktype=w.locktype and
+            (b.transactionid=w.transactionid or (b.database=w.database and b.classid=w.classid
+              and b.objid=w.objid and b.objsubid=w.objsubid))
+          where b.pid=pg_backend_pid() and b.granted and not w.granted and b.locktype=$1
+        ) waiting`,[barrier==="key"?"advisory":"transactionid"])).rows[0].waiting;
+        if(!waiting) await new Promise(resolve=>setTimeout(resolve,10));
+      }
+      assert(waiting,"Receipt retry must reach its "+barrier+" barrier.");
+      assert.equal((await session.fetch("/auth/logout",{})).body.ok,true);
+    } finally {
+      await blocker.query("rollback");
+      blocker.release();
+    }
+    assert(pending);
+    const result=await pending;
+    assert.deepEqual(Object.keys(result.body),["error"]);
+    assert.equal(result.body.error.code,"SIGN_IN_REQUIRED");
+    assert.deepEqual(await facts(),sealed);
+    assert.deepEqual(await signedScope(),before);
+  };
+  await logoutDuringRetry(receiverA,"key");
+  await replay(await reassign(whAId,whBId),false);
+  const restored=await reassign(whBId,whAId);
+  await replay(restored,true);
+  await logoutDuringRetry(restored,"parcel");
 });

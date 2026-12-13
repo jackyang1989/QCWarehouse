@@ -92,7 +92,7 @@ import {
   submitFreightVersionDraft,
 } from "./freight-engine";
 import { catalog, orderDetail, retiredOrderEntry } from "./orders";
-import { advise, assign, attachPackageOpenPhotos, bindUnmatchedPackageOwner, checkIn, customerIntakeClaims, decideIntakeClaim, getIntakeContext, identifyItem, intakeItems, linkParcelToOrder, lookup, quarantineItem, quarantinePackage, reportPackageQuantityDiscrepancy, requestIntakeClaim, reviewLateComparisonParcel, savePhoto, unassignItem, waybill } from "./intake";
+import { advise, assertIntakeParcelAccess, assign, attachPackageOpenPhotos, bindUnmatchedPackageOwner, checkIn, customerIntakeClaims, decideIntakeClaim, getIntakeContext, identifyItem, intakeItems, linkParcelToOrder, lookup, quarantineItem, quarantinePackage, reportPackageQuantityDiscrepancy, requestIntakeClaim, reviewLateComparisonParcel, savePhoto, unassignItem, waybill } from "./intake";
 import {
   acknowledgeReconciliationDiscrepancy,
   COMPENSATION_ACTION_KINDS,
@@ -1950,8 +1950,8 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     revision:revSchema,reason:z.string().trim().min(4).max(1000),location_id:idSchema.optional(),evidence_ids:z.array(idSchema).optional()
   }),(db,a,b)=>quarantinePackage(db,a,idSchema.parse(pkgQuarantine[1]),b));
   const lateComparison=path.match(/^\/staff\/packages\/([a-f0-9-]{36})\/late-sample-review$/i);
-  if(method==="POST"&&lateComparison) return extraWrite(req,path,actor,z.object({revision:revSchema,reason:z.string().trim().min(4).max(1000)}).strict(),
-    (db,a,b)=>reviewLateComparisonParcel(db,a,idSchema.parse(lateComparison[1]),b));
+  if(method==="POST"&&lateComparison) return parcelReceiptWrite(req,path,actor,lateComparison[1],
+    z.object({revision:revSchema,reason:z.string().trim().min(4).max(1000)}).strict(),reviewLateComparisonParcel);
   const pkgBindOwner=path.match(/^\/staff\/packages\/([a-f0-9-]{36})\/bind-owner$/i);
   if(method==="POST" && pkgBindOwner) return extraWrite(req,path,actor,z.object({
     revision:revSchema,receiving_code:z.string().trim().min(3).max(64),evidence_ids:z.array(idSchema).min(1),reason:z.string().trim().min(4).max(1000)
@@ -4924,7 +4924,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   const recvPkgUnpackRoute=path.match(/^\/staff\/receiving\/packages\/([a-f0-9-]{36})\/unpack$/i);
   if(method==="POST" && recvPkgUnpackRoute) {
-    return extraWrite(req,path,actor,unpackPackageSchema,(db,a,b)=>unpackPackageWithComponents(db,a,idSchema.parse(recvPkgUnpackRoute[1]),b),201);
+    return parcelReceiptWrite(req,path,actor,recvPkgUnpackRoute[1],unpackPackageSchema,unpackPackageWithComponents,201);
   }
   const pkgIdentifyRoute=path.match(/^\/staff\/packages\/([a-f0-9-]{36})\/identify$/i);
   if(method==="GET" && pkgIdentifyRoute) {
@@ -6589,6 +6589,49 @@ async function staffControlWrite<S extends z.ZodType>(req:Request,path:string,ac
   const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=schema.parse(await input(req));
   return json(await staffControlOnce(req,path,a,key,data,db=>run(db,a,data)),status);
 }
+// Resolve the original session after the key and parcel waits. Do not take
+// a staff-execution lock here: that would invert the staff control order.
+async function currentParcelReceiver(db:DB,actorId:string,sessionHash:string) {
+  const {rows:[current]}=await db.query<Actor & {available:boolean}>(`
+    select u.id,s.kind,null as org,array(select role from staff_roles where user_id=u.id) roles,
+      (p.user_id is null or (p.employment_status='active' and p.account_security_status='active')) available
+    from sessions s join users u on u.id=s.user_id and s.auth_version=u.auth_version
+      left join staff_profiles p on p.user_id=u.id
+    where s.token_hash=$1 and s.user_id=$2 and s.kind='staff' and u.status='active'
+      and s.revoked_at is null and s.expires_at>clock_timestamp()`,[sessionHash,actorId]);
+  guard(current,"SIGN_IN_REQUIRED","Sign in to continue.",401);
+  guard(current.available,"FORBIDDEN","The staff profile is no longer active.",403);
+  role(current,"receiver","warehouse_admin");
+  return current;
+}
+// A receipt proves a past write, not current access to the parcel. Inspect
+// only the request digest under the same key lock before reading any result.
+// New commands retain the domain's org -> parcel -> bin lock order.
+async function parcelReceiptOnce<T>(
+  db:DB,req:Request,a:Actor,id:string,scope:string,key:string,data:unknown,run:()=>Promise<T>,
+) {
+  await lock(db,scope+":"+key);
+  const {rows:[prior]}=await db.query<{request_hash:string}>(
+    "select request_hash from idempotency_keys where scope=$1 and key=$2 for share",[scope,key]);
+  if(prior) {
+    guard(prior.request_hash===hash(JSON.stringify(data)),"IDEMPOTENCY_CONFLICT","This key was used for a different request.");
+    role(a,"receiver","warehouse_admin");
+    const parcel=await one<{warehouse_id:string|null;location_id:string|null}>(db,
+      "select warehouse_id,location_id from packages where id=$1 for share",[id]);
+    const current=await currentParcelReceiver(db,a.id,hash(getCookie(req,"session")));
+    await assertIntakeParcelAccess(db,current,parcel);
+  }
+  return idempotent(db,scope,key,data,run);
+}
+async function parcelReceiptWrite<S extends z.ZodType>(
+  req:Request,path:string,actor:Actor|null,packageId:string,schema:S,
+  run:(db:DB,actor:Actor,id:string,data:z.output<S>)=>Promise<unknown>,status=200,
+) {
+  csrf(req);
+  const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key"));
+  const data=schema.parse(await input(req)),id=idSchema.parse(packageId);
+  return json(await transaction(db=>parcelReceiptOnce(db,req,a,id,a.id+":"+path,key,data,()=>run(db,a,id,data))),status);
+}
 async function extraWrite<S extends z.ZodType>(req:Request,path:string,actor:Actor|null,schema:S,run:(db:DB,actor:Actor,data:z.output<S>)=>Promise<unknown>,status=200) {
   csrf(req);
   const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=schema.parse(await input(req));
@@ -6751,6 +6794,7 @@ export async function handle(req:Request,path:string) {
       const run=()=>dispatch(db,a,args[0]??"",op.operationId,data,req);
       const scope=op.operationId==="confirmOcrCandidates"||op.operationId==="reconcileStripeStatus"
         ?a.id+":"+path:a.id+":"+req.method+":"+path;
+      if (key && op.operationId==="intakeItems") return parcelReceiptOnce(db,req,a,args[0],scope,key,data,run);
       if (op.operationId==="handover") {
         // Commit verified storage entries and refusal audit, but never cache
         // a blocked scan as success. All other errors retain normal rollback.
