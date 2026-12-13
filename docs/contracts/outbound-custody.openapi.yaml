@@ -185,6 +185,11 @@ components:
             properties:
               job:
                 type: object
+              customer_dispatch_notes:
+                description: Non-empty original customer notes from dispositions in this authorized warehouse job, not payment or release authority.
+                type: array
+                items:
+                  type: string
               prepaid_label_review:
                 anyOf:
                   - $ref: '#/components/schemas/PrepaidLabelReview'
