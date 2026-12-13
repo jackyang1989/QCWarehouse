@@ -1859,7 +1859,7 @@ export async function renderReportPdf(
     text: string,
     opts?: { size?: number; bold?: boolean; color?: ReturnType<typeof rgb>; repeatHeader?: string },
   ) => {
-    const size = opts?.size ?? 9;
+    const size = opts?.size ?? 10;
     const isBold = Boolean(opts?.bold);
     const color = opts?.color ?? rgb(0.12, 0.16, 0.23);
     const lineH = size + 4;
@@ -1880,7 +1880,7 @@ export async function renderReportPdf(
   ) => {
     if(!rows.length)return;
     const widths=ratios.map(weight=>weight*contentWidth/ratios.reduce((a,b)=>a+b,0));
-    const lineHeight=11, size=8.1;
+    const lineHeight=12, size=9.2;
     const cellLines=(row:string[],bold:boolean)=>row.map((text,col)=>wrapLineToWidth(text,size,widths[col]-10,bold));
     const header=cellLines(headers,true);
     const heightOf=(cells:string[][])=>Math.max(...cells.map(c=>c.length))*lineHeight+7;
@@ -2011,7 +2011,7 @@ export async function renderReportPdf(
     isZh
       ? `报告编号：${doc.report_code} ｜ 订单号：${doc.order_public_no} ｜ 语言：${doc.locale} ｜ 模板：${doc.template_semantic_version}`
       : `Report: ${doc.report_code} | Order: ${doc.order_public_no} | Locale: ${doc.locale} | Template: ${doc.template_semantic_version}`,
-    { size: 8.5, color: accentColor },
+    { size: 9, bold: true, color: accentColor },
   );
   drawTextLines(
     isZh
