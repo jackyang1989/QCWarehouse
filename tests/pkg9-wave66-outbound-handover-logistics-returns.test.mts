@@ -1897,6 +1897,8 @@ test("SHP-04: concurrent channel changes, cancellation after zero-price authoriz
   const held=await fixture("PKH",1);
   const statement=(await custA.client.fetch("/me/billing/statements",{obligation_ids:held.packed.receivableIds},"POST",201)).body.statement;
   await custA.client.fetch("/me/billing/statements/"+statement.id+"/checkout",{provider:"stripe"});
+  const other=await fixture("PKR",1);
+  const otherIntent=await payObligationsViaStripe(custA.client,other.packed.receivableIds);
   const paid=await fixture("PKP",2);
   const intent=await payObligationsViaStripe(custA.client,paid.packed.receivableIds);
   const a=await issuePickup(paid.packed),b=await issuePickup(paid.packed,null,1);
@@ -1937,6 +1939,14 @@ test("SHP-04: concurrent channel changes, cancellation after zero-price authoriz
   const custody=(await pool.query("SELECT id,custody_state FROM warehouse_items WHERE id=ANY($1::uuid[])",[paid.order.itemIds])).rows;
   assert.equal(custody.find(i=>i.id===paid.order.itemIds[0])?.custody_state,"outbound");
   assert.equal(custody.find(i=>i.id===paid.order.itemIds[1])?.custody_state,"stored");
+  const {assertPickupFinanceReview}=await import("./_helpers/pickup-finance-review");
+  const outside=await createStaff(["support"],"w66-other-case-warehouse",[wh2Id]);
+  await assertPickupFinanceReview({ticketNo:result.body.refund_ticket_no,intent,otherIntent,
+    support:supportStaff.client,supervisor:superAdmin.client,customer:custA.client,outside:outside.client});
+  const full=await custA.client.fetch(other.cancel,cancellation(other.packed));
+  assert.equal(full.body.state,"cancelled");
+  await assertPickupFinanceReview({ticketNo:full.body.refund_ticket_no,intent:otherIntent,otherIntent:intent,
+    support:supportStaff.client,supervisor:superAdmin.client,customer:custA.client,handed:0});
 });
 
 test("SHP-04: scoped handover grant, not a preset upload role, controls a fresh pickup receipt after repack",async()=>{
