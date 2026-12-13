@@ -418,7 +418,9 @@ if signed:
     def outside_receipts(text):
         return text.replace(section_slice(text, "## L03", "## L05"), "", 1)
     require(outside_receipts(frozen) == outside_receipts(board), "Post-freeze edits outside L03/L04")
-    subprocess.run(["node", "--import", "tsx", "scripts/verify-release-acceptance.mts", candidate],
+    # A receipt-only HEAD has a different tree; verify the frozen revision itself.
+    tree = git("rev-parse", "--verify", candidate + "^{tree}").decode("ascii").strip()
+    subprocess.run(["node", "--import", "tsx", "scripts/verify-release-acceptance.mts", candidate, tree],
                    cwd=DOCS.parent, input=section_slice(board, "## L03", "## L05"), text=True, check=True)
 
 # 5. Relative link integrity across docs/*.md and AGENTS.md

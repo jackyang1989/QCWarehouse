@@ -31,6 +31,20 @@ class ContractCheckerRegressionTest(unittest.TestCase):
         order = [steps.index(s) for s in (checkout, detection, node, install, gate)]
         self.assertEqual(order, sorted(order))
 
+    def test_signed_evidence_tracks_the_actual_five_read_only_jobs(self):
+        workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/core-contract.yml").read_text())
+        jobs = workflow["jobs"]
+        self.assertEqual(set(jobs), {"python-contracts", "node-checks", "database", "build", "integration"})
+        for name, job in jobs.items():
+            self.assertEqual(job["name"], name)
+            self.assertEqual(job["runs-on"], "ubuntu-24.04")
+            commands = [line for step in job["steps"] for line in step.get("run", "").splitlines()]
+            self.assertEqual(commands.count("bash scripts/gate.sh " + name), 1)
+            if name == "build":
+                index = commands.index("bash scripts/gate.sh build")
+                self.assertIn("node scripts/release-candidate.mjs --require-ci", commands[:index])
+                self.assertIn("node scripts/release-candidate.mjs --require-ci --require-build", commands[index + 1:])
+
     @classmethod
     def setUpClass(cls):
         # gate.sh checks the real checkout, including the signed report, first.

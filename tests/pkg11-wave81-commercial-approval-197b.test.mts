@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import Stripe from "stripe";
 import { acceptanceReceipt } from "../packages/core/production-acceptance";
-import { isolatedReleaseReport } from "./_helpers/isolated-release-report";
+import { isolatedCIRun, isolatedReleaseReport } from "./_helpers/isolated-release-report";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
 
 const target = process.env.TEST_DATABASE_URL;
@@ -719,7 +719,13 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
     pricing_version_id: releasePricingVersionId, sla_version_id: releaseSlaVersionId,
     reviewer_user_id: reviewerStaff.id, reviewed_at: new Date().toISOString(),
   };
-  const report = isolatedReleaseReport(identity, ownerB.id, inspectorStaff.id, verifiedShiftId, trialReport, releaseMerchantId, channels);
+  const ci = isolatedCIRun(identity);
+  const ciKeys = generateKeyPairSync("ed25519");
+  const ciPublic = String(ciKeys.publicKey.export({ type: "spki", format: "pem" }));
+  const tree = ci.manifest.candidate_git_tree;
+  const fixture = (run: typeof ci, key = ciKeys.privateKey) =>
+    isolatedReleaseReport(identity, ownerB.id, inspectorStaff.id, verifiedShiftId, trialReport, releaseMerchantId, channels, run, key);
+  const report = fixture(ci);
   const directory = mkdtempSync(join(realpathSync(tmpdir()), "qcw-acceptance-test-"));
   const checkout = process.cwd();
   const buildId = join(directory, ".next", "BUILD_ID");
@@ -735,8 +741,10 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
     task: "TASK-243", verdict: "PRODUCTION_APPROVED", ...identity, report_sha256: storeReport(report),
   };
   const envKeys = ["QCW_RELEASE_GIT_SHA", "TASK243_ACCEPTANCE_BASE64URL", "TASK243_ACCEPTANCE_SIGNATURE",
-    "TASK243_REVIEWER_USER_ID", "TASK243_REVIEW_PUBLIC_KEY", "TASK243_EVIDENCE_DIR"] as const;
-  const runtime = globalThis as typeof globalThis & { QCW_BUILT_RELEASE_SHA?: string };
+    "TASK243_REVIEWER_USER_ID", "TASK243_REVIEW_PUBLIC_KEY", "TASK243_EVIDENCE_DIR",
+    "TASK243_CI_REPOSITORY_ID", "TASK243_CI_ATTESTATION_PUBLIC_KEY"] as const;
+  const runtime = globalThis as typeof globalThis & { QCW_BUILT_RELEASE_SHA?: string; QCW_BUILT_RELEASE_TREE?: string };
+  const priorTree = runtime.QCW_BUILT_RELEASE_TREE;
   const priorBuild = runtime.QCW_BUILT_RELEASE_SHA;
   const saved = envKeys.map(key => process.env[key]);
   const setAcceptance = (overrides: Partial<typeof signedResponse> = {}) => {
@@ -758,6 +766,8 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
     process.env.TASK243_REVIEWER_USER_ID = reviewerStaff.id;
     process.env.TASK243_REVIEW_PUBLIC_KEY = String(publicKey.export({ type: "spki", format: "pem" }));
     process.env.TASK243_EVIDENCE_DIR = directory;
+    process.env.TASK243_CI_REPOSITORY_ID = ci.manifest.repository_id;
+    process.env.TASK243_CI_ATTESTATION_PUBLIC_KEY = ciPublic;
     setAcceptance();
     // A runtime SHA + signature alone must not confer release eligibility.
     await ownerA.client.fetch(pricePath, request, "POST", 403);
@@ -766,11 +776,64 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
     process.chdir(directory);
     mkdirSync(".next");
     runtime.QCW_BUILT_RELEASE_SHA = candidate;
+    runtime.QCW_BUILT_RELEASE_TREE = tree;
     await ownerA.client.fetch(pricePath, request, "POST", 403);
     writeFileSync(buildId, "e".repeat(40));
     await ownerA.client.fetch(slaPath, request, "POST", 403);
     writeFileSync(buildId, candidate);
+    await ownerA.client.fetch(pricePath, request, "POST", 403);
+    for (const [name, data] of Object.entries(ci.files)) writeFileSync(join(".next", name), data);
+    // Fresh CI and reviewer signatures, recalculated object and ledger hashes:
+    // these must fail on evidence semantics, not merely stale signatures.
     for (const mutate of [
+      (run: typeof ci) => { run.manifest.stages.pop(); },
+      (run: typeof ci) => { run.manifest.stages[0].job_id = run.manifest.stages[1].job_id; },
+      (run: typeof ci) => { run.manifest.stages[0].run_attempt++; },
+      (run: typeof ci) => { run.manifest.stages[2].run_id = "2"; },
+      (run: typeof ci) => { run.manifest.stages[1].candidate_git_sha = "c".repeat(40); },
+      (run: typeof ci) => { run.manifest.stages[3].command = "npm run check"; },
+      (run: typeof ci) => { run.manifest.stages[0].finished_at = "2999-01-01T00:00:00Z"; },
+      (run: typeof ci) => { run.manifest.attested_at = "2999-01-01T00:00:00Z"; },
+      (run: typeof ci) => { run.manifest.candidate_git_tree = "d".repeat(40); },
+      (run: typeof ci) => { run.manifest.build_id = "e".repeat(40); },
+      (run: typeof ci) => { run.manifest.stages[4].tests!.total++; },
+      (run: typeof ci) => { run.manifest.stages[4].tests!.skip_reasons.push("unavailable"); },
+      (run: typeof ci) => { Object.assign(run.manifest.stages[0], { exit_code: 1 }); },
+      (run: typeof ci) => { Object.assign(run.manifest, { event_name: "pull_request" }); },
+      (run: typeof ci) => {
+        run.logs["python-contracts"] = run.logs["python-contracts"].replace("OK", "FAILED (failures=1)");
+        run.manifest.stages[0].output_sha256 = sha256(run.logs["python-contracts"]);
+      },
+      (run: typeof ci) => {
+        run.logs.integration = run.logs.integration.replace("# skipped 0", "# skipped 1");
+        run.manifest.stages[4].output_sha256 = sha256(run.logs.integration);
+      },
+      (run: typeof ci) => {
+        run.logs.integration = run.logs.integration.replace("ok 1 -", "not ok 1 -");
+        run.manifest.stages[4].output_sha256 = sha256(run.logs.integration);
+      },
+      (run: typeof ci) => {
+        run.logs.integration = JSON.stringify({ passed: true, tests: 1 });
+        run.manifest.stages[4].output_sha256 = sha256(run.logs.integration);
+      },
+      (run: typeof ci) => { run.manifest.artifacts["build-manifest.json"] = sha256("missing file"); },
+    ]) {
+      const invalid = structuredClone(ci);
+      mutate(invalid);
+      setAcceptance({ report_sha256: storeReport(fixture(invalid)) });
+      await ownerA.client.fetch(pricePath, request, "POST", 403);
+    }
+    // Reusing the review key, even with both signatures valid, is not independent.
+    process.env.TASK243_CI_ATTESTATION_PUBLIC_KEY = process.env.TASK243_REVIEW_PUBLIC_KEY;
+    setAcceptance({ report_sha256: storeReport(fixture(ci, privateKey)) });
+    await ownerA.client.fetch(pricePath, request, "POST", 403);
+    process.env.TASK243_CI_ATTESTATION_PUBLIC_KEY = ciPublic;
+    await ownerA.client.fetch(pricePath, request, "POST", 403);
+    for (const mutate of [
+      (r: typeof report) => { Object.assign(r, { format: 1 }); },
+      (r: typeof report) => { evidenceFor(r, "INTEGRATION_VERIFIED").source = "db"; },
+      (r: typeof report) => { delete r.objects[ci.manifest.stages[2].output_sha256]; },
+      (r: typeof report) => { r.objects[ci.manifest.stages[2].output_sha256].operation = "unrelated"; },
       (r: typeof report) => { r.records = r.records.filter(row => row.id !== "32-A"); },
       (r: typeof report) => { r.records = r.records.filter(row => row.id !== "PRODUCTION_APPROVED"); },
       (r: typeof report) => { r.records[0].id = r.records[1].id; },
@@ -882,7 +945,7 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
       { ...channels, ai: { ...channels.ai, invocation_id: randomUUID() } },
       { ...channels, ai: { ...channels.ai, request_sha256: sha256("not the approved request") } },
     ]) {
-      const invalid = isolatedReleaseReport(identity, ownerB.id, inspectorStaff.id, verifiedShiftId, trialReport, releaseMerchantId, bad);
+      const invalid = isolatedReleaseReport(identity, ownerB.id, inspectorStaff.id, verifiedShiftId, trialReport, releaseMerchantId, bad, ci, ciKeys.privateKey);
       setAcceptance({ report_sha256: storeReport(invalid) });
       await ownerA.client.fetch(pricePath, request, "POST", 403);
     }
@@ -900,10 +963,34 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
       assert.equal(result.body.error.code, "PRODUCTION_APPROVAL_REQUIRED");
     }
     setAcceptance();
-    const checkLedger = (input: string) => execFileSync(process.execPath,
-      ["--import", "tsx", "scripts/verify-release-acceptance.mts", candidate],
+    const checkLedger = (input: string, sourceTree = tree) => execFileSync(process.execPath,
+      ["--import", "tsx", "scripts/verify-release-acceptance.mts", candidate, sourceTree],
       { input, cwd: checkout, stdio: "pipe", env: { ...process.env } }).toString();
     assert.match(checkLedger(report.ledger), /Signed ledger matches/);
+    assert.throws(() => checkLedger(report.ledger, "f".repeat(40)), /does not match/);
+    // Preserve a failed attempt; its remedy and a later full run are both mandatory.
+    const retry = structuredClone(report);
+    const row = retry.records.find(r => r.id === "INTEGRATION_VERIFIED")!;
+    const priorReceipt = acceptanceReceipt(row, retry);
+    const log = "Earlier isolated integration: a prerequisite was missing, one test skipped.";
+    retry.objects[sha256(log)] = { ...evidenceFor(retry, row.id), output_utf8: log,
+      observed_at: new Date(Date.parse(identity.reviewed_at) - 120000).toISOString() };
+    row.attempts.unshift({ result: "FAIL", observed: "Required integration skipped", evidence_sha256: sha256(log),
+      remediation: "Restored prerequisite and ran the entire suite again" });
+    const corrected = acceptanceReceipt(row, retry);
+    retry.ledger = retry.ledger.replace(priorReceipt, corrected);
+    setAcceptance({ report_sha256: storeReport(retry) });
+    assert.match(checkLedger(retry.ledger), /Signed ledger matches/);
+    const failedAt = retry.objects[sha256(log)].observed_at;
+    retry.objects[sha256(log)].observed_at = new Date(Date.parse(identity.reviewed_at) - 1000).toISOString();
+    setAcceptance({ report_sha256: storeReport(retry) });
+    assert.throws(() => checkLedger(retry.ledger), /does not match/);
+    retry.objects[sha256(log)].observed_at = failedAt;
+    delete row.attempts[0].remediation;
+    retry.ledger = retry.ledger.replace(corrected, acceptanceReceipt(row, retry));
+    setAcceptance({ report_sha256: storeReport(retry) });
+    assert.throws(() => checkLedger(retry.ledger), /does not match/);
+    setAcceptance();
     assert.throws(() => checkLedger(report.ledger.replace("| 已通过 |", "| 未通过 |")), /does not match/);
     const signature = process.env.TASK243_ACCEPTANCE_SIGNATURE;
     process.env.TASK243_ACCEPTANCE_SIGNATURE = Buffer.alloc(64).toString("base64url");
@@ -971,6 +1058,28 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
       }
       assert.equal((await estimate()).can_checkout_online, true);
     }
+    // Warm-cache reads must revalidate the current pins and actual deployment.
+    delete process.env.TASK243_CI_ATTESTATION_PUBLIC_KEY;
+    assert.equal((await estimate()).can_checkout_online, false);
+    process.env.TASK243_CI_ATTESTATION_PUBLIC_KEY = ciPublic;
+    process.env.TASK243_CI_REPOSITORY_ID = "1234568";
+    assert.equal((await estimate()).can_checkout_online, false);
+    process.env.TASK243_CI_REPOSITORY_ID = ci.manifest.repository_id;
+    runtime.QCW_BUILT_RELEASE_TREE = "b".repeat(40);
+    assert.equal((await estimate()).can_checkout_online, false);
+    runtime.QCW_BUILT_RELEASE_TREE = tree;
+    for (const [name, data] of Object.entries(ci.files)) {
+      const artifact = join(".next", name);
+      writeFileSync(artifact, data + "\n");
+      assert.equal((await estimate()).can_checkout_online, false);
+      unlinkSync(artifact);
+      writeFileSync(artifact + ".copy", data);
+      symlinkSync(name + ".copy", artifact);
+      assert.equal((await estimate()).can_checkout_online, false);
+      unlinkSync(artifact);
+      writeFileSync(artifact, data);
+      assert.equal((await estimate()).can_checkout_online, true);
+    }
     const path = join(directory, signedResponse.report_sha256 + ".json");
     writeFileSync(path, JSON.stringify({ changed: true }));
     assert.equal((await estimate()).can_checkout_online, false);
@@ -1012,6 +1121,8 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
     process.chdir(checkout);
     if (priorBuild === undefined) delete runtime.QCW_BUILT_RELEASE_SHA;
     else runtime.QCW_BUILT_RELEASE_SHA = priorBuild;
+    if (priorTree === undefined) delete runtime.QCW_BUILT_RELEASE_TREE;
+    else runtime.QCW_BUILT_RELEASE_TREE = priorTree;
     rmSync(directory, { recursive: true, force: true });
     for (const [index, key] of envKeys.entries()) {
       if (saved[index] === undefined) delete process.env[key];
@@ -1037,6 +1148,9 @@ test("T81-7: CI binds the exact Next build to a clean checkout, not an override,
     git("-c", "user.name=QCW isolated test", "-c", "user.email=isolated@example.invalid", "commit", "-qm", "fixture");
     const sha = git("rev-parse", "HEAD");
     assert.equal(probe(sha, false), sha);
+    const identity = () => JSON.parse(execFileSync(process.execPath, [script, "--identity"],
+      { cwd: repo, stdio: "pipe", env }).toString());
+    assert.deepEqual(identity(), { candidate: sha, tree: git("rev-parse", sha + "^{tree}") });
     assert.throws(() => probe("e".repeat(40), false), /clean and match/);
     assert.throws(() => probe(sha), /build identity/);
     const next = join(repo, ".next");
@@ -1056,6 +1170,7 @@ test("T81-7: CI binds the exact Next build to a clean checkout, not an override,
     git("update-index", "--assume-unchanged", "input.txt");
     writeFileSync(join(repo, "input.txt"), "edited after the freeze");
     assert.equal(git("status", "--porcelain=v1"), "");
+    assert.deepEqual(identity(), { candidate: "", tree: "" });
     assert.throws(() => probe(sha), /clean and match/);
     git("update-index", "--no-assume-unchanged", "input.txt");
     assert.throws(() => probe(sha), /clean and match/);

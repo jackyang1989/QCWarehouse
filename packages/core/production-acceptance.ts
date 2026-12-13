@@ -5,6 +5,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import scope from "../../docs/contracts/release-scope.json";
 import { STAFF_ROLES } from "./authz-contract";
+import { verifyCIObjects, verifyCITrust } from "./production-ci-evidence";
 
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const candidate = z.string().regex(/^[0-9a-f]{40}$/);
@@ -89,6 +90,7 @@ const billingCase = z.strictObject({ checkout: stripeReceipt, release_checkout: 
 const requiredSources: Partial<Record<keyof typeof scope.gates | keyof typeof scope.cases,
   z.infer<typeof evidenceSchema>["source"]>> = {
   CODE_VERIFIED: "command",
+  INTEGRATION_VERIFIED: "command",
   BUSINESS_APPROVED: "db",
   BILLING_NOTIFICATION_VERIFIED: "external",
   "BILL-01": "external",
@@ -108,7 +110,7 @@ const requiredSources: Partial<Record<keyof typeof scope.gates | keyof typeof sc
   CUSTOMER_UX_VERIFIED: "browser",
 };
 export const releaseReportSchema = z.strictObject({
-  format: z.literal(1),
+  format: z.literal(2),
   ...identity,
   scope_sha256: z.literal(scope.scope_sha256),
   task240: z.strictObject({
@@ -243,6 +245,16 @@ function verifyReport(report: Report) {
   const assessment = evidence(shift.assessment_evidence_sha256, "TASK-242");
   check(assessment.source === "impact" && Date.parse(assessment.observed_at) <= at("TASK-242") &&
     (shift.candidate_git_sha === report.candidate_git_sha) === (shift.assessment === "same_candidate"));
+  const ci = verifyCIObjects(report.candidate_git_sha, finalObject("CODE_VERIFIED"),
+    final("INTEGRATION_VERIFIED").evidence_sha256, evidence);
+  // A later import of an old passing run is not a retest after a failure.
+  for (const id of ["CODE_VERIFIED", "INTEGRATION_VERIFIED"]) {
+    const failure = records.get(id)!.attempts.at(-2);
+    if (failure) {
+      const failedAt = Date.parse(evidence(failure.evidence_sha256, id).observed_at);
+      check(ci.manifest.stages.every(job => Date.parse(job.started_at) > failedAt));
+    }
+  }
   check(Object.keys(report.objects).length === used.size);
   // A shared transcript is valid only for the exact, independently named
   // assertions it covers. Swapping observations between rows is not a replay.
@@ -282,6 +294,7 @@ function verifyReport(report: Report) {
   if (wa) check(wa.provider === "whatsapp_cloud");
   else check(finalObject(whatsapp).source === "db");
   return {
+    ci,
     executors: [...executors.values()],
     merchantId,
     channels: {
@@ -308,11 +321,11 @@ function parseJson(bytes: Buffer) {
   return value;
 }
 
-async function reportBytes(directory: string, digest: string) {
+async function verifiedBytes(directory: string, name: string, digest: string) {
   check(isAbsolute(directory));
   const root = await realpath(directory);
   check(resolve(directory) === root);
-  const file = await open(join(root, digest + ".json"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const file = await open(join(root, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await file.stat();
     check(stat.isFile() && stat.size > 0 && stat.size <= 16 * 1024 * 1024);
@@ -334,10 +347,10 @@ async function reportBytes(directory: string, digest: string) {
 // rehashes its bytes and verifies the current key, signature and deployment.
 let cached: { digest: string; report: Report; verified: ReturnType<typeof verifyReport> } | undefined;
 
-export async function verifiedAcceptance(builtCandidate: string) {
+export async function verifiedAcceptance(builtCandidate: string, builtTree: string) {
   const { QCW_RELEASE_GIT_SHA, TASK243_ACCEPTANCE_BASE64URL, TASK243_ACCEPTANCE_SIGNATURE,
     TASK243_REVIEWER_USER_ID, TASK243_REVIEW_PUBLIC_KEY, TASK243_EVIDENCE_DIR } = process.env;
-  if (!builtCandidate || builtCandidate !== QCW_RELEASE_GIT_SHA || !TASK243_EVIDENCE_DIR ||
+  if (!builtCandidate || !builtTree || builtCandidate !== QCW_RELEASE_GIT_SHA || !TASK243_EVIDENCE_DIR ||
       !TASK243_ACCEPTANCE_BASE64URL || TASK243_ACCEPTANCE_BASE64URL.length > 4096 ||
       !TASK243_ACCEPTANCE_SIGNATURE || TASK243_ACCEPTANCE_SIGNATURE.length !== 86 ||
       !TASK243_REVIEWER_USER_ID || !TASK243_REVIEW_PUBLIC_KEY) return null;
@@ -351,14 +364,31 @@ export async function verifiedAcceptance(builtCandidate: string) {
     const token: Acceptance = acceptanceSchema.parse(parseJson(bytes));
     check(token.candidate_git_sha === builtCandidate && token.reviewer_user_id === TASK243_REVIEWER_USER_ID &&
       Date.parse(token.reviewed_at) <= Date.now());
-    const raw = await reportBytes(TASK243_EVIDENCE_DIR, token.report_sha256);
+    const raw = await verifiedBytes(TASK243_EVIDENCE_DIR, token.report_sha256 + ".json", token.report_sha256);
     if (cached?.digest !== token.report_sha256) {
       const report = releaseReportSchema.parse(parseJson(raw));
       cached = { digest: token.report_sha256, report, verified: verifyReport(report) };
     }
     const { report, verified } = cached;
     check((Object.keys(identity) as (keyof typeof identity)[]).every(field => token[field] === report[field]));
-    return { ...token, ...verified, sha256: sha256(bytes) };
+    const { ci, ...facts } = verified;
+    verifyCITrust(ci, builtTree, key);
+    return { ...token, ...facts, artifacts: { ...ci.manifest.artifacts }, sha256: sha256(bytes) };
+  } catch {
+    return null;
+  }
+}
+
+// The ledger CLI checks the signed artifact originals before deployment.
+// The serving process additionally checks its own copies on every use.
+export async function verifiedDeployedAcceptance(candidate: string, tree: string) {
+  const acceptance = await verifiedAcceptance(candidate, tree);
+  if (!acceptance) return null;
+  try {
+    for (const [name, digest] of Object.entries(acceptance.artifacts)) {
+      await verifiedBytes(resolve(".next"), name, digest);
+    }
+    return acceptance;
   } catch {
     return null;
   }

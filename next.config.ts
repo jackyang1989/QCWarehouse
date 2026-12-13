@@ -31,13 +31,14 @@ const config:NextConfig={
 };
 
 export default function nextConfig(phase: string): NextConfig {
-  const candidate = phase === PHASE_PRODUCTION_BUILD
-    ? execFileSync(process.execPath, ["scripts/release-candidate.mjs"], { encoding: "utf8" })
-    : "";
+  const { candidate, tree }: { candidate: string; tree: string } = phase === PHASE_PRODUCTION_BUILD
+    ? JSON.parse(execFileSync(process.execPath, ["scripts/release-candidate.mjs", "--identity"], { encoding: "utf8" }))
+    : { candidate: "", tree: "" };
   return {
     ...config,
     // A compile-time server constant, not another mutable runtime env var.
-    compiler: { defineServer: { QCW_BUILT_RELEASE_SHA: candidate, QCW_BUILT_MIGRATIONS: JSON.stringify(migrationCatalog()) } },
+    compiler: { defineServer: { QCW_BUILT_RELEASE_SHA: candidate, QCW_BUILT_RELEASE_TREE: tree,
+      QCW_BUILT_MIGRATIONS: JSON.stringify(migrationCatalog()) } },
     generateBuildId: async () => candidate || null,
   };
 }

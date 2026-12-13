@@ -1,18 +1,20 @@
 import type { DB } from "../db";
 import { getEffectiveCommercialApproval } from "./commercial-approval";
 import { audit, guard, lock, one, role, type Actor } from "./common";
-import { verifiedAcceptance } from "./production-acceptance";
+import { verifiedDeployedAcceptance } from "./production-acceptance";
 import { matchesProductionBuild } from "./production-build.mjs";
 
 declare const QCW_BUILT_RELEASE_SHA: string;
+declare const QCW_BUILT_RELEASE_TREE: string;
 async function currentAcceptance() {
   // Next replaces this server-only identifier at build time. An unbundled
   // process cannot become a release by setting environment variables.
   const built = typeof QCW_BUILT_RELEASE_SHA === "string" ? QCW_BUILT_RELEASE_SHA : "";
-  if (!built || built !== process.env.QCW_RELEASE_GIT_SHA || !await matchesProductionBuild(built)) return null;
-  return verifiedAcceptance(built);
+  const tree = typeof QCW_BUILT_RELEASE_TREE === "string" ? QCW_BUILT_RELEASE_TREE : "";
+  if (!built || !tree || built !== process.env.QCW_RELEASE_GIT_SHA || !await matchesProductionBuild(built)) return null;
+  return verifiedDeployedAcceptance(built, tree);
 }
-type Acceptance = NonNullable<Awaited<ReturnType<typeof verifiedAcceptance>>>;
+type Acceptance = NonNullable<Awaited<ReturnType<typeof verifiedDeployedAcceptance>>>;
 
 type AcceptedVersions = {
   book_id: string;

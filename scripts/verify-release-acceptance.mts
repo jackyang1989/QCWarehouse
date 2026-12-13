@@ -2,7 +2,7 @@
 // never signs a report, writes the ledger, connects to the DB or publishes.
 import { verifiedAcceptance } from "../packages/core/production-acceptance";
 
-const acceptance = await verifiedAcceptance(process.argv[2] ?? "");
+const acceptance = await verifiedAcceptance(process.argv[2] ?? "", process.argv[3] ?? "");
 let ledger = "";
 process.stdin.setEncoding("utf8");
 for await (const chunk of process.stdin) ledger += chunk;
