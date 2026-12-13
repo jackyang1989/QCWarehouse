@@ -136,10 +136,12 @@ let trialReport = "";
 const sandboxMerchantId = randomUUID();
 const releaseMerchantId = randomUUID();
 const localSecrets = { sandbox: "whsec_isolated_" + randomUUID(), live: "whsec_isolated_" + randomUUID() };
+const previousWebhook = "whsec_isolated_" + randomUUID();
+let preRotationReceipt: Awaited<ReturnType<typeof checkoutReceipt>>;
 
 // Local signature exercise only. Both labels identify synthetic rows in
 // qcw_test; no API key, live account, network, payment or provider is used.
-async function checkoutReceipt(environment: "sandbox" | "live") {
+async function checkoutReceipt(environment: "sandbox" | "live", signingSecret = localSecrets[environment]) {
   const live = environment === "live";
   const merchant = live ? releaseMerchantId : sandboxMerchantId;
   const { legal_entity_id: entity, instance_code: code, external_account_id: account } = (await pool.query(
@@ -179,7 +181,7 @@ async function checkoutReceipt(environment: "sandbox" | "live") {
   try {
     process.env.QCW_DEMO = "0";
     assert.equal((await request(localSecrets[live ? "sandbox" : "live"])).status, 401);
-    const response = await request(localSecrets[environment]);
+    const response = await request(signingSecret);
     assert.equal(response.status, 200, await response.text());
   } finally {
     process.env.QCW_DEMO = "1";
@@ -329,11 +331,15 @@ test("T81-2: seeding all 8 commercial domains + real R06 + passing RUX10 enables
        'TEST-ONLY', 'accepting_new', true, $3)`,
     [releaseMerchantId, activeLeId, ownerA.id],
   );
-  for (const [id, secret] of [[releaseMerchantId, localSecrets.live], [sandboxMerchantId, localSecrets.sandbox]]) {
+  const saveWebhook = async (id: string, secret: string) => {
     await ownerA.client.fetch("/staff/admin/payments/merchants/" + id + "/secrets", {
       secret_name: "webhook_secret", secret_value: secret,
     });
-  }
+  };
+  await saveWebhook(sandboxMerchantId, localSecrets.sandbox);
+  await saveWebhook(releaseMerchantId, previousWebhook);
+  preRotationReceipt = await checkoutReceipt("live", previousWebhook);
+  await saveWebhook(releaseMerchantId, localSecrets.live);
 
   await ownerA.client.fetch("/staff/admin/knowledge/seed-init", {});
   await ownerA.client.fetch("/staff/admin/pricing/seed-init", {});
@@ -690,7 +696,19 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
   }));
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const candidate = sha256("isolated-release-candidate").slice(0, 40);
+  const graceReceipt = await checkoutReceipt("live", previousWebhook);
   const channels = await isolatedChannelEvidence();
+  // All three events really settled the isolated bills. The credential
+  // window, not a failure to allocate or sign, disqualifies the first two.
+  for (const [receipt, grace, beforeRotation] of [
+    [preRotationReceipt, false, true], [graceReceipt, true, false], [channels.live, false, false],
+  ] as const) {
+    const fact = (await pool.query(`SELECT ev.matched_via_grace_secret, ev.received_at < signing.created_at AS old
+      FROM payment_events ev JOIN merchant_instance_secrets signing ON signing.merchant_instance_id = ev.merchant_instance_id
+        AND signing.secret_name = 'webhook_secret' AND signing.status = 'active' AND signing.key_version = 2
+      WHERE ev.id = $1 AND ev.processed_at IS NOT NULL`, [receipt.payment_event_id])).rows[0];
+    assert.deepEqual(fact, { matched_via_grace_secret: grace, old: beforeRotation });
+  }
   const identity = {
     candidate_git_sha: candidate, commercial_approval_id: approval.id,
     pricing_version_id: releasePricingVersionId, sla_version_id: releaseSlaVersionId,
@@ -845,6 +863,8 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
       await ownerA.client.fetch(pricePath, request, "POST", 403);
     }
     for (const bad of [
+      { ...channels, live: preRotationReceipt },
+      { ...channels, live: graceReceipt },
       { ...channels, live: { result: "isolated free-text claim" } },
       { ...channels, live: { ...channels.live, payment_event_id: randomUUID() } },
       { ...channels, live: { ...channels.live, payment_audit_id: channels.sandbox.payment_audit_id } },
@@ -910,6 +930,8 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
 
     // A valid publication is not a perpetual grant: revoked evidence,
     // disabled reviewers and mismatched deployments close all new reads.
+    await pool.query("UPDATE merchant_instances SET last_checked_at = now(), updated_at = now() WHERE id = $1", [releaseMerchantId]);
+    assert.equal((await estimate()).can_checkout_online, true, "health check timestamps are not credential changes");
     for (const [table, field, id, blocked] of [
       ["payment_events", "processed_at", channels.sandbox.payment_event_id, null],
       ["payment_events", "processed_at", channels.live.payment_event_id, null],

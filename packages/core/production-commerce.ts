@@ -50,7 +50,27 @@ const verifiedChannels = `
           'merchant_instance_id', merchant.id)
       WHERE merchant.id = proof.merchant_instance_id AND merchant.provider = 'stripe'
         AND merchant.environment = proof.environment AND merchant.legal_entity_id = m.legal_entity_id
-        AND (proof.environment = 'sandbox' OR merchant.id = m.id)
+        -- A grace signature can settle an existing bill, never prove a
+        -- new release. Start at the intent, not just delivery: a delayed
+        -- pre-rotation checkout must not certify a replacement credential.
+        -- merchant.updated_at also moves on unrelated health checks.
+        AND (proof.environment = 'sandbox' OR (
+          merchant.id = m.id AND NOT ev.matched_via_grace_secret
+          AND pay.created_at <= ev.received_at AND pay.confirmed_at <= proof.observed_at
+          AND EXISTS (
+            SELECT FROM merchant_instance_secrets signing
+            WHERE signing.merchant_instance_id = merchant.id AND signing.secret_name = 'webhook_secret'
+              AND signing.status = 'active' AND signing.rotated_at IS NULL AND signing.revoked_at IS NULL
+              AND signing.created_at <= pay.created_at AND date_trunc('second', signing.created_at) <= pay.confirmed_at
+              AND NOT EXISTS (
+                SELECT FROM merchant_instance_secrets replacement
+                WHERE replacement.merchant_instance_id = merchant.id
+                  AND ((replacement.secret_name = 'webhook_secret' AND replacement.key_version > signing.key_version)
+                    OR (replacement.secret_name = 'secret_key' AND
+                      greatest(replacement.created_at, replacement.rotated_at, replacement.revoked_at) > pay.created_at))
+              )
+          )
+        ))
         AND merchant.webhook_verified_at <= proof.observed_at
         AND ev.id = proof.payment_event_id AND ev.processed_at BETWEEN ev.received_at AND proof.observed_at
         AND ev.type IN ('checkout.session.completed', 'checkout.session.async_payment_succeeded')
