@@ -167,6 +167,7 @@ function Work({w,supervisor,done}:{w:Row;supervisor:boolean;done:Done}) {
   const {t,state}=useCopy();
   const pre=w.preflight;
   const incoming=w.handover_id;
+  const qaReturn=w.qa_return_handover_required===true;
   const scans:Row[]=Array.isArray(w.frozen_objects)?w.frozen_objects:[];
   const assignment=t("未指派","Unassigned");
   return <section className={styles.panel}>
@@ -217,19 +218,24 @@ function Work({w,supervisor,done}:{w:Row;supervisor:boolean;done:Done}) {
       </Form>}
       {w.can_cancel&&<details><summary>{t("撤销这次交接","Cancel this handover")}</summary>
         <Form idempotent label={t("确认撤销交接","Confirm cancellation")} run={async(f,key)=>{
-          await request("/staff/dispatch/handovers/"+incoming+"/cancel","POST",{reason:text(f,"reason")},key);
-          done(t("交接已撤销。已重新核对原负责人的资格，不符合时退回待指派。","Cancelled. The previous operator was rechecked; unqualified work returns to the queue."));
+          const result=await request("/staff/dispatch/handovers/"+incoming+"/cancel","POST",{reason:text(f,"reason")},key);
+          done(qaReturn && result.work_item?.dispatch_status==="paused"
+            ? t("已撤销本次重派，任务仍暂停。请主管重新指定接手人并安排实物核验。","Reassignment cancelled. The task stays paused. A supervisor must select a delegate and arrange a physical check.")
+            : t("交接已撤销。已重新核对原负责人的资格，不符合时退回待指派。","Cancelled. The previous operator was rechecked; unqualified work returns to the queue."));
         }}><label>{t("撤销原因","Reason")}<textarea name="reason" required minLength={2} maxLength={500}/></label></Form>
       </details>}
     </div>:<>
-      {w.pause_reason&&<p className={styles.hold}>{w.pause_reason}</p>}
+      {w.pause_reason&&<p className={styles.hold}>{qaReturn
+        ? t("复核退回：待主管重派并扫码接班。","QA return: a supervisor must reassign the task and the delegate must scan to accept.")
+        : w.pause_reason}</p>}
       <h3>{t("指定接班人","Select next operator")}</h3>
       <small>{t("提交后暂停当前执行权。请先保存本机工作，核实设备状态，说明剩余事项。接班时会重验岗位、排班和技能。","Submission pauses execution. Save local work, check equipment and describe remaining steps. Eligibility is rechecked at acceptance.")}</small>
-      {!w.staff.length?<div className={styles.hold}>{t("没有可接班的在岗员工，请主管核对排班、仓库授权和技能。","No eligible replacement. Ask a supervisor to check shifts, scope and skills.")}</div>:
+      {qaReturn&&!supervisor?<div className={styles.hold}>{t("此任务须由主管发起复核退回重派。","Only a supervisor can reassign this returned task.")}</div>:
+      !w.staff.length?<div className={styles.hold}>{t("没有可接班的在岗员工，请主管核对排班、仓库授权和技能。","No eligible replacement. Ask a supervisor to check shifts, scope and skills.")}</div>:
       <Form idempotent label={t("暂停并发起交接","Pause and hand over")} run={async(f,key)=>{
         await request("/staff/dispatch/work-items/"+w.id+"/handovers","POST",{
           expected_generation:w.execution_generation,to_user_id:text(f,"person"),to_workstation_id:text(f,"station")||null,
-          handover_type:text(f,"kind")||"relay",reason:text(f,"reason"),
+          handover_type:qaReturn?"qa_return_reassign":text(f,"kind")||"relay",reason:text(f,"reason"),
         },key);
         done(t("交接已登记，旧执行权已暂停，等待接班确认。","Handover requested. Previous execution is paused until acceptance."));
       }}>
@@ -241,7 +247,8 @@ function Work({w,supervisor,done}:{w:Row;supervisor:boolean;done:Done}) {
           <option value="">{w.station_code?t("沿用原工位","Current station"):t("不指定工位","Unassigned station")}</option>
           {w.stations.map((s:Row)=><option key={s.id} value={s.id}>{s.station_code} · {t(s.name_zh,s.name_en)}</option>)}
         </select></label>
-        {supervisor&&<label>{t("交接方式","Method")}<select name="kind">
+        {supervisor&&qaReturn&&<p>{t("交接方式：复核退回重派","Method: QA-return reassignment")}</p>}
+        {supervisor&&!qaReturn&&<label>{t("交接方式","Method")}<select name="kind">
           <option value="relay">{t("换班接力","Shift relay")}</option><option value="reassign">{t("主管改派","Reassign")}</option>
           <option value="emergency_takeover">{t("紧急接管","Emergency takeover")}</option><option value="qa_return_reassign">{t("复核退回重派","QA return")}</option>
         </select></label>}

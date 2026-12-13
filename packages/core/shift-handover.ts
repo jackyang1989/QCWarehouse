@@ -1,3 +1,4 @@
+import { qaReturnHold } from "./qa-return-status";
 import { z } from "zod";
 import type { DB } from "../db";
 import { guard, one, role, type Actor } from "./common";
@@ -19,7 +20,7 @@ const slice=<T>(rows:T[],at:number)=>({rows:rows.slice(0,size),more:rows.length>
 type Item={
   id:string;warehouse_id:string;inspection_task_id:string|null;current_assignee_id:string|null;
   required_role:string;required_skill_code:string|null;task_domain:(typeof TASK_DOMAINS)[number];
-  dispatch_status:string;handover_id:string|null;can_accept:boolean;can_cancel:boolean;
+  dispatch_status:string;pause_reason:string|null;handover_id:string|null;can_accept:boolean;can_cancel:boolean;
 };
 
 async function handoverChoices(db:DB,wi:Item) {
@@ -130,7 +131,7 @@ export async function shiftHandover(db:DB,actor:Actor,query:URLSearchParams) {
     await requireHandoverScope(db,actor,selected);
     const choices=selected.handover_id?{stations:[],staff:[]}:await handoverChoices(db,selected);
     const preflight=await handoverPreflight(db,selected);
-    detail={...selected,...choices,preflight};
+    detail={...selected,...choices,preflight,...(selected.pause_reason===qaReturnHold ? {qa_return_handover_required:true} : {})};
   }
   const history=(await db.query(
     `select h.status,h.accepted_at,h.reason,h.handover_type,h.to_generation,

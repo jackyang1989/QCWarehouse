@@ -899,7 +899,9 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
         {locale==="zh-CN"?"检查结果只读":"Inspection results are read-only"}
         {data.independent_operator_required&&(" · "+say("须由未申请、未授权本次复测的检查员执行","An inspector other than the requester or approver must complete this work."))}
         {data.assigned_elsewhere&&` · ${locale==="zh-CN"?"已由他人领取":"Assigned to another inspector"} ${data.assignee_name??""}`}
-        {data.paused&&` · ${locale==="zh-CN"?"派工暂停、交接或关闭":"Dispatch paused, handing over or closed"} ${data.pause_reason??""}`}
+        {data.paused&&` · ${data.qa_return_handover_required===true
+          ? say("复核退回：待主管重派并扫码接班。","QA return: supervisor reassignment and scan required.")
+          : `${locale==="zh-CN"?"派工暂停、交接或关闭":"Dispatch paused, handing over or closed"} ${data.pause_reason??""}`}`}
         {data.order_blocks?.length>0&&` · ${data.order_blocks.join(" / ")}`}
         {data.blocked&&!paidScopeBlocked&&!data.order_blocks?.length&&!data.paused&&` · ${data.order_state}`}
       </div>}

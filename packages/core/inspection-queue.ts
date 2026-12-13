@@ -1,3 +1,4 @@
+import { qaReturnHold } from "./qa-return-status";
 import type { DB } from "../db";
 import { activeReinspectionSql } from "./report-reinspection";
 import { guard, one, type Actor } from "./common";
@@ -111,6 +112,7 @@ export function queueAction(task:Record<string,any>,actor:Actor,gaps:string[]=ta
       independent_operator_required:requester} : {}),
     assigned_elsewhere:assignedElsewhere, blocked, paused, paid_scope_blocked:paidScopeBlocked,
     ...(videoCompilationPending ? {paid_video_compilation_pending:true} : {}),
+    ...(task.pause_reason===qaReturnHold ? {qa_return_handover_required:true} : {}),
     can_claim:canAct&&task.state==="READY",
     can_resume:canAct&&task.state==="IN_PROGRESS"&&task.assignee_id===actor.id&&
       (Boolean(task.reinspection?.active)||task.order_state==="inspecting"||Boolean(task.carton_package_id)),

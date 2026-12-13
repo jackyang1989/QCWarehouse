@@ -327,8 +327,11 @@ function EmployeeDetail({hub, id, roleNames}: {hub: StaffHub; id: string; roleNa
     </Panel>}
     {unlinked.length > 0 && <Panel title={l("在手质检未纳入交接","Inspections outside dispatch handover")}
       badge={<Link href="/wh/inspection">{l("质检队列","Inspection queue")}</Link>}>
-      <p className="notice">{l("不能归档。请先完成质检，或由主管核实原作业人并登记派工，再刷新档案办理交接。紧急停用不受影响。",
-        "Departure blocked. Finish the inspection or have a supervisor register dispatch with the current inspector. Refresh to arrange handover. Emergency disable remains available.")}</p>
+      <p className="notice">{archived
+        ? l("员工已归档。请主管核实原作业人、登记派工并安排实际接班；此操作不会恢复旧账号。",
+          "The employee is archived. Ask a supervisor to verify the original inspector, register dispatch and arrange acceptance. This does not restore the old account.")
+        : l("不能归档。请先完成质检，或由主管核实原作业人并登记派工，再刷新档案办理交接。紧急停用不受影响。",
+          "Departure blocked. Finish the inspection or have a supervisor register dispatch with the current inspector. Refresh to arrange handover. Emergency disable remains available.")}</p>
       {unlinked.map(t => <div key={t.id} className="cell-stack">
         <p>{t.warehouse_code ? warehouseName(t) : l("仓库待核","Warehouse to verify")} · {status(t.state,l)} · {t.id}</p>
         {t.warehouse_id && t.can_register === true && <Form idempotent disabled={refreshing}

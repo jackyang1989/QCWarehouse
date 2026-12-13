@@ -191,7 +191,9 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
   const taskStatus=(task:Row)=><div className="cell-stack" key="status">
     {task.assigned_elsewhere&&<small>{copy("Assigned to","已由他人领取：")} {task.assignee_name??copy("another inspector","其他检查员")}</small>}
     {task.returned_reason&&<small className="bad">{copy("QA returned: ","QA退回：")}{task.returned_reason}</small>}
-    {task.paused&&<small className="bad">{task.dispatch_status==="handover_pending"?copy("Handover pending","交接待接收"):copy("Dispatch unavailable","派工暂停或关闭")}{task.pause_reason&&` · ${task.pause_reason}`}</small>}
+    {task.paused&&<small className="bad">{task.qa_return_handover_required===true
+      ? copy("QA return: supervisor reassignment and scan required.","复核退回：待主管重派并扫码接班。")
+      : <>{task.dispatch_status==="handover_pending"?copy("Handover pending","交接待接收"):copy("Dispatch unavailable","派工暂停或关闭")}{task.pause_reason&&` · ${task.pause_reason}`}</>}</small>}
     {task.order_blocks?.length>0&&<small className="bad">{copy("Order blocked: ","订单受阻：")}{task.order_blocks.join("；")}</small>}
     {task.paid_scope_blocked&&<small className="bad">{task.paid_video_compilation_pending===true
       ? copy("Awaiting compilation. Ask a warehouse supervisor to verify the workstation and compile the sampling plan.","待编译，请仓管完成合规工位核验和选样编译。")
