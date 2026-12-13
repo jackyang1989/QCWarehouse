@@ -23,7 +23,7 @@ import {
   type Row,
 } from "./ui";
 import type { Actor } from "../packages/core/common";
-import { AdminUnifiedReceivablesPanel } from "./admin-receivables-billing";
+import { AdminUnifiedReceivablesPanel, stripeCheckWarning, useFinanceRead } from "./admin-receivables-billing";
 import {
   AdminTabs,
   AUDIT_ACTION_ZH,
@@ -130,17 +130,21 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
   const [purpose, setPurpose] = useState("all");
   const [testMode, setTestMode] = useState("all");
   const [page, setPage] = useState(1);
-  const [channelNotice, setChannelNotice] = useState<{ tone: "info" | "success" | "warning" | "error"; text: string }>();
-  const [channelError, setChannelError] = useState<string>();
+  const [channelNotice, setChannelNotice] = useState<{
+    source: "stripe" | "paypal"; tone: "info" | "success" | "warning" | "error"; text: string;
+  }>();
   const [billingRefreshVersion, setBillingRefreshVersion] = useState(0);
   const [activeManualId, setActiveManualId] = useState<string | null>(null);
 
   const params = new URLSearchParams({ tab, purpose, test: testMode, page: String(page), limit: "25" });
   if (q) params.set("q", q);
-  const { data, error, reload } = useLoad("/staff/admin/payments?" + params.toString());
-  const disputes = useLoad("/staff/admin/desk");
-  const paypalQueue = useLoad("/staff/finance/paypal-invoices");
-  const d = data;
+  const { data: d, error, reload } = useFinanceRead("/staff/admin/payments?" + params.toString(), l("支付流水", "Payments"));
+  const disputes = useFinanceRead("/staff/admin/desk", l("渠道争议", "Provider disputes"));
+  const paypalQueue = useFinanceRead("/staff/finance/paypal-invoices", l("PayPal 发票", "PayPal invoices"));
+  const feedbackError = channelNotice?.source === "stripe" ? error : paypalQueue.error;
+  useEffect(() => {
+    if (feedbackError && channelNotice) setChannelNotice(undefined);
+  }, [feedbackError, channelNotice]);
   const counts = d?.counts ?? {};
   const summary = d?.summary ?? {};
   const rows: Row[] = d?.rows ?? [];
@@ -169,33 +173,32 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
         </div>
         <div className="head-actions">
           <Link className="button sm" href="/admin/integrations/payments">{l("支付渠道设置 →", "Payment settings →")}</Link>
-          <Action
+          {d && <Action
             sm
             run={async () => {
-              setChannelError(undefined);
+              setChannelNotice(undefined);
               try {
                 const res = await request("/staff/finance/stripe/reconcile", "POST", {});
+                const warning = stripeCheckWarning(res, zh);
                 setChannelNotice({
-                  tone: res.ok ? "success" : "warning",
-                  text: res.configured
-                    ? zh
-                      ? `Stripe 已核查 ${res.checked} 笔，实收 ${res.reconciled} 笔、确定未付 ${res.confirmed_unpaid ?? 0} 笔，${res.still_pending} 笔仍待核对。`
-                      : `Stripe: checked ${res.checked}, paid ${res.reconciled}, confirmed unpaid ${res.confirmed_unpaid ?? 0}, still pending ${res.still_pending}.`
-                    : zh
-                      ? `Stripe 未能查询原商户，仍待核 ${res.still_pending} 笔。`
-                      : `Could not check the original Stripe merchant. Still pending: ${res.still_pending}.`,
+                  source: "stripe",
+                  tone: warning ? "warning" : "success",
+                  text: warning ?? (zh
+                    ? `Stripe 已核查 ${res.checked} 笔，实收 ${res.reconciled} 笔、确定未付 ${res.confirmed_unpaid ?? 0} 笔，${res.still_pending} 笔仍待核对。`
+                    : `Stripe: checked ${res.checked}, paid ${res.reconciled}, confirmed unpaid ${res.confirmed_unpaid ?? 0}, still pending ${res.still_pending}.`),
                 });
                 refreshReconciliation();
               } catch (e) {
-                setChannelError(e instanceof RequestError && e.code === "STAFF_REAUTH_REQUIRED"
+                const message = e instanceof RequestError && e.code === "STAFF_REAUTH_REQUIRED"
                   ? l("请重新登录员工账号并完成 MFA 验证，在 15 分钟内再次核对收款。",
                     "Sign in again with staff MFA, then check payments within 15 minutes.")
-                  : e instanceof Error ? e.message : l("主动对账失败", "Stripe reconciliation failed."));
+                  : e instanceof Error ? e.message : l("主动对账失败", "Stripe reconciliation failed.");
+                setChannelNotice({ source: "stripe", tone: "error", text: message });
               }
             }}
           >
             {zh ? "Stripe 主动对账" : "Reconcile Stripe"}
-          </Action>
+          </Action>}
           <button type="button" className="button sm" onClick={refreshReconciliation}>{l("刷新数据", "Refresh data")}</button>
         </div>
       </div>
@@ -207,10 +210,13 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
           {l("当前运行在本地演示模式（", "Local demo mode (")}<code>QCW_DEMO=1</code>{l("），标记为", "). Transactions marked")} <code>demo_</code> {l("的交易使用本地模拟结账，PayPal 人工开票与双人核销全程走真实数据库 SoD 约束与统一", "use simulated checkout. PayPal manual invoices still enforce separate finance reviewers in the database and the standard")} <code>applyPayment</code> {l("激活规则。", "activation rules.")}
         </StatusBanner>
       )}
-      {channelNotice && <StatusBanner tone={channelNotice.tone} title={l("渠道核销结果", "Reconciliation result")}>{channelNotice.text}</StatusBanner>}
-      {channelError && <ErrorBlock error={channelError} />}
+      {!feedbackError && channelNotice && (channelNotice.tone === "error"
+        ? <ErrorBlock error={channelNotice.text} />
+        : <StatusBanner tone={channelNotice.tone} title={l("渠道核销结果", "Reconciliation result")}>{channelNotice.text}</StatusBanner>)}
 
       {error && <ErrorBlock error={error} />}
+      {disputes.error && <ErrorBlock error={disputes.error} />}
+      {paypalQueue.error && <ErrorBlock error={paypalQueue.error} />}
 
       {d && (
         <div className="metric-strip" aria-label={l("支付统计概览", "Payment summary")}>
@@ -296,7 +302,7 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
         </div>
       </form>
 
-      <Panel title={l("支付交易明细", "Payment transactions")} subtitle={zh ? `当前视图共 ${d?.total ?? 0} 笔记录（第 ${page} 页）` : `Records: ${d?.total ?? 0} · Page ${page}`}>
+      <Panel title={l("支付交易明细", "Payment transactions")} subtitle={d && (zh ? `当前视图共 ${d.total ?? 0} 笔记录（第 ${page} 页）` : `Records: ${d.total ?? 0} · Page ${page}`)}>
         {!d && !error && <p role="status">{l("正在加载支付流水…", "Loading payments…")}</p>}
         {d && rows.length === 0 && (
           <EmptyState
@@ -454,7 +460,7 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
                     label={l("步骤 A：记录已发送的 PayPal Invoice 编号", "A. Save the sent PayPal invoice number")}
                     idempotent
                     run={async (f, key) => {
-                      setChannelError(undefined);
+                      setChannelNotice(undefined);
                       try {
                         await request(`/staff/finance/paypal-invoices/${selectedPaypal.id}/issue`, "POST", {
                           external_invoice_no: text(f, "external_invoice_no"),
@@ -462,10 +468,10 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
                           ...(text(f, "payer_email") ? { payer_email: text(f, "payer_email") } : {}),
                           ...(text(f, "notes") ? { notes: text(f, "notes") } : {}),
                         }, key);
-                        setChannelNotice({ tone: "success", text: l("已记录发票号并标记为“已发发票”。", "Invoice number saved and invoice marked as sent.") });
+                        setChannelNotice({ source: "paypal", tone: "success", text: l("已记录发票号并标记为“已发发票”。", "Invoice number saved and invoice marked as sent.") });
                         reloadAll();
                       } catch (e) {
-                        setChannelError(e instanceof Error ? e.message : l("记录发票失败", "Could not save the invoice."));
+                        setChannelNotice({ source: "paypal", tone: "error", text: e instanceof Error ? e.message : l("记录发票失败", "Could not save the invoice.") });
                         throw e;
                       }
                     }}
@@ -488,7 +494,7 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
                     label={selectedPaypal.state==="canceled"?l("登记作废发票的实际到账", "Record payment on a void invoice"):l("步骤 B：登记到账实收（PayPal TX ID 与净额）", "B. Record receipt and net amount using the PayPal transaction ID")}
                     idempotent
                     run={async (f, key) => {
-                      setChannelError(undefined);
+                      setChannelNotice(undefined);
                       try {
                         const fileEntry = f.get("proof");
                         let evidenceId: string | undefined;
@@ -511,12 +517,13 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
                         }, key);
                         paypalEvidenceAttempt.current=null;
                         setChannelNotice({
+                          source: "paypal",
                           tone: res.manual_state === "receipt_recorded" ? "success" : "warning",
                           text: (zh ? `已录入交易 ${res.external_transaction_id}（阶段：${paypalStates[res.manual_state]?.label ?? res.manual_state}），现等待另一位财务/超管独立核销。` : `Transaction ${res.external_transaction_id} recorded (${paypalStates[res.manual_state]?.label ?? res.manual_state}). A different finance user or super admin must verify it.`),
                         });
                         reloadAll();
                       } catch (e) {
-                        setChannelError(e instanceof Error ? e.message : l("录入实收失败", "Could not record this payment."));
+                        setChannelNotice({ source: "paypal", tone: "error", text: e instanceof Error ? e.message : l("录入实收失败", "Could not record this payment.") });
                         throw e;
                       }
                     }}
@@ -577,7 +584,7 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
                       primary
                       disabled={!selectedPaypal.received_at || !selectedPaypal.recorded_by || (Boolean(actor) && selectedPaypal.recorded_by === actor?.id)}
                       run={async () => {
-                        setChannelError(undefined);
+                        setChannelNotice(undefined);
                         const acceptOver = selectedPaypal.state!=="canceled"&&selectedPaypal.manual_state === "overpaid"
                           ? window.confirm(l("检测到实收大于应收（超付），是否明确确认接受超付并激活关联订单/发运？", "The amount received exceeds the amount due. Accept the overpayment and activate the linked order or shipment?"))
                           : false;
@@ -588,8 +595,8 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
                           expected_recorded_at:selectedPaypal.recorded_at,
                         });
                         setChannelNotice(result.applied
-                          ? {tone:"success",text:l("已复核实收并应用到收费项。", "Payment verified and applied to the charge.")}
-                          : {tone:"warning",text:l("实收已复核，暂未应用到收费项。请处理关联的对账工单。", "Payment verified but not applied. Review the linked reconciliation ticket.")});
+                          ? {source:"paypal",tone:"success",text:l("已复核实收并应用到收费项。", "Payment verified and applied to the charge.")}
+                          : {source:"paypal",tone:"warning",text:l("实收已复核，暂未应用到收费项。请处理关联的对账工单。", "Payment verified but not applied. Review the linked reconciliation ticket.")});
                         reloadAll();
                       }}
                     >
@@ -601,7 +608,7 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
                         const note = window.prompt(l("填写驳回退回原因（将清空待核实收以便重录）：", "Reason for rejection (clears the pending receipt for re-entry):"), "Transaction details mismatch");
                         if (!note) return;
                         await request(`/staff/finance/paypal-invoices/${selectedPaypal.id}/verify`, "POST", { decision: "reject", note,expected_recorded_at:selectedPaypal.recorded_at });
-                        setChannelNotice({ tone: "warning", text: l("已驳回该条收款登记，等待重新核对。", "Receipt rejected. A new review is required.") });
+                        setChannelNotice({ source: "paypal", tone: "warning", text: l("已驳回该条收款登记，等待重新核对。", "Receipt rejected. A new review is required.") });
                         reloadAll();
                       }}
                     >
@@ -612,7 +619,7 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
                         const reason = window.prompt(l("填写取消发票原因：", "Reason for canceling the invoice:"), "Customer canceled manual invoice");
                         if (!reason) return;
                         await request(`/staff/finance/paypal-invoices/${selectedPaypal.id}/cancel`, "POST", { reason });
-                        setChannelNotice({ tone: "info", text: l("已作废该笔 PayPal 人工发票申请。", "PayPal invoice request voided.") });
+                        setChannelNotice({ source: "paypal", tone: "info", text: l("已作废该笔 PayPal 人工发票申请。", "PayPal invoice request voided.") });
                         reloadAll();
                       }}
                     >
@@ -929,8 +936,7 @@ export function AdminRefundsWorkbench() {
 
   const params = new URLSearchParams({ state, page: String(page), limit: "25" });
   if (q) params.set("q", q);
-  const { data, error, reload } = useLoad("/staff/admin/refunds?" + params.toString());
-  const d = data;
+  const { data: d, error, reload } = useFinanceRead("/staff/admin/refunds?" + params.toString(), l("退款队列", "Refund requests"));
   const counts = d?.counts ?? {};
   const summary = d?.summary ?? {};
   const rows: Row[] = d?.rows ?? [];

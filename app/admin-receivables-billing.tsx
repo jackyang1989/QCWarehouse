@@ -28,6 +28,34 @@ const refundStates: BillingLabels = {
   succeeded: ["退款成功", "Refunded"], failed: ["退款失败", "Refund failed"], rejected: ["已驳回", "Rejected"],
 };
 
+// useLoad can retain a previous response after a failed refresh. A financial read
+// must not reuse those rows, amounts, or action flags as the current response.
+export function useFinanceRead(path: string, section: string) {
+  const load = useLoad(path);
+  const zh = useLocale().locale === "zh-CN";
+  if (!load.error && !load.denied && !load.interrupted) return load;
+
+  const reason = load.denied
+    ? (zh ? "访问受限，请核对权限后刷新。" : "Access restricted. Check your permissions and refresh.")
+    : (zh ? "数据暂不可用，请刷新重试。" : "Data unavailable. Refresh to try again.");
+  const error = [section + (zh ? "：" : ": ") + reason, load.error].filter(Boolean).join(" ");
+  return { ...load, data: undefined, error };
+}
+
+export function stripeCheckWarning(result: Row, zh: boolean) {
+  if (result.ok && result.configured) return;
+  // checked counts selected candidates, not successful merchant lookups.
+  const paid = result.reconciled;
+  const unpaid = result.confirmed_unpaid ?? 0;
+  const pending = result.still_pending;
+  if (zh) {
+    const reason = result.configured ? "Stripe 核对未完成。" : "Stripe 未能查询原商户。";
+    return `${reason}已核实实收 ${paid} 笔、确定未付 ${unpaid} 笔，仍待核 ${pending} 笔。未确认的款项请保留工单。`;
+  }
+  const reason = result.configured ? "Stripe reconciliation incomplete." : "Could not check the original Stripe merchant.";
+  return `${reason} Confirmed paid ${paid}, confirmed unpaid ${unpaid}, still pending ${pending}. Keep unresolved cases open.`;
+}
+
 export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPayments }: {
   refreshVersion?: number;
   onRefreshPayments?: () => void;
@@ -36,17 +64,24 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
   const zh = locale.startsWith("zh");
   const label = (cn: string, en: string) => zh ? cn : en;
   const display = (names: BillingLabels, key: string) => Object.hasOwn(names, key) ? label(...names[key]) : key;
-  const obLoad = useLoad("/staff/billing/obligations");
-  const recLoad = useLoad("/staff/billing/reconciliation");
-  const rfLoad = useLoad("/staff/billing/refunds");
-  const [notice, setNotice] = useState("");
-  const [err, setErr] = useState("");
-  const [stripeCheck, setStripeCheck] = useState<{ status: string } | { error: string }>();
+  const obLoad = useFinanceRead("/staff/billing/obligations", label("应收义务与账单", "Obligations and statements"));
+  const recLoad = useFinanceRead("/staff/billing/reconciliation", label("商户对账与成本", "Merchant reconciliation and costs"));
+  const rfLoad = useFinanceRead("/staff/billing/refunds", label("待核收款、退款与争议", "Pending receipts, refunds and disputes"));
+  const [feedback, setFeedback] = useState<{ source: "statements" | "cost" | "refunds"; status?: string; error?: string }>();
+  const [stripeCheck, setStripeCheck] = useState<{ status: string } | { warning: string } | { error: string }>();
   const [costChannel, setCostChannel] = useState("cainiao_manual");
   const [costRef, setCostRef] = useState("");
   const [costCents, setCostCents] = useState("1200");
   const [costNote, setCostNote] = useState("Actual domestic parcel freight voucher");
   const [staffPayUrl, setStaffPayUrl] = useState("");
+
+  const feedbackError = feedback?.source === "statements" ? obLoad.error
+    : feedback?.source === "cost" ? recLoad.error : rfLoad.error;
+  useEffect(() => {
+    if (feedbackError && feedback) setFeedback(undefined);
+    if (obLoad.error && staffPayUrl) setStaffPayUrl("");
+    if (rfLoad.error && stripeCheck) setStripeCheck(undefined);
+  }, [feedbackError, feedback, obLoad.error, staffPayUrl, rfLoad.error, stripeCheck]);
 
   const obligations: Row[] = obLoad.data?.obligations ?? [];
   const statements: Row[] = obLoad.data?.statements ?? [];
@@ -55,7 +90,7 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
   const aging = recLoad.data?.receivables_aging ?? {};
   const receipts: Row[] = rfLoad.data?.receipts ?? [];
   const refunds: Row[] = rfLoad.data?.refunds ?? [];
-  const pending: Row[] = rfLoad.error ? [] : rfLoad.data?.pending ?? [];
+  const pending: Row[] = rfLoad.data?.pending ?? [];
   const disputes: Row[] = rfLoad.data?.disputes ?? [];
   const fmtCur = (cur: string | undefined, cents: unknown) => cents == null ? label("待核", "Pending") :
     `${cur ?? "USD"} ${(Number(cents) / 100).toFixed(2)}`;
@@ -89,19 +124,19 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
         subtitle={label("按收款商户实例与币种核对毛收入、平台网关手续费、渠道实结、人工录得快递/包材成本、原商户退款、争议冻结与账龄分布。", "Review gross receipts, gateway fees, net settlements, carrier and packing costs, refunds, dispute holds and aging by merchant account and currency.")}
         badge={<button type="button" className="button sm" onClick={refreshReconciliation}>{label("刷新账务", "Refresh billing")}</button>}
       >
-        {(obLoad.error || recLoad.error || rfLoad.error) && (
-          <ErrorBlock error={obLoad.error ?? recLoad.error ?? rfLoad.error} />
-        )}
-        {err && <ErrorBlock error={err} />}
-        {notice && <p role="status" className="notice">{notice}</p>}
-        {staffPayUrl && (
+        {obLoad.error && <ErrorBlock error={obLoad.error} />}
+        {recLoad.error && <ErrorBlock error={recLoad.error} />}
+        {rfLoad.error && <ErrorBlock error={rfLoad.error} />}
+        {!feedbackError && feedback?.error && <ErrorBlock error={feedback.error} />}
+        {!feedbackError && feedback?.status && <p role="status" className="notice">{feedback.status}</p>}
+        {obLoad.data && staffPayUrl && (
           <p className="notice">
             {label("已签发免登录账单链接（仅展示一次）：", "Payment link issued. No sign-in needed. Shown once: ")}<code className="code">{staffPayUrl}</code>
           </p>
         )}
 
         {/* Keep the action and its single announcement ahead of rows that change on refresh. */}
-        {(pending.length > 0 || stripeCheck) && <section style={{ marginTop: 14 }}>
+        {rfLoad.data && (pending.length > 0 || stripeCheck) && <section style={{ marginTop: 14 }}>
           <h4>{pending.length > 0
             ? label("待原商户确认的收银台", "Checkouts awaiting original merchant confirmation")
             : label("上次 Stripe 对账结果", "Last Stripe reconciliation")}</h4>
@@ -110,12 +145,14 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
           <div role="status" aria-atomic="true" className={stripeCheck && "status" in stripeCheck ? "notice" : undefined}>
             {stripeCheck && "status" in stripeCheck && stripeCheck.status}
           </div>
+          {stripeCheck && "warning" in stripeCheck && <div className="notice warning" role="alert">{stripeCheck.warning}</div>}
           {stripeCheck && "error" in stripeCheck && <ErrorBlock error={stripeCheck.error} />}
           {pending.length > 0 && rfLoad.data?.can_reconcile && <Action sm disabled={rfLoad.refreshing} run={async () => {
             setStripeCheck(undefined);
             try {
               const result = await request("/staff/finance/stripe/reconcile", "POST", {});
-              setStripeCheck({ status: label(`本次共核查 ${result.checked} 笔，核实实收 ${result.reconciled} 笔、确定未付 ${result.confirmed_unpaid ?? 0} 笔，仍待核 ${result.still_pending} 笔。未确认的款项请保留工单。`,
+              const warning = stripeCheckWarning(result, zh);
+              setStripeCheck(warning ? { warning } : { status: label(`本次共核查 ${result.checked} 笔，核实实收 ${result.reconciled} 笔、确定未付 ${result.confirmed_unpaid ?? 0} 笔，仍待核 ${result.still_pending} 笔。未确认的款项请保留工单。`,
                 `Checked ${result.checked}, paid ${result.reconciled}, confirmed unpaid ${result.confirmed_unpaid ?? 0}, still pending ${result.still_pending}. Keep unresolved cases open.`) });
               refreshReconciliation();
             } catch (error) {
@@ -194,7 +231,7 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
                     await request(`/staff/billing/intents/${r.id}/refunds`, "POST",
                       { amount_cents: Math.round(Number(data.get("amount")) * 100), reason: String(data.get("reason")).trim(),
                         target_merchant_instance_id: r.merchant_instance_id }, key);
-                    setNotice(label("申请已提交，等待另一位授权人员复核。", "Submitted for independent review."));
+                    setFeedback({ source: "refunds", status: label("申请已提交，等待另一位授权人员复核。", "Submitted for independent review.") });
                     reloadAll();
                   }}>
                     <label>{label("退款金额", "Refund")} ({r.currency})
@@ -208,7 +245,7 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
           </section>
         )}
 
-        <div className="card" style={{ padding: 12, marginTop: 14 }}>
+        {recLoad.data && <div className="card" style={{ padding: 12, marginTop: 14 }}>
           <strong>{label("补录外部实际承运商/包材成本凭证（禁止将毛收等同现金/净利润）", "Record actual carrier or packing costs. Gross receipts are not cash balances or net profit.")}</strong>
           <div className="row flexwrap" style={{ gap: 8, marginTop: 8 }}>
             <input value={costChannel} onChange={(e) => setCostChannel(e.target.value)} placeholder={label("渠道 (cainiao_manual)", "Channel (cainiao_manual)")} />
@@ -219,8 +256,7 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
               primary
               sm
               run={async () => {
-                setErr("");
-                setNotice("");
+                setFeedback(undefined);
                 try {
                   await request("/staff/billing/costs", "POST", {
                     cost_kind: "carrier_freight",
@@ -229,20 +265,20 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
                     cost_cents: Number(costCents),
                     voucher_note: costNote.trim(),
                   });
-                  setNotice(label("已记录实际外部成本流水。", "External cost recorded."));
+                  setFeedback({ source: "cost", status: label("已记录实际外部成本流水。", "External cost recorded.") });
                   setCostRef("");
                   reloadAll();
                 } catch (e) {
-                  setErr(e instanceof Error ? e.message : label("录入成本失败。", "Could not record the cost."));
+                  setFeedback({ source: "cost", error: e instanceof Error ? e.message : label("录入成本失败。", "Could not record the cost.") });
                 }
               }}
             >
               {label("登记成本", "Record cost")}
             </Action>
           </div>
-        </div>
+        </div>}
 
-        <div style={{ marginTop: 14 }}>
+        {obLoad.data && <div style={{ marginTop: 14 }}>
           <h4>{label("统一应收义务流水 (", "Receivable obligations (")}{obligations.length})</h4>
           {obligations.length === 0 ? (
             <Empty>{label("暂无独立应收义务记录。", "No separate receivable obligations.")}</Empty>
@@ -262,7 +298,7 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
               ])}
             />
           )}
-        </div>
+        </div>}
 
         {statements.length > 0 && (
           <div style={{ marginTop: 14 }}>
@@ -282,13 +318,13 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
                     key="lnk"
                     sm
                     run={async () => {
-                      setErr("");
+                      setFeedback(undefined);
                       try {
                         const res = await request(`/staff/billing/statements/${st.id}/payment-links`, "POST", { purpose: "statement_checkout" });
                         setStaffPayUrl(res.payment_url ?? "");
-                        setNotice(zh ? `已为 ${st.statement_no} 生成签名免登录链接 ${res.link?.link_code ?? ""}。` : `Signed payment link ${res.link?.link_code ?? ""} issued for ${st.statement_no}. No sign-in required.`);
+                        setFeedback({ source: "statements", status: zh ? `已为 ${st.statement_no} 生成签名免登录链接 ${res.link?.link_code ?? ""}。` : `Signed payment link ${res.link?.link_code ?? ""} issued for ${st.statement_no}. No sign-in required.` });
                       } catch (e) {
-                        setErr(e instanceof Error ? e.message : label("生成免登录链接失败。", "Could not generate the payment link."));
+                        setFeedback({ source: "statements", error: e instanceof Error ? e.message : label("生成免登录链接失败。", "Could not generate the payment link.") });
                       }
                     }}
                   >
@@ -327,7 +363,7 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
                         await request(`/staff/billing/refunds/${r.id}/decision`, "POST", {
                           decision: data.get("decision"), revision: r.revision, reason: String(data.get("reason")).trim(),
                         }, key);
-                        setNotice(label("复核决定已保存。批准的退款须等待渠道确认。", "Decision saved. Approved refunds await provider confirmation."));
+                        setFeedback({ source: "refunds", status: label("复核决定已保存。批准的退款须等待渠道确认。", "Decision saved. Approved refunds await provider confirmation.") });
                         reloadAll();
                       }}>
                         <label>{label("复核决定", "Decision")}<select name="decision" defaultValue="" required>
@@ -348,7 +384,7 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
                             await request(`/staff/billing/refunds/${r.id}/decision`, "POST", {
                               decision: "retry_original", revision: r.revision, reason: String(data.get("reason")).trim(),
                             }, key);
-                            setNotice(label("退款已排队，仍待原商户确认。", "Refund queued, awaiting original merchant confirmation."));
+                            setFeedback({ source: "refunds", status: label("退款已排队，仍待原商户确认。", "Refund queued, awaiting original merchant confirmation.") });
                             reloadAll();
                           }}>
                             <label>{label("恢复依据", "Reason for resuming")}<textarea name="reason" minLength={3} maxLength={500} required /></label>
