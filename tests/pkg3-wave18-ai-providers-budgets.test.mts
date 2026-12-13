@@ -924,7 +924,7 @@ test("PKG-3 Wave 18 (TASK-191): AI providers, encrypted secrets, capability prob
     "select status,settled_cents from ai_budget_reservations where id=$1", [h.reservation_id])).rows[0];
   const open = async (h: Hold) => (await finance.fetch(ledger)).open_reservations.find(
     (r: {reservation_id:string}) => r.reservation_id===h.reservation_id);
-  const receipt = async (h: Hold, cents: number|null) => (await pool.query(
+  const receipt = async (h: Hold, cents: number|null, db: Pick<typeof pool, "query"> = pool) => (await db.query(
     `insert into ai_invocations(attempt_key,logical_task_id,reservation_id,instance_id,model_id,rate_version_id,
       purpose_code,invocation_kind,environment,cost_center,status,usage_source,cost_cents,cost_status)
      select $1,$2,$3,$4,$5,$6,$7,'production_translation',i.environment,'operating_expense',
@@ -988,7 +988,7 @@ test("PKG-3 Wave 18 (TASK-191): AI providers, encrypted secrets, capability prob
     for (const reader of [reviewer,inspector]) {
       const summary=await reader.fetch(ledger);
       assert.ok(summary.by_instance.length);
-      for (const field of ["open_reservations","adjustments"]) assert.ok(!(field in summary));
+      for (const field of ["open_reservations","adjustments","superseded_submissions"]) assert.ok(!(field in summary));
       assert.doesNotMatch(JSON.stringify(summary),/INV-191-A/);
       await reader.fetch(reconcile,body,"POST",403);
     }
@@ -1008,7 +1008,7 @@ test("PKG-3 Wave 18 (TASK-191): AI providers, encrypted secrets, capability prob
     await mfa(true);
     const hidden=await finance.fetch(ledger);
     assert.equal(hidden.finance_reauth_required,true);
-    assert.ok(!("open_reservations" in hidden) && !("adjustments" in hidden));
+    assert.ok(!("open_reservations" in hidden) && !("adjustments" in hidden) && !("superseded_submissions" in hidden));
     assert.equal((await finance.fetch(reconcile,body,"POST",403,key)).error.code,"STAFF_REAUTH_REQUIRED");
     await mfa(false);
     const [first,replay]=await Promise.all([
@@ -1227,11 +1227,61 @@ test("PKG-3 Wave 18 (TASK-191): AI providers, encrypted secrets, capability prob
     const other=await recovered({fallback:true}), line=proposedLine(other);
     await admin1.fetch(stagePath,{...line,provider_attempt_ref:replacement.provider_attempt_ref},"POST",409);
     await admin1.fetch(stagePath,{...line,source_line_sha256:replacement.source_line_sha256},"POST",409);
-    const stale=(await admin1.fetch(stagePath,line,"POST",201)).submission;
-    await receipt(other,null);
+    const stageKey=randomUUID();
+    const stale=(await admin1.fetch(stagePath,line,"POST",201,stageKey)).submission;
+    const stateSql=`select s.status,s.reviewed_by,s.evidence_id,s.superseded_by_invocation_id,
+       (select count(*)::int from audit_events a where a.action='ai_billing_evidence_superseded' and a.entity_id=s.id
+         and a.actor_type='system' and a.after->>'invocation_id'=s.superseded_by_invocation_id::text
+         and a.after->>'reservation_id'=s.reservation_id::text) audits
+       from ai_billing_evidence_submissions s where s.id=$1`;
+    const unchanged={status:"pending",reviewed_by:null,evidence_id:null,superseded_by_invocation_id:null,audits:0};
+    // The trigger and its audit must roll back *with* the receipt.
+    await assert.rejects(transaction(async db=>{
+      await receipt(other,null,db);
+      const inside=(await db.query(stateSql,[stale.submission_id])).rows[0];
+      assert.equal(inside.status,"superseded_by_receipt");
+      assert.equal(inside.audits,1);
+      throw new Error("W18 rollback receipt");
+    }),/W18 rollback receipt/);
+    assert.deepEqual((await pool.query(stateSql,[stale.submission_id])).rows[0],unchanged);
+
+    const incoming=await receipt(other,null);
+    const retired={...unchanged,status:"superseded_by_receipt",superseded_by_invocation_id:incoming,audits:1};
+    assert.deepEqual((await pool.query(stateSql,[stale.submission_id])).rows[0],retired);
+    await assert.rejects(receipt(other,null),{code:"23505"});
     await finance.fetch(reviewPath,decision(line,stale.submission_id),"POST",409);
+    assert.equal((await admin1.fetch(stagePath,line,"POST",409,stageKey)).error.code,"AI_EVIDENCE_SUPERSEDED");
+    await admin1.fetch(stagePath,line,"POST",409);
+    await assert.rejects(pool.query(
+      "update ai_billing_evidence_submissions set status='pending',superseded_by_invocation_id=null,superseded_at=null where id=$1",
+      [stale.submission_id]),{code:"23514"});
     assert.equal(await reviewCount(other),0);
     assert.deepEqual(await status(other),{status:"unknown_pending",settled_cents:null});
+    const seen=(await finance.fetch(ledger)).superseded_submissions.filter((s:any)=>s.submission_id===stale.submission_id);
+    assert.equal(seen.length,1);
+    assert.equal(seen[0].invocation_id,incoming);
+    assert.equal(seen[0].receipt_cost_status,"unknown_pending");
+    assert.ok(seen[0].superseded_at);
+    assert.ok(!JSON.stringify(seen).includes(line.provider_invoice_ref));
+    assert.ok(!("superseded_submissions" in (await reviewer.fetch(ledger))));
+    assert.deepEqual((await pool.query(stateSql,[stale.submission_id])).rows[0],retired);
+
+    // A released proposal key is not a payment. Even a corrected mapping
+    // needs a NEW submission, and the retired decision cannot approve it.
+    const separate=await recovered({fallback:true});
+    const corrected={...line,reservation_id:separate.reservation_id,recovery_audit_id:separate.auditId};
+    const submitted=(await admin1.fetch(stagePath,corrected,"POST",201)).submission;
+    assert.notEqual(submitted.submission_id,stale.submission_id);
+    await finance.fetch(reviewPath,decision(corrected,stale.submission_id),"POST",404);
+    assert.equal(await reviewCount(separate),0);
+    await finance.fetch(reviewPath,{...decline,reservation_id:separate.reservation_id,
+      submission_id:submitted.submission_id},"POST",201);
+    // The actual invocation, not the old proposal, is now the finance path.
+    const invoice={instance_id:other.instance_id,invocation_id:incoming,billing_period:"2026-11",billed_cents:6};
+    await finance.fetch(reconcile,invoice,"POST",201);
+    await finance.fetch(reconcile,invoice,"POST",409);
+    assert.deepEqual(await status(other),{status:"settled",settled_cents:6});
+    assert.deepEqual((await pool.query(stateSql,[stale.submission_id])).rows[0],retired);
   });
 
   await suite.test("A12: simultaneous independent acceptance and rejection cannot both succeed", async () => {
@@ -1252,6 +1302,29 @@ test("PKG-3 Wave 18 (TASK-191): AI providers, encrypted secrets, capability prob
       "select actor_id from audit_events where action='ai_billing_evidence_reviewed' and entity_id=$1",
       [staged.submission_id]);
     assert.equal(audit.rowCount,1);
+  });
+
+  await suite.test("A13: only a matching receipt retires pending review; earlier approval and settlement stay immutable", async () => {
+    const h=await recovered(), line=proposedLine(h);
+    const initial=(await finance.fetch(stagePath,line,"POST",201)).submission;
+    await receipt({...h,key:h.key.replace(":a1:",":a2:")},null);
+    const state=async(id:string)=>(await pool.query(
+      "select status,evidence_id,superseded_by_invocation_id from ai_billing_evidence_submissions where id=$1",[id])).rows[0];
+    assert.equal((await state(initial.submission_id)).status,"pending");
+    const incoming=await receipt(h,null);
+    assert.equal((await state(initial.submission_id)).superseded_by_invocation_id,incoming);
+    const confirmed=await recovered(), second=proposedLine(confirmed,15);
+    const stage=(await finance.fetch(stagePath,second,"POST",201)).submission;
+    const review=await admin1.fetch(reviewPath,decision(second,stage.submission_id),"POST",201);
+    await finance.fetch(reconcile,{reservation_id:confirmed.reservation_id,instance_id:confirmed.instance_id,
+      evidence_id:review.evidence_id},"POST",201);
+    const late=await receipt(confirmed,3);
+    assert.deepEqual(await state(stage.submission_id),
+      {status:"manual_verified",evidence_id:review.evidence_id,superseded_by_invocation_id:null});
+    await admin1.fetch(reconcile,{instance_id:confirmed.instance_id,invocation_id:late,
+      billing_period:"2026-11",billed_cents:3},"POST",409);
+    assert.equal(await reviewCount(confirmed),1);
+    assert.deepEqual(await status(confirmed),{status:"settled",settled_cents:15});
   });
 
   await suite.test("A09: a proven no-charge line frees capacity under the same lock; actuals can exceed the original cap", async () => {

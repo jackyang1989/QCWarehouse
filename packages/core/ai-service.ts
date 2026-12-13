@@ -1497,7 +1497,7 @@ async function openAiReservationHolds(db: DB, actor: Actor, reservationId?: stri
      left join ai_reservation_billing_evidence e on e.reservation_id=r.id and e.instance_id=r.instance_id
        and e.recovery_audit_id=a.id and e.verified_at>=a.at and e.verified_at<=clock_timestamp()
      left join ai_billing_evidence_submissions s on s.reservation_id=r.id and s.instance_id=r.instance_id
-       and s.recovery_audit_id=a.id and s.status<>'rejected'
+       and s.recovery_audit_id=a.id and s.status in ('pending','manual_verified')
      where r.status='unknown_pending' and r.settled_cents is null and r.settled_at is null
        and ($2::uuid is null or r.id=$2)
        and not exists (select 1 from ai_invocations v where v.reservation_id=r.id
@@ -1649,7 +1649,7 @@ export async function recordAiCostReconciliation(
   const input = request.action === "submit" ? submitBillingEvidenceSchema.parse(rawBody)
     : request.action === "review" ? reviewBillingEvidenceSchema.parse(rawBody)
     : reconciliationSchema.parse(rawBody);
-  return idempotent(db, actor.id + ":" + request.path, request.key, input, async () => {
+  const result = await idempotent(db, actor.id + ":" + request.path, request.key, input, async () => {
     await lockAiBudget(db, input.instance_id);
     if ("submission_id" in input) return reviewAiBillingEvidence(db, actor, input);
     if ("provider_attempt_ref" in input) return submitAiBillingEvidence(db, actor, input);
@@ -1657,6 +1657,15 @@ export async function recordAiCostReconciliation(
       ? reconcileAiReservationHold(db, actor, input)
       : recordAiInvoiceAdjustment(db, actor, input);
   });
+  // A replay may refer to a successfully staged line superseded since.
+  // Do not present that cached "pending" result as an actionable submission.
+  if ("submission" in result) {
+    const row = await one(db, "select status from ai_billing_evidence_submissions where id=$1",
+      [result.submission.submission_id]);
+    guard(row.status !== "superseded_by_receipt", "AI_EVIDENCE_SUPERSEDED",
+      "A receipt arrived for this attempt. Use the invocation for reconciliation.");
+  }
+  return result;
 }
 
 async function recordAiInvoiceAdjustment(db: DB, actor: Actor, input: z.infer<typeof invoiceSchema>) {
@@ -1919,5 +1928,14 @@ export async function getAdminAiCostLedger(db: DB, actor: Actor, sessionHash: st
        left join ai_billing_evidence_submissions s on s.evidence_id=e.id and s.status='manual_verified'
        order by d.created_at desc limit 100`,
   )).rows;
-  return { ...summary, adjustments, open_reservations: await openAiReservationHolds(db, actor) };
+  const superseded = (await db.query(
+    `select s.id as submission_id, s.instance_id, s.reservation_id, s.recovery_audit_id::text,
+            v.id as invocation_id, s.status, s.superseded_at, v.cost_status as receipt_cost_status
+       from ai_billing_evidence_submissions s
+       join ai_invocations v on v.id=s.superseded_by_invocation_id
+       where s.status='superseded_by_receipt'
+       order by s.superseded_at desc, s.id limit 100`,
+  )).rows;
+  return { ...summary, adjustments, superseded_submissions: superseded,
+    open_reservations: await openAiReservationHolds(db, actor) };
 }
