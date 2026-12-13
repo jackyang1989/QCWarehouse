@@ -3,11 +3,11 @@
 import type { SpecialInspectionCheck } from "../packages/core/special-inspection";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { hasStaffAccess, staffAccess } from "../packages/core/staff-access";
 import { t } from "../packages/core/i18n/messages";
 import { useLocale } from "./locale-context";
-import { inquirySource, linkedInquiry, sameInquiry } from "./inquiry-reference";
+import { inquiryHref, inquirySource, linkedInquiry, sameInquiry } from "./inquiry-reference";
 import type { Actor } from "../packages/core/common";
 import { Empty, ErrorBlock, Panel, request, RequestError, Table, Tag, useLoad, useWorkspaceStamp } from "./ui";
 
@@ -160,6 +160,7 @@ function useWords() {
 function quoteError(error: RequestError): Words {
   if (error.code === "STAFF_REAUTH_REQUIRED") return ["请重新登录并完成 MFA 验证后再审批。", "Sign in again and complete MFA before approving."];
   if (error.code === "SELF_REVIEW_FORBIDDEN") return ["不能审批本人拟定或提交的报价。", "You cannot approve a quote you drafted or submitted."];
+  if (error.code === "MANUAL_QUOTE_PREVIOUS_ORDER_UNRESOLVED") return ["须先取消原订单并核清其付款状态，才能继续替换报价。", "The earlier order must be cancelled and its payment status verified before issuing a replacement quote."];
   if (error.code === "QUOTE_STALE") return ["定价依据已变更，签发前请重新核价。", "Pricing has changed. Review the current rates before issuing this quote."];
   if (error.code === "INQUIRY_CLOSED") return ["咨询已关闭或转单，不能再起草或签发报价。", "This inquiry is closed or converted. No new quote can be drafted or issued."];
   if (error.code === "INVALID_VALID_UNTIL") return ["请检查报价有效期，提交或审批时须至少剩余 5 分钟。", "Check the expiry date. More than five minutes must remain for submission or approval."];
@@ -210,17 +211,19 @@ export function ReadOnlyQuoteTerms({quote: q}: {quote: QuoteTerms}) {
   </div>;
 }
 
+type Identity = Pick<InquiryRow, "id" | "public_no" | "ticket_id" | "ticket_public_no">;
+
 export function AdminInquiriesDesk({ actor }: { actor: Actor }) {
   const source = inquirySource(useSearchParams());
   const key = source ? source.ticket_public_no + source.ticket_id : String(source);
-  return <InquiryQueue key={actor.id + key} actor={actor} source={source} />;
+  return <InquiryQueue key={[actor.id, actor.org, ...actor.roles, key].join(":")} actor={actor} source={source} />;
 }
 
 function InquiryQueue({ actor, source }: { actor: Actor; source: ReturnType<typeof inquirySource> }) {
   const { l, state } = useWords();
   const [statusFilter, setStatusFilter] = useState("");
   const [search, setSearch] = useState("");
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selected, setSelected] = useState<(Identity & {pin?: boolean}) | null>(null);
   const listQuery = new URLSearchParams();
   if (statusFilter) listQuery.set("status", statusFilter);
   if (source) listQuery.set("q", source.ticket_public_no);
@@ -230,7 +233,21 @@ function InquiryQueue({ actor, source }: { actor: Actor; source: ReturnType<type
   const data = !listLoad.error && !listLoad.denied && !listLoad.interrupted && Array.isArray(listLoad.data?.inquiries)
     ? listLoad.data as InquiryListResp : undefined;
   const rows = data?.inquiries ?? [];
-  const chosen = source ? linkedInquiry(rows, source) : rows.find(row => row.id === selectedId);
+  const match = source ? linkedInquiry(rows, source) : selected && linkedInquiry(rows, selected);
+  // A write can move the case out of the active status filter. Keep only its original
+  // identifiers while changing the query. A conflicting identity is never followed.
+  const retarget = !!(selected && statusFilter && data && !listLoad.refreshing && !rows.some(r =>
+    r.id === selected.id || r.public_no === selected.public_no || r.ticket_id === selected.ticket_id || r.ticket_public_no === selected.ticket_public_no));
+  useEffect(() => {
+    if (retarget && selected) {
+      setSearch(selected.ticket_public_no);
+      setStatusFilter("");
+      setSelected({...selected, pin:true});
+    }
+  }, [retarget, selected]);
+  const checking = retarget || listLoad.refreshing;
+  const verified = match && (!selected || sameInquiry(selected, match)) ? match : null;
+  const chosen = selected && checking && !listLoad.denied && !listLoad.error && !listLoad.interrupted ? selected : verified;
   const canOpenCase = hasStaffAccess(actor.roles, staffAccess.orders);
   const linked = source !== null;
 
@@ -250,24 +267,24 @@ function InquiryQueue({ actor, source }: { actor: Actor; source: ReturnType<type
       <div className="row flexwrap" style={{gap:8, marginBottom:12}}>
         {!linked && <>
           <select aria-label={l("咨询状态", "Inquiry status")} style={{maxWidth:"100%"}} value={statusFilter}
-            onChange={e => {setSelectedId(null); setStatusFilter(e.target.value);}}>
+            onChange={e => {setSelected(null); setStatusFilter(e.target.value);}}>
             <option value="">{l("全部状态", "All statuses")}</option>
             {Object.keys(inquiryStates).map(key => <option key={key} value={key}>{state(key)}</option>)}
           </select>
           <input type="search" aria-label={l("搜索咨询", "Search inquiries")} value={search}
-            onChange={e => {setSelectedId(null); setSearch(e.target.value);}}
+            onChange={e => {setSelected(null); setSearch(e.target.value);}}
             placeholder={l("咨询编号、工单号、主题、脱敏邮箱…", "Inquiry or case number, subject, masked email…")}
             style={{minWidth:0, maxWidth:"100%", flex:"1 1 260px"}} />
         </>}
         {source !== false && <button type="button" className="button sm" disabled={listLoad.refreshing}
           onClick={listLoad.reload}>{l("刷新列表", "Refresh list")}</button>}
       </div>
-      {listLoad.refreshing ? <p role="status">{l("正在读取咨询…", "Loading inquiries…")}</p>
-        : linked && !chosen ? <ErrorBlock error={l("无法确认唯一的关联咨询，请核对原工单和访问权限。", "The linked inquiry could not be verified. Check the case and your access.")} />
+      {checking ? <p role="status">{l("正在读取咨询…", "Loading inquiries…")}</p>
+        : (linked || selected) && !chosen ? <ErrorBlock error={l("无法确认唯一的关联咨询，请核对原工单和访问权限。", "The linked inquiry could not be verified. Check the case and your access.")} />
         : !data ? <ErrorBlock error={l("无法读取咨询列表，请检查权限或刷新重试。", "Cannot load inquiries. Check your access or refresh the list.")} />
         : <Table headers={[l("咨询编号", "Inquiry"), l("状态 / 验证", "Status / verification"), l("主题与联系", "Subject and contact"), l("件数", "Samples"), l("最新报价", "Latest quote"), l("操作", "Action")]}
           empty={l("当前筛选条件下暂无咨询。", "No inquiries match these filters.")}
-          rows={(linked ? (chosen ? [chosen] : []) : rows).map(row => [
+          rows={(linked || selected?.pin ? (verified ? [verified] : []) : rows).map(row => [
             <><div className="code">{row.public_no}</div>
               {canOpenCase ? <Link className="small" href={"/admin/tickets/" + row.ticket_id}>{row.ticket_public_no}</Link> : row.ticket_public_no}</>,
             <div className="row flexwrap" style={{gap:4}}>
@@ -286,10 +303,12 @@ function InquiryQueue({ actor, source }: { actor: Actor; source: ReturnType<type
               </div>}
             </> : "—",
             chosen?.id === row.id ? <a className="small" href="#inquiry-detail">{l("查看详情", "View details")}</a> :
-              <button type="button" className="button sm" onClick={() => setSelectedId(row.id)}>{l("打开报价", "Open quote")}</button>,
+              <button type="button" className="button sm" onClick={() => setSelected({
+                id:row.id, public_no:row.public_no, ticket_id:row.ticket_id, ticket_public_no:row.ticket_public_no,
+              })}>{l("打开报价", "Open quote")}</button>,
           ])} />}
     </Panel>
-    {chosen && <InquiryDetail key={chosen.id} actor={actor} row={chosen} refreshing={listLoad.refreshing} reload={listLoad.reload} />}
+    {chosen && <InquiryDetail key={[chosen.id, chosen.public_no, chosen.ticket_id, chosen.ticket_public_no].join(":")} actor={actor} row={chosen} refreshing={checking} reload={listLoad.reload} />}
   </div>;
 }
 
@@ -300,7 +319,30 @@ type Receipt = {
   version_snapshot?: {version: number; snapshot_hash: string};
 };
 
-function InquiryDetail({actor, row, refreshing, reload}: {actor: Actor; row: InquiryRow; refreshing: boolean; reload: () => void}) {
+type InquiryProps = {actor: Actor; row: Identity; refreshing: boolean; reload: () => void};
+
+function InquiryDetail(props: InquiryProps) {
+  const { l } = useWords();
+  const { row } = props;
+  const detailLoad = useLoad("/staff/admin/inquiries/" + row.id);
+  const detail = detailLoad.data as InquiryDetailResp | undefined;
+  if (!detail && detailLoad.refreshing) return <p id="inquiry-detail" role="status">{l("正在核对咨询…", "Checking inquiry details…")}</p>;
+  // Denial, loss of access or a mismatched response destroys all editor state,
+  // including one-time guest links. An ordinary in-flight refresh only hides it.
+  if (!detail || detailLoad.error || detailLoad.denied || detailLoad.interrupted || !sameInquiry(row, detail.inquiry)
+    || !Array.isArray(detail.quotes) || !Array.isArray(detail.versions)
+    || detail.quotes.some(q => q.inquiry_id !== row.id || q.ticket_id !== row.ticket_id)) {
+    return <div id="inquiry-detail">
+      <ErrorBlock error={l("无法核对咨询详情，请检查原工单和访问权限。", "Cannot verify the inquiry details. Check the case and your access.")} />
+      <button className="button sm" type="button" onClick={detailLoad.reload}>{l("重新读取详情", "Reload details")}</button>
+    </div>;
+  }
+  return <QuoteEditor {...props} detail={detail} detailLoad={detailLoad} />;
+}
+
+function QuoteEditor({actor, row, refreshing, reload, detail, detailLoad}: InquiryProps & {
+  detail: InquiryDetailResp; detailLoad: ReturnType<typeof useLoad>;
+}) {
   const { l, state } = useWords();
   const stamp = useWorkspaceStamp();
   const [banner, setBanner] = useState<Words | null>(null);
@@ -309,8 +351,6 @@ function InquiryDetail({actor, row, refreshing, reload}: {actor: Actor; row: Inq
   const pending = useRef(false);
   const [busy, setBusy] = useState(false);
   const selectedId = row.id;
-  const detailLoad = useLoad("/staff/admin/inquiries/" + selectedId);
-  const detail = detailLoad.data as InquiryDetailResp | undefined;
   const canApprove = hasStaffAccess(actor.roles, ["super_admin", "reviewer"]);
   const canOpenCase = hasStaffAccess(actor.roles, staffAccess.orders);
 
@@ -330,14 +370,6 @@ function InquiryDetail({actor, row, refreshing, reload}: {actor: Actor; row: Inq
   };
 
   if (refreshing || detailLoad.refreshing) return <p id="inquiry-detail" role="status">{l("正在核对咨询…", "Checking inquiry details…")}</p>;
-  if (!detail || detailLoad.error || detailLoad.denied || detailLoad.interrupted || !sameInquiry(row, detail.inquiry)
-    || !Array.isArray(detail.quotes) || !Array.isArray(detail.versions)
-    || detail.quotes.some(q => q.inquiry_id !== row.id || q.ticket_id !== row.ticket_id)) {
-    return <div id="inquiry-detail">
-      <ErrorBlock error={l("无法核对咨询详情，请检查原工单和访问权限。", "Cannot verify the inquiry details. Check the case and your access.")} />
-      <button className="button sm" type="button" onClick={detailLoad.reload}>{l("重新读取详情", "Reload details")}</button>
-    </div>;
-  }
   const open = !["closed", "converted"].includes(detail.inquiry.status);
 
   async function runAction(status: "draft" | "in_review" | "sent" | "withdrawn", write: () => Promise<Receipt>, quote?: QuoteRecord) {
@@ -442,7 +474,7 @@ function InquiryDetail({actor, row, refreshing, reload}: {actor: Actor; row: Inq
       </div>}
     {actionError && <>
       <ErrorBlock error={l(...quoteError(actionError))} />
-      {actionError.code === "STAFF_REAUTH_REQUIRED" && <Link className="button sm" href="/staff/login?next=%2Fadmin%2Finquiries">
+      {actionError.code === "STAFF_REAUTH_REQUIRED" && <Link className="button sm" href={"/staff/login?next=" + encodeURIComponent(inquiryHref(row.ticket_public_no, row.ticket_id) ?? "/admin/inquiries")}>
         {l("重新登录", "Sign in again")}
       </Link>}
     </>}
