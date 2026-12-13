@@ -78,7 +78,13 @@ export async function earlyExitUnits(db:DB,orgId:string,orderId:string,itemIds?:
           AND (
             -- An audited exception can carry the exact group without an
             -- inspection assignment. A missing group is not a wildcard.
-            (pb.service_group_id IS NOT NULL AND pb.service_group_id=COALESCE(w.service_group_id,proof.service_group_id))
+            (pb.service_group_id IS NOT NULL AND pb.service_group_id=COALESCE(w.service_group_id,proof.service_group_id,
+              -- Older intake paths can bind the correct order line without a
+              -- warehouse group. Only its original, converted group can prove it.
+              (SELECT g.id FROM commerce_service_groups g
+                WHERE g.id=pb.service_group_id AND g.org_id=o.org_id AND g.converted_order_id=o.id
+                  AND ol.order_id=o.id AND ol.options->>'service_group_id'=g.id::text)
+            ))
             OR (pb.service_group_id IS NULL AND
                 (pb.order_line_id IS NULL OR pb.order_line_id=COALESCE(l.order_line_id,proof.order_line_id)))
           )) declared_deadline,
