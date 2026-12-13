@@ -2132,9 +2132,16 @@ function resolveOpenStorage(entries: StorageEntry[], unverified:boolean): OpenSt
 }
 
 export async function openStorageLedgers(
-  db:DB, scope:{clockIds:string[]}|{orgId:string;itemIds:string[]},
+  db:DB, scope:{clockIds:string[]}|{orgId:string;itemIds:string[]}|{orgId:string;allItems:true},
 ) {
-  const byClock="clockIds" in scope;
+  // An empty item list is never the organization-wide account closure check.
+  guard("clockIds" in scope || "itemIds" in scope || scope.allItems === true,
+    "STORAGE_LEDGER_REVIEW_REQUIRED", "An explicit storage ledger scope is required.", 409);
+  const filter = "clockIds" in scope
+    ? { sql: "c.id=ANY($1::uuid[])", params: [scope.clockIds] }
+    : "itemIds" in scope
+      ? { sql: "c.warehouse_item_id=ANY($1::uuid[]) AND c.org_id=$2", params: [scope.itemIds,scope.orgId] }
+      : { sql: "c.org_id=$1", params: [scope.orgId] };
   const rows=(await db.query<StorageEntry>(
     `SELECT a.id,a.clock_id,c.warehouse_item_id,c.clock_kind,a.segment_id,a.cycle_index,a.accrual_period_key,
             a.entry_kind,a.amount_cents,a.currency,
@@ -2148,11 +2155,11 @@ export async function openStorageLedgers(
          AND e.event_type='storage_fee_'||a.entry_kind AND e.metadata->>'entry_id'=a.id::text
          AND e.org_id=a.org_id AND e.warehouse_item_id=a.warehouse_item_id AND e.actor_id=a.waived_by
          AND e.metadata->'amount_cents'=to_jsonb(-a.amount_cents)
-       WHERE ${byClock ? "c.id=ANY($1::uuid[])" : "c.warehouse_item_id=ANY($1::uuid[]) AND c.org_id=$2"}
+       WHERE ${filter.sql}
          AND NOT EXISTS (SELECT 1 FROM receivable_obligation_sources s
            WHERE s.source_kind='storage_fee_accrual' AND s.source_id=a.id)
        ORDER BY c.id,a.cycle_index,e.id,a.id`,
-    byClock ? [scope.clockIds] : [scope.itemIds,scope.orgId])).rows;
+    filter.params)).rows;
   const groups=new Map<string,StorageEntry[]>();
   for (const row of rows) {
     const entries=groups.get(row.clock_id)??[];

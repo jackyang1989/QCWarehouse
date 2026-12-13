@@ -6,6 +6,7 @@ import { invalidateTenantTranslationCacheInternal } from "./ai-translation-servi
 import { requireCustomerReauth, requireStaffMfa } from "./auth";
 import { audit, code, guard, hash, lock, one, organization, Problem, role, uuid, type Actor } from "./common";
 import { recordRevocationTombstone } from "./media-center";
+import { openStorageLedgers } from "./ordinary-storage";
 
 export const PRIVACY_REQUEST_KINDS = [
   "access_export",
@@ -65,6 +66,7 @@ export type CustomerClosureObligationsReport = {
     active_golden_benchmarks: number;
     in_transit_or_unclosed_outbound: number;
     unpaid_charges: number;
+    storage_ledgers_pending_review: number;
     pending_refunds: number;
     unallocated_receipts: number;
     open_disputes: number;
@@ -85,6 +87,7 @@ export type CustomerClosureObligationsReport = {
     active_orders: number;
     stored_items: number;
     unpaid_charges: number;
+    storage_ledgers_pending_review: number;
     active_golden_benchmarks: number;
     zero_fee_authorized_count: number;
     can_close_immediately: boolean;
@@ -118,7 +121,7 @@ export async function evaluateCustomerClosureObligations(
     unpaidReceivables,
     openStatements,
     processingIntents,
-    unbilledStorage,
+    storageLedgers,
     zeroFeeLegacy,
     zeroFeeReceivables,
     pendingBillingRefunds,
@@ -220,19 +223,7 @@ export async function evaluateCustomerClosureObligations(
       `SELECT id FROM billing_payment_intents WHERE org_id = $1 AND state IN ('requires_payment', 'processing')`,
       [orgId],
     ),
-    db.query<{ c: number }>(
-      `SELECT CASE WHEN EXISTS (
-         SELECT 1 FROM storage_fee_accruals a
-         WHERE a.org_id = $1
-           AND NOT EXISTS (
-             SELECT 1 FROM receivable_obligation_sources s
-             WHERE s.source_kind = 'storage_fee_accrual' AND s.source_id = a.id
-           )
-         GROUP BY a.warehouse_item_id
-         HAVING COALESCE(SUM(a.amount_cents), 0) > 0
-       ) THEN 1 ELSE 0 END AS c`,
-      [orgId],
-    ),
+    openStorageLedgers(db, { orgId, allItems: true }),
     db.query<{ id: string }>(
       `SELECT id FROM charge_items WHERE org_id = $1 AND voided_at IS NULL AND free_authorization IS NOT NULL`,
       [orgId],
@@ -347,7 +338,8 @@ export async function evaluateCustomerClosureObligations(
       unpaidReceivables.rows.length +
       openStatements.rows.length +
       processingIntents.rows.length +
-      (unbilledStorage.rows[0]?.c ?? 0),
+      Number(storageLedgers.some((entry) => !entry.review && entry.net_cents > 0)),
+    storage_ledgers_pending_review: storageLedgers.filter((entry) => entry.review).length,
     pending_refunds: pendingBillingRefunds.rows.length + pendingLegacyRefunds.rows.length,
     unallocated_receipts: unallocatedReceipts.rows.length,
     open_disputes: openBillingDisputes.rows.length + openLegacyDisputes.rows.length,
@@ -418,6 +410,14 @@ export async function evaluateCustomerClosureObligations(
     counts.unpaid_charges,
   );
   push(
+    "storage_ledgers_pending_review",
+    [],
+    "STORAGE_LEDGER_REVIEW_REQUIRED",
+    "Storage billing periods or adjustments need verification before account closure. This is not a payment request.",
+    "关户前需核对仓储计费期间或调整记录。待核不代表欠费。",
+    counts.storage_ledgers_pending_review,
+  );
+  push(
     "unallocated_receipts",
     countIds(unallocatedReceipts.rows),
     "UNALLOCATED_RECEIPTS",
@@ -476,6 +476,7 @@ export async function evaluateCustomerClosureObligations(
       active_orders: counts.active_orders,
       stored_items: counts.stored_items,
       unpaid_charges: counts.unpaid_charges,
+      storage_ledgers_pending_review: counts.storage_ledgers_pending_review,
       active_golden_benchmarks: counts.active_golden_benchmarks,
       zero_fee_authorized_count: zeroFeeAuthorizedCount,
       can_close_immediately: canClose,
@@ -734,6 +735,7 @@ export async function createPrivacyRequestRecord(db: DB, actor: Actor, rawInput:
     active_orders: obligations.counts.active_orders,
     stored_items: obligations.counts.stored_items,
     unpaid_charges: obligations.counts.unpaid_charges,
+    storage_ledgers_pending_review: obligations.counts.storage_ledgers_pending_review,
     active_golden_benchmarks: obligations.counts.active_golden_benchmarks,
     can_close_immediately: obligations.can_close_immediately,
     financial_and_audit_retained: true,

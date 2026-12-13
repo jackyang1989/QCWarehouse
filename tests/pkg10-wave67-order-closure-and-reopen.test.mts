@@ -855,6 +855,43 @@ test("T67-2: C03/C05 mixed order blocks incomplete custody/golden/fees, closes a
     200,
   );
 
+  // After handover the financial check must still read stopped clocks. Only
+  // an allocation to the original period, not a credit on another clock, clears it.
+  const addStoppedClock = async (kind: "accrual" | "reversal") => {
+    const id = randomUUID(), segment = randomUUID();
+    await pool.query(
+      `INSERT INTO storage_custody_clocks (id, org_id, warehouse_item_id, order_id, clock_kind, status, locked_policy_snapshot,
+         free_window_days, free_started_at, free_until_at, stopped_at, accrued_cycles, accrued_gross_cents, waived_cents)
+       VALUES ($1,$2,$3,$4,'post_report_free','dispatched_stopped','{}',15,now()-interval '20 days',
+         now()-interval '5 days',now(),1,50,$5)`,
+      [id, custA.orgId, ordItemId, orderId, kind === "accrual" ? 0 : 50],
+    );
+    await pool.query(
+      `INSERT INTO storage_billing_segments (id, clock_id, org_id, warehouse_item_id, billing_mode, tier_code, unit_rate_cents, effective_from, change_reason, created_by)
+       VALUES ($1,$2,$3,$4,'per_item','standard_apparel',50,now()-interval '5 days','Original segment',$5)`,
+      [segment, id, custA.orgId, ordItemId, financeStaff.userId],
+    );
+    await pool.query(
+      `INSERT INTO storage_fee_accruals (clock_id,segment_id,org_id,warehouse_item_id,accrual_period_key,entry_kind,
+         cycle_index,cycle_started_at,cycle_ended_at,billing_mode,tier_code,unit_rate_cents,quantity_units,amount_cents,waived_by,reason)
+       VALUES ($1,$2,$3,$4,'cycle-1',$5,1,now()-interval '5 days',now()-interval '4 days','per_item','standard_apparel',50,1,$6,$7,$8)`,
+      [id, segment, custA.orgId, ordItemId, kind, kind === "accrual" ? 50 : -50,
+        kind === "accrual" ? null : financeStaff.userId, kind === "accrual" ? "Original period" : "Historical reversal without allocation"],
+    );
+    return id;
+  };
+  const waivePeriod = async (id: string) => financeStaff.client.fetch(`/staff/storage/clocks/${id}/waive`, {
+    amount_cents: 50, reason: "Waive the original period after handover",
+  });
+  const firstClock = await addStoppedClock("accrual");
+  const due = (await whAdmin1.client.fetch(`/staff/orders/${orderId}/closure-precheck`)).body;
+  assert.equal(due.eligible, false);
+  assert.equal(due.blockers[0].code, "UNSETTLED_ORDER_OBLIGATIONS");
+  assert.deepEqual(due.blockers[0].detail.unbilled_storage_accruals, [{ warehouse_item_id: ordItemId, unbilled_cents: 50 }]);
+  assert.equal((await whAdmin1.client.fetch(`/staff/orders/${orderId}/close`, { revision: 1 }, "POST", 409)).body.error.code,
+    "UNSETTLED_ORDER_OBLIGATIONS");
+  await waivePeriod(firstClock);
+
   const closedRes = await whAdmin1.client.fetch(`/staff/orders/${orderId}/close`, { revision: 1, note: "Partial complete with Golden Sample" }, "POST", 200);
   assert.equal(closedRes.body.state, "closed");
   assert.equal(closedRes.body.closure_mode, "partial_completed");
@@ -881,6 +918,27 @@ test("T67-2: C03/C05 mixed order blocks incomplete custody/golden/fees, closes a
   );
   const afterSettledRefundPre = await whAdmin1.client.fetch(`/staff/orders/${orderId}/closure-precheck`);
   assert.equal(afterSettledRefundPre.body.eligible, true);
+
+  // Legacy entries arriving after closure must not return a clean replay.
+  // The unallocated -50 neither hides the other clock's +50 nor becomes a charge.
+  await addStoppedClock("reversal");
+  const otherClock = await addStoppedClock("accrual");
+  const mixed = (await whAdmin1.client.fetch(`/staff/orders/${orderId}/closure-precheck`)).body;
+  assert.equal(mixed.dimensions.financial.passed, false);
+  assert.equal(mixed.dimensions.financial.storage_ledgers_pending_review, 1);
+  assert.deepEqual(mixed.blockers.find((b: { code: string }) => b.code === "UNSETTLED_ORDER_OBLIGATIONS")
+    .detail.unbilled_storage_accruals, [{ warehouse_item_id: ordItemId, unbilled_cents: 50 }]);
+  await waivePeriod(otherClock);
+  const review = (await custA.client.fetch(`/orders/${orderId}/closure-summary`)).body;
+  assert.equal(review.eligible, false);
+  assert.equal(review.blockers.length, 1);
+  assert.equal(review.blockers[0].code, "STORAGE_LEDGER_REVIEW_REQUIRED");
+  assert.equal(review.blockers[0].dimension, "financial");
+  assert.deepEqual(review.blockers[0].detail, { pending_review_count: 1 });
+  assert.equal((await whAdmin1.client.fetch(`/staff/orders/${orderId}/close`, {}, "POST", 409)).body.error.code,
+    "STORAGE_LEDGER_REVIEW_REQUIRED");
+  assert.deepEqual((await pool.query("SELECT id FROM order_closure_records WHERE order_id=$1", [orderId])).rows,
+    [{ id: closedRes.body.closure_record_id }]);
 
   // P0-3 & P2-10: Customer denied /staff/orders/:id/closure-precheck (403); 'sealed' without contract & 'retrieved' in storage block closure
   await custA.client.fetch(`/staff/orders/${orderId}/closure-precheck`, undefined, "GET", 403);

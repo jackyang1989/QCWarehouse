@@ -4,6 +4,7 @@ import { requireCustomerActive, requireStaffMfa } from "./auth";
 import { Problem, audit, event, guard, lock, one, organization, revision, role, uuid, type Actor } from "./common";
 import { assertWarehouseAccess } from "./label-templates";
 import { cancelOrder } from "./operations";
+import { openStorageLedgers } from "./ordinary-storage";
 import { requireStaffPermission } from "./rbac-admin";
 import { canonicalJson } from "./report-facts";
 import { itemHandlingHoldSql, itemQuarantineSql } from "./storage";
@@ -480,22 +481,21 @@ export async function evaluateOrderSixDimensionClosure(
   const ordinaryNonGoldenItemIds = linkedItems
     .filter((it) => !transferredGoldenItemIds.has(it.item_id))
     .map((it) => it.item_id);
-  const unbilledAccruals = ordinaryNonGoldenItemIds.length
-    ? (
-        await db.query<{ warehouse_item_id: string; unbilled_cents: number }>(
-          `SELECT a.warehouse_item_id, SUM(a.amount_cents)::int AS unbilled_cents
-           FROM storage_fee_accruals a
-           WHERE a.warehouse_item_id = ANY($1::uuid[])
-             AND NOT EXISTS (
-               SELECT 1 FROM receivable_obligation_sources s
-               WHERE s.source_kind = 'storage_fee_accrual' AND s.source_id = a.id
-             )
-           GROUP BY a.warehouse_item_id
-           HAVING SUM(a.amount_cents) > 0`,
-          [ordinaryNonGoldenItemIds],
-        )
-      ).rows
+  const storageLedgers = ordinaryNonGoldenItemIds.length
+    ? await openStorageLedgers(db, { orgId: order.org_id, itemIds: ordinaryNonGoldenItemIds })
     : [];
+  const storageReviewCount = storageLedgers.filter((entry) => entry.review).length;
+  if (storageReviewCount) {
+    pushBlocker({
+      code: "STORAGE_LEDGER_REVIEW_REQUIRED",
+      dimension: "financial",
+      message: "Verify the original storage periods and adjustment records before closing this order.",
+      detail: { pending_review_count: storageReviewCount },
+    });
+  }
+  const unbilledAccruals = storageLedgers
+    .filter((entry) => !entry.review && entry.net_cents > 0)
+    .map((entry) => ({ warehouse_item_id: entry.warehouse_item_id, unbilled_cents: entry.net_cents }));
 
   const disputedReceivables = unsettledReceivables.filter((r) => r.state === "disputed");
   const openBillingDisputes = (
@@ -698,6 +698,7 @@ export async function evaluateOrderSixDimensionClosure(
     ACTIVE_DISPUTE_BLOCKS_CLOSURE: 6,
     PENDING_REFUND_BLOCKS_CLOSURE: 7,
     PAYMENT_IN_PROGRESS_BLOCKS_CLOSURE: 8,
+    STORAGE_LEDGER_REVIEW_REQUIRED: 9,
     UNSETTLED_ORDER_OBLIGATIONS: 9,
     INSPECTION_INCOMPLETE: 10,
     OPEN_REPORT_CORRECTION: 11,
@@ -738,6 +739,7 @@ export async function evaluateOrderSixDimensionClosure(
     },
     financial: {
       passed: !blockers.some((b) => b.dimension === "financial"),
+      storage_ledgers_pending_review: storageReviewCount,
       unpaid_legacy_count: unpaidLegacyCharges.length,
       unsettled_receivable_count: nonDisputedUnpaid.length,
       disputed_count: disputedReceivables.length + openBillingDisputes.length + openLegacyDisputes.length,

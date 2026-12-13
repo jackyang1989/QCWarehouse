@@ -211,6 +211,37 @@ after(async () => {
   await pool.end();
 });
 
+async function stoppedStoragePeriod(orgId: string, itemId: string, orderId: string | null, legacyCredit = false) {
+  const clock = randomUUID(), segment = randomUUID();
+  await pool.query(
+    `INSERT INTO storage_custody_clocks (id, org_id, warehouse_item_id, order_id, clock_kind, status, locked_policy_snapshot, free_window_days,
+       free_started_at, free_until_at, stopped_at, accrued_cycles, accrued_gross_cents, waived_cents)
+     VALUES ($1,$2,$3,$4,'post_report_free','dispatched_stopped','{}',15,now()-interval '20 days',now()-interval '5 days',now(),1,50,$5)`,
+    [clock, orgId, itemId, orderId, legacyCredit ? 50 : 0],
+  );
+  await pool.query(
+    `INSERT INTO storage_billing_segments (id, clock_id, org_id, warehouse_item_id, billing_mode, tier_code, unit_rate_cents, effective_from, change_reason, created_by)
+     VALUES ($1, $2, $3, $4, 'per_item', 'standard_apparel', 50, now() - interval '5 days', 'Test segment', $5)`,
+    [segment, clock, orgId, itemId, superAdmin1.userId],
+  );
+  await pool.query(
+    `INSERT INTO storage_fee_accruals (clock_id, segment_id, org_id, warehouse_item_id, accrual_period_key, entry_kind, cycle_index, cycle_started_at, cycle_ended_at, billing_mode, tier_code, unit_rate_cents, quantity_units, amount_cents, waived_by, reason)
+     VALUES ($1,$2,$3,$4,'cycle-1','accrual',1,now()-interval '5 days',now()-interval '4 days','per_item','standard_apparel',50,1,50,NULL,'Test accrual')`,
+    [clock, segment, orgId, itemId],
+  );
+  if (legacyCredit) {
+    // Old same-key credit, even with actor and reason, has no allocation event.
+    await pool.query(
+      `INSERT INTO storage_fee_accruals (clock_id, segment_id, org_id, warehouse_item_id, accrual_period_key, entry_kind, cycle_index, cycle_started_at, cycle_ended_at, billing_mode, tier_code, unit_rate_cents, quantity_units, amount_cents, waived_by, reason)
+       SELECT clock_id,segment_id,org_id,warehouse_item_id,accrual_period_key,'waiver',cycle_index,cycle_started_at,cycle_ended_at,
+              billing_mode,tier_code,unit_rate_cents,quantity_units,-amount_cents,$2,'Staff waiver'
+         FROM storage_fee_accruals WHERE clock_id=$1 AND entry_kind='accrual'`,
+      [clock, superAdmin1.userId],
+    );
+  }
+  return clock;
+}
+
 test("T70-1 (F02 / T143): Unified obligations parity across export, requests & closure; zero-fee passes; restrict mode preserves settlement", async () => {
   // 1) Clean no-business customer closes immediately after reauth & invalidates session
   const cleanCust = await createCustomer("clean-70");
@@ -284,29 +315,21 @@ test("T70-1 (F02 / T143): Unified obligations parity across export, requests & c
      ) VALUES ($1, $2, $3, $4, $5, $6, 'handed_over', 'sf', $7, $8, now(), $9)`,
     [zfCartonDispatchId, zfPackId, zfBatchId, zfCartonId, zeroFeeCust.orgId, warehouseId, zfTrack, zfShipmentId, superAdmin1.userId],
   );
-  // [P1-2] Positive accrual offset by waiver row (net = 0) MUST NOT block closure
-  const zfClockId = randomUUID();
-  const zfSegId = randomUUID();
-  await pool.query(
-    `INSERT INTO storage_custody_clocks (id, org_id, warehouse_item_id, order_id, clock_kind, status, locked_policy_snapshot, free_window_days, free_started_at, free_until_at, stopped_at)
-     VALUES ($1, $2, $3, $4, 'post_report_free', 'dispatched_stopped', '{}'::jsonb, 15, now() - interval '20 days', now() - interval '5 days', now())`,
-    [zfClockId, zeroFeeCust.orgId, zfItemId, zfOrdId],
-  );
-  await pool.query(
-    `INSERT INTO storage_billing_segments (id, clock_id, org_id, warehouse_item_id, billing_mode, tier_code, unit_rate_cents, effective_from, change_reason, created_by)
-     VALUES ($1, $2, $3, $4, 'per_item', 'standard_apparel', 50, now() - interval '5 days', 'Test segment', $5)`,
-    [zfSegId, zfClockId, zeroFeeCust.orgId, zfItemId, superAdmin1.userId],
-  );
-  await pool.query(
-    `INSERT INTO storage_fee_accruals (clock_id, segment_id, org_id, warehouse_item_id, accrual_period_key, entry_kind, cycle_index, cycle_started_at, cycle_ended_at, billing_mode, tier_code, unit_rate_cents, quantity_units, amount_cents, waived_by, reason)
-     VALUES
-       ($1, $2, $3, $4, 'cycle-1', 'accrual', 1, now() - interval '5 days', now() - interval '4 days', 'per_item', 'standard_apparel', 50, 1, 50, NULL, 'Test accrual'),
-       ($1, $2, $3, $4, 'cycle-1', 'waiver', 1, now() - interval '5 days', now() - interval '4 days', 'per_item', 'standard_apparel', 50, 1, -50, $5, 'Staff waiver')`,
-    [zfClockId, zfSegId, zeroFeeCust.orgId, zfItemId, superAdmin1.userId],
-  );
+  // [P1-2] A fully waived period must pass, with the actual MFA-approved
+  // allocation. Its positive entry alone must block even after handover.
+  const zfClockId = await stoppedStoragePeriod(zeroFeeCust.orgId, zfItemId, zfOrdId);
+  const positive = (await zeroFeeCust.client.fetch("/me/privacy/obligations")).body;
+  assert.equal(positive.can_close_immediately, false);
+  assert.equal(positive.counts.unpaid_charges, 1);
+  assert.equal(positive.counts.storage_ledgers_pending_review, 0);
+  await superAdmin1.client.fetch(`/staff/storage/clocks/${zfClockId}/waive`, {
+    amount_cents: 50, reason: "Staff waiver of the original period",
+  });
   const zfObs = await zeroFeeCust.client.fetch("/me/privacy/obligations");
   assert.equal(zfObs.body.can_close_immediately, true);
   assert.equal(zfObs.body.zero_fee_authorized_count, 1);
+  assert.equal(zfObs.body.counts.unpaid_charges, 0);
+  assert.equal(zfObs.body.counts.storage_ledgers_pending_review, 0);
   await zeroFeeCust.client.reauthCustomer();
   const zfClose = await zeroFeeCust.client.fetch("/me/account/close", {}, "POST", 200);
   assert.equal(zfClose.body.closed, true);
@@ -1054,4 +1077,50 @@ test("T70-9 PAGE-M38: late funds block closure independently of staff ticket sta
   assert.equal((await check()).live_obligations.counts.unallocated_receipts,0);
   assert.equal((await due()).counts.pending_refunds,0);
   assert.equal((await due()).counts.open_after_sales_tickets,1,"Cash settlement must not close an independent support case");
+});
+
+test("T70-10: an unverified historic storage adjustment blocks account closure without claiming a debt", async () => {
+  const c = await createCustomer("storage-review");
+  const pkg = randomUUID(), item = randomUUID();
+  await pool.query(
+    `INSERT INTO packages (id, code, org_id, received_by, received_at, state, unpack_status)
+     VALUES ($1,$2,$3,$4,now(),'checked_in','contents_mapped')`,
+    [pkg, `P70R-${pkg.slice(0, 8).toUpperCase()}`, c.orgId, superAdmin1.userId],
+  );
+  await pool.query(
+    `INSERT INTO warehouse_items (id, code, org_id, package_id, location_id, intake_batch_id, identity_state, condition_state, custody_state, received_at, item_kind, commission_state)
+     VALUES ($1,$2,$3,$4,$5,$6,'identified','good','dispatched',now(),'physical_unit','assigned_to_order')`,
+    [item, `I70R-${item.slice(0, 8).toUpperCase()}`, c.orgId, pkg, locId, randomUUID()],
+  );
+  assert.equal((await c.client.fetch("/me/privacy/obligations")).body.can_close_immediately, true);
+  await stoppedStoragePeriod(c.orgId, item, null, true);
+  const obs = (await c.client.fetch("/me/privacy/obligations")).body;
+  assert.equal(obs.can_close_immediately, false);
+  assert.equal(obs.counts.unpaid_charges, 0);
+  assert.equal(obs.counts.storage_ledgers_pending_review, 1);
+  assert.equal(obs.blocking_obligations.length, 1);
+  const block = obs.blocking_obligations[0];
+  assert.equal(block.category, "storage_ledgers_pending_review");
+  assert.equal(block.reason_code, "STORAGE_LEDGER_REVIEW_REQUIRED");
+  assert.equal(block.count, 1);
+  assert.deepEqual(block.sample_ids, []);
+  assert.match(block.summary_zh, /待核不代表欠费/);
+  assert.match(block.summary_en, /not a payment request/);
+  const exp = (await c.client.fetch("/me/privacy/export")).body;
+  assert.equal(exp.retention_exceptions.unpaid_charges, 0);
+  assert.equal(exp.retention_exceptions.storage_ledgers_pending_review, 1);
+  assert.deepEqual(exp.obligations.blocking_obligations, [block]);
+  await c.client.reauthCustomer();
+  const denied = await c.client.fetch("/me/account/close", {}, "POST", 409);
+  assert.equal(denied.body.error.code, "ACCOUNT_HAS_ACTIVE_OBLIGATIONS");
+  await c.client.fetch("/me");
+  const filed = (await c.client.fetch("/me/privacy/requests", { kind: "deletion" }, "POST", 201)).body;
+  assert.equal(filed.privacy_status, "obligations_blocking");
+  assert.deepEqual(filed.obligations.blocking_obligations, [block]);
+  const detail = (await supportStaff.client.fetch(`/staff/privacy/requests/${filed.request_id}`)).body;
+  assert.equal(detail.live_obligations.counts.unpaid_charges, 0);
+  assert.equal(detail.request.account_status, "active");
+  assert.match(await renderPrivacyCase(detail, supportStaff, "support"), /待核不代表欠费/);
+  const other = await createCustomer("storage-review-other");
+  assert.equal((await other.client.fetch("/me/privacy/obligations")).body.can_close_immediately, true);
 });
