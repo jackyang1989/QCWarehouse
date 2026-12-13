@@ -21,7 +21,7 @@ import { openingSetup } from "./opening-setup";
 import { activateLegalEntity, createLegalEntityDraft, createMerchantInstance, evaluateOpeningReadinessMatrix, legalEntityCreateSchema, listLegalEntities, listMerchantInstances, merchantInstanceCreateSchema, merchantInstanceStatusSchema, retireLegalEntity, transitionMerchantInstanceStatus } from "./legal-merchants";
 import { changeStaffPassword, lockStaffControlSession, staffPasswordChangeSchema } from "./staff-password";
 import { acceptStaffInvitation, createAndInviteStaff, getStaffDetail, listStaffDirectory, offboardStaffAccount, previewStaffInvitation, resendStaffInvitation, revokeAllStaffSessions, revokeStaffInvitation, staffAcceptInviteSchema, staffInviteSchema, staffOffboardSchema, startStaffInvitationMfa } from "./staff-lifecycle";
-import { rbacRevisionSchema, rbacRevisionDecisionSchema, writeRoleRevision, archiveRbacRole, assignCustomRoleToStaff, computeEffectiveStaffPermissions, createCustomRbacRoleDraft, listRbacRoles, previewRbacRoleImpact, publishRbacRole, rbacAssignmentSchema, rbacRoleDraftSchema, removeCustomRoleFromStaff } from "./rbac-admin";
+import { rbacRevisionSchema, rbacRevisionDecisionSchema, writeRoleRevision, writeLegacyRbac, type LegacyRbacMutation, computeEffectiveStaffPermissions, listRbacRoles, previewRbacRoleImpact, rbacAssignmentSchema, rbacRoleDraftSchema } from "./rbac-admin";
 import { createAddressSnapshot, createAddressSnapshotSchema, createRegionAlias, getActiveRegionOverview, getAddressSnapshot, getRegionDetail, importRegionDatasetDraft, listRegionChildren, listRegionDatasetVersions, parseChineseAddress, parseChineseAddressSchema, publishRegionDatasetVersion, regionAliasCreateSchema, regionChildrenQuerySchema, admitRegionImport, readRegionImport, regionPathValidateSchema, regionSearchQuerySchema, revokeRegionAlias, rollbackRegionDatasetVersion, searchRegions, validateRegionPath } from "./regions";
 import { adjustConsumableStock, archiveWarehouse, batchCreateWarehouseBins, binGovernanceSchema, consumableAdjustSchema, consumableCreateSchema, containerCreateSchema, containerMoveSchema, createAndDispatchTransfer, createPackagingConsumable, createWarehouse, createWarehouseContainer, createWarehouseZone, getWarehouseDetail, listPackagingConsumables, listWarehouses, locationReserveSchema, moveOrNestContainer, previewWarehouseDeactivationImpact, receiveWarehouseTransfer, recommendEmptyLocations, recommendLocationsQuerySchema, releaseLocationReservation, reserveLocationSpace, transferDispatchSchema, transferReceiveSchema, updateBinGovernance, updateWarehouseControls, warehouseBinBatchSchema, warehouseControlsSchema, warehouseCreateSchema, warehouseZoneCreateSchema } from "./warehouses";
 import { claimDeviceLease, createWorkstation, decideDeviceAuthorization, deviceAccessPolicySchema, deviceCalibrationOrFaultSchema, deviceDecisionSchema, deviceHeartbeat, deviceHeartbeatSchema, deviceLeaseClaimSchema, devicePreregisterSchema, deviceRequestSchema, deviceRevokeSchema, evaluateServiceSellability, getDeviceAccessPolicy, grantOrUpdateSkill, listDeviceAuthRequests, listDevices, listInspectorSkills, listStaffOwnNotifications, listWorkstations, markStaffNotificationRead, preregisterDevice, recordDeviceCalibrationOrFault, releaseDeviceLease, requestDeviceAuthorization, revokeDevice, revokeSkillGrant, sellabilityQuerySchema, setDeviceAccessPolicy, skillGrantSchema, skillRevokeSchema, updateWorkstationStatus, workstationCreateSchema, workstationStatusSchema } from "./workstations-devices";
@@ -726,6 +726,21 @@ async function submitIntakeClaim(req:Request,actor:Actor,key:string) {
     {tracking_no:form.get("tracking_no"),carrier_code:form.get("carrier_code"),advice_id:form.get("advice_id")||undefined});
   return transaction(db=>idempotent(db,actor.id+":/me/intake-claims",key,{...fields,proof:hash(bytes)},
     ()=>requestIntakeClaim(db,actor,fields,bytes)));
+}
+async function handleLegacyRbacWrite(
+  req:Request,path:string,actor:Actor|null,kind:LegacyRbacMutation["kind"],roleId?:string,
+) {
+  csrf(req);
+  const a=actorRequired(actor), key=idSchema.parse(req.headers.get("idempotency-key")), raw=await input(req);
+  let command:LegacyRbacMutation;
+  switch(kind) {
+    case "create": command={kind,body:rbacRoleDraftSchema.parse(raw)}; break;
+    case "publish": command={kind,roleId:idSchema.parse(roleId),body:z.object({reason:z.string().trim().min(4).max(500)}).parse(raw)}; break;
+    case "archive": command={kind,roleId:idSchema.parse(roleId),body:z.object({}).parse(raw)}; break;
+    case "assign": command={kind,body:rbacAssignmentSchema.parse(raw)}; break;
+    case "remove": command={kind,body:z.object({user_id:idSchema,role_id:idSchema}).parse(raw)}; break;
+  }
+  return json(await transaction(db=>writeLegacyRbac(db,a,path,key,hash(getCookie(req,"session")),command)),kind==="create"?201:200);
 }
 async function handleRbacRevision(req:Request,actor:Actor|null,rbacRevisionRoute:RegExpMatchArray) {
   csrf(req);
@@ -2861,7 +2876,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     return json(await transaction(db=>listRbacRoles(db,actorRequired(actor))));
   }
   if(method==="POST" && path==="/staff/admin/rbac/roles") {
-    return extraWrite(req,path,actor,rbacRoleDraftSchema,(db,a,b)=>createCustomRbacRoleDraft(db,a,b,hash(getCookie(req,"session"))),201);
+    return handleLegacyRbacWrite(req,path,actor,"create");
   }
   const rbacImpact=path.match(/^\/staff\/admin\/rbac\/roles\/([a-f0-9-]{36})\/impact$/i);
   if(method==="GET" && rbacImpact) {
@@ -2871,19 +2886,17 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if (method==="POST" && rbacRevisionRoute) return handleRbacRevision(req,actor,rbacRevisionRoute);
   const rbacPublish=path.match(/^\/staff\/admin\/rbac\/roles\/([a-f0-9-]{36})\/publish$/i);
   if(method==="POST" && rbacPublish) {
-    return extraWrite(req,path,actor,z.object({reason:z.string().trim().min(4).max(500)}),
-      (db,a,b)=>publishRbacRole(db,a,idSchema.parse(rbacPublish[1]),b.reason,hash(getCookie(req,"session"))));
+    return handleLegacyRbacWrite(req,path,actor,"publish",rbacPublish[1]);
   }
   const rbacArchive=path.match(/^\/staff\/admin\/rbac\/roles\/([a-f0-9-]{36})\/archive$/i);
   if(method==="POST" && rbacArchive) {
-    return extraWrite(req,path,actor,z.object({}),(db,a)=>archiveRbacRole(db,a,idSchema.parse(rbacArchive[1]),hash(getCookie(req,"session"))));
+    return handleLegacyRbacWrite(req,path,actor,"archive",rbacArchive[1]);
   }
   if(method==="POST" && path==="/staff/admin/rbac/assignments") {
-    return extraWrite(req,path,actor,rbacAssignmentSchema,(db,a,b)=>assignCustomRoleToStaff(db,a,b,hash(getCookie(req,"session"))));
+    return handleLegacyRbacWrite(req,path,actor,"assign");
   }
   if(method==="DELETE" && path==="/staff/admin/rbac/assignments") {
-    return extraWrite(req,path,actor,z.object({user_id:idSchema,role_id:idSchema}),
-      (db,a,b)=>removeCustomRoleFromStaff(db,a,b.user_id,b.role_id,hash(getCookie(req,"session"))));
+    return handleLegacyRbacWrite(req,path,actor,"remove");
   }
   if(method==="GET" && path==="/staff/me/effective-permissions") {
     return json(await transaction(db=>computeEffectiveStaffPermissions(db,actorRequired(actor))));

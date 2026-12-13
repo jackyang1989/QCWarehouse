@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
@@ -82,7 +83,7 @@ class Client {
   }
   // A real streaming request: the staff identity has already been read when
   // the handler asks for the body, but the control write has not begun.
-  async pendingControl(path:string,body:unknown,key=randomUUID()) {
+  async pendingControl(path:string,body:unknown,key=randomUUID(),method:'POST'|'DELETE'='POST') {
     let reading!:()=>void,deliver!:()=>void;
     const ready=new Promise<void>(resolve=>{reading=resolve;});
     const release=new Promise<void>(resolve=>{deliver=resolve;});
@@ -95,7 +96,7 @@ class Client {
       },
     },{highWaterMark:0});
     const result=handle(new Request(origin+"/api/v1"+path,{
-      method:"POST",duplex:"half",headers:{origin,"content-type":"application/json","idempotency-key":key,
+      method,duplex:"half",headers:{origin,"content-type":"application/json","idempotency-key":key,
         cookie:[...this.jar].map(([k,v])=>k+"="+v).join("; "),"x-csrf-token":this.jar.get("qcw_csrf")??""},
       body:stream,
     } as RequestInit),path);
@@ -698,6 +699,91 @@ test("QC-AUD-032: non-demo transport delivers a private single-use invitation, n
       if (env[key] === undefined) delete process.env[key]; else process.env[key] = env[key];
     }
   }
+});
+
+async function rbacEmployee(owner:Client,sites:string[]=[]) {
+  const email="scope-"+randomUUID()+"@qcw.test",password="Operator-78!"+randomUUID();
+  const {user_id:id,activation_token:token}=await owner.fetch("/staff/admin/employees",{
+    display_name:"Scoped operator",work_email:email,roles:["inspector"],allowed_warehouse_ids:sites,
+  },"POST",201);
+  const registration=new Client();
+  const mfa=await registration.fetch("/staff/invitations/start-mfa",{token});
+  const {recovery_codes_once:codes}=await registration.fetch("/staff/invitations/accept",{
+    token,password,totp_code:generateTotp(mfa.totp_secret_hex,-30),
+  });
+  let index=0;
+  return {id,async login(){
+    const client=new Client();
+    await client.fetch("/staff/auth/login",{email,password,recovery_code:codes[index++]});
+    return client;
+  }};
+}
+
+// Wait for an actual conflict with this fixture's transaction, not a fixed
+// sleep. Never inspect another session's query, credentials or case data.
+async function atBlockedWrite(
+  holdSql:string,lockId:string,release:()=>Promise<Response>,whileWaiting:()=>Promise<void>,
+) {
+  let response!:Promise<Response>;
+  await transaction(async db=>{
+    await db.query(holdSql,[lockId]);
+    response=release();
+    const until=Date.now()+10_000;
+    while (!(await db.query(`select exists(select 1 from pg_locks l where not l.granted
+      and pg_backend_pid()=any(pg_blocking_pids(l.pid))) waiting`)).rows[0].waiting) {
+      assert(Date.now()<until,"The mutation never reached the expected database lock.");
+      await new Promise(resolve=>setTimeout(resolve,10));
+    }
+    await whileWaiting();
+  });
+  return response;
+}
+
+test("TASK-180 · bootstrap scope never gains an operational warehouse by creating the first physical site",async()=>{
+  assert.equal((await pool.query("select 1 from warehouses")).rowCount,0);
+  const {client:author}=await createSuperAdmin("scope-author");
+  const {client:review}=await createSuperAdmin("scope-review");
+  const roles="/staff/admin/rbac/roles",assign="/staff/admin/rbac/assignments",me="/staff/me/effective-permissions";
+  const role=await author.fetch(roles,{role_code:"bootstrap_move",display_name_en:"Move before site",display_name_zh:"筹备移库",
+    permissions:["warehouse.move","notifications.read_own"]},"POST",201);
+  const base=roles+"/"+role.id;
+  await review.fetch(base+"/publish",{reason:"Review staged warehouse responsibilities"});
+  const empty=await rbacEmployee(author),text=await rbacEmployee(author);
+  for(const [person,scope] of [[empty,[]],[text,["wh-west-legacy"]]] as const) {
+    await author.fetch(assign,{user_id:person.id,role_id:role.id,warehouse_scope:scope});
+  }
+  const noSite=await empty.login(),symbolic=await text.login();
+  assert(!(await noSite.fetch(me)).permissions.includes("warehouse.move"));
+  const original=await symbolic.fetch(me);
+  assert(original.warehouse_restricted);
+  assert.deepEqual(original.allowed_warehouse_ids,["wh-west-legacy"]);
+  const site=randomUUID();
+  await pool.query(`insert into warehouses(id,warehouse_code,name_zh,name_en,status,allow_fulfillment,allow_dispatch)
+    values ($1,'W78-BOOT','筹备仓','First site','active',true,true)`,[site]);
+  for(const client of [noSite,symbolic]) {
+    const grants=await client.fetch(me);
+    assert(!grants.permissions.includes("warehouse.move") && !grants.mobile_modules.includes("mobile_storage_move"));
+    assert(!(await client.fetch("/staff/mobile/home")).capabilities.inventory_putaway_move.enabled);
+  }
+  const stillRestricted=await symbolic.fetch(me);
+  assert(stillRestricted.warehouse_restricted);
+  assert.deepEqual(stillRestricted.allowed_warehouse_ids,[]);
+  await author.fetch(assign,{user_id:empty.id,role_id:role.id,warehouse_scope:[]},"POST",422);
+  await author.fetch(assign,{user_id:text.id,role_id:role.id,warehouse_scope:["wh-west-legacy"]},"POST",422);
+  const proposed=await author.fetch(base+"/revisions",{display_name_zh:"新仓移库",display_name_en:"Site move",
+    base_version:1,permissions:role.permissions,reason:"Attach physical warehouse before opening"},"POST",201);
+  const reviewView=await review.fetch(base+"/impact");
+  assert.equal(reviewView.assignments.length,2);
+  assert(reviewView.assignments.every((a:{scope_required:boolean})=>a.scope_required));
+  const decision=base+"/revisions/"+proposed.id+"/decision";
+  const approve={decision:"approve",reason:"Verify the attached site restrictions",impact_hash:reviewView.impact_hash};
+  assert.equal((await review.fetch(decision,approve,"POST",409)).error.code,"ROLE_REVISION_SCOPE_REQUIRED");
+  for(const person of [empty,text]) await author.fetch(assign,{role_id:role.id,user_id:person.id,warehouse_scope:[site]});
+  assert.equal((await review.fetch(decision,approve,"POST",409)).error.code,"ROLE_REVISION_STALE");
+  await review.fetch(decision,{...approve,impact_hash:(await review.fetch(base+"/impact")).impact_hash});
+  const current=await (await empty.login()).fetch(me);
+  assert(current.permissions.includes("warehouse.move"));
+  assert.deepEqual(current.allowed_warehouse_ids,[site]);
 });
 
 test("T78-3 `86.4: real support ownership, pending shift acceptance, cancellation, re-open and immutable authors", async () => {
@@ -1557,4 +1643,205 @@ test("TASK-180 · revision impact, independent review, concurrent replay and liv
     assert.equal((await response.json()).error.code,"SIGN_IN_REQUIRED");
   }
   assert.equal((await readState()).changes,1);
+});
+
+test("TASK-180 · legacy commands reauthorize cached and contended requests; narrowing and removal revoke controls",async()=>{
+  const {client:owner,userId:ownerId}=await createSuperAdmin("guard-owner");
+  const {client:author,userId:authorId}=await createSuperAdmin("guard-author");
+  const roles="/staff/admin/rbac/roles",assign="/staff/admin/rbac/assignments",me="/staff/me/effective-permissions";
+  const home="/staff/mobile/home",mode="/staff/mobile/mode-switch";
+  const a=randomUUID(),b=randomUUID(),elsewhere=randomUUID(),retired=randomUUID();
+  await pool.query(`insert into warehouses(id,warehouse_code,name_zh,name_en,status,allow_fulfillment,allow_dispatch)
+    values ($1,'W78-A1','甲仓','A','active',true,true),($2,'W78-B1','乙仓','B','active',true,true),
+      ($3,'W78-C1','丙仓','C','active',true,true),($4,'W78-D1','停用仓','D','archived',false,false)`,
+    [a,b,elsewhere,retired]);
+  const member=await rbacEmployee(author,[a,b,retired]);
+  const createKey=randomUUID(),publishKey=randomUUID(),archiveKey=randomUUID(),grantKey=randomUUID(),removeKey=randomUUID();
+  const spare={role_code:"archived_scope",display_name_en:"Retired scope",display_name_zh:"旧范围",permissions:["notifications.read_own"]};
+  const draft=await owner.fetch(roles,spare,"POST",201,createKey);
+  const archive=roles+"/"+draft.id+"/archive";
+  await owner.fetch(archive,{},"POST",200,archiveKey);
+  const payload={...spare,role_code:"guarded_move",display_name_en:"Move",display_name_zh:"移库",permissions:["warehouse.move"]};
+  const authorKey=randomUUID();
+  const role=await author.fetch(roles,payload,"POST",201,authorKey);
+  const publish=roles+"/"+role.id+"/publish",why={reason:"Independent control review"};
+  const [v1,v1again]=await Promise.all([0,1].map(()=>owner.fetch(publish,why,"POST",200,publishKey)));
+  assert.deepEqual(v1,v1again);
+  assert.equal(v1.version,1);
+  const target={user_id:member.id,role_id:role.id};
+  for(const scope of [[],[a,elsewhere],[retired],[randomUUID()],["wh-legacy-01"]]) {
+    const denied=await owner.fetch(assign,{...target,warehouse_scope:scope},"POST",422);
+    assert.equal(denied.error.code,"RBAC_WAREHOUSE_SCOPE_REQUIRED");
+  }
+  const count=async()=>(await pool.query(`select u.auth_version,
+      (select count(*)::int from staff_custom_role_assignments where user_id=u.id) assignments,
+      (select count(*)::int from audit_events where entity_id=u.id and action in ('assign_custom_rbac_role','remove_custom_rbac_role')) audits,
+      (select count(*)::int from notification_channel_deliveries where recipient_user_id=u.id and template_code='staff.role_changed') deliveries,
+      (select count(*)::int from rbac_role_versions where role_id=$2) versions
+    from users u where id=$1`,[member.id,role.id])).rows[0];
+  const before=await count();
+  assert.equal(before.assignments,0);
+  const initial={...target,warehouse_scope:[a,b]};
+  await owner.fetch(assign,initial,"POST",200,grantKey);
+  // Both methods historically share the same key namespace. A changed
+  // command must conflict rather than remove the previous assignment.
+  assert.equal((await owner.fetch(assign,target,"DELETE",409,grantKey)).error.code,"IDEMPOTENCY_CONFLICT");
+  const dispatch="/staff/dispatch/work-items";
+  const task=(await author.fetch(dispatch,{warehouse_id:a,task_domain:"receiving",source_entity_id:"W78-GUARD-MOVE",
+    required_role:"inspector"},"POST",201)).work_item;
+  await author.fetch(dispatch+"/"+task.id+"/assign",{assignee_id:member.id,reason:"Test personal control retention"});
+  async function activeControls() {
+    const client=await member.login();
+    const terminal=(await client.fetch(mode,{mode:"handheld_mobile",warehouse_id:a})).session;
+    const lease=await client.fetch(dispatch+"/"+task.id+"/leases",{duration_minutes:60},"POST",201);
+    return {client,terminal:terminal.id,lease:lease.lease.id};
+  }
+  async function checkRevoked(active:Awaited<ReturnType<typeof activeControls>>) {
+    await active.client.fetch(home,undefined,"GET",401);
+    const result=(await pool.query(`select current_assignee_id,
+      (select status from task_execution_leases where id=$2) task_lease,
+      (select status from mobile_terminal_sessions where id=$3) terminal
+      from dispatch_work_items where id=$1`,[task.id,active.lease,active.terminal])).rows[0];
+    assert.deepEqual(result,{current_assignee_id:member.id,task_lease:"revoked",terminal:"revoked"});
+  }
+  const first=await activeControls();
+  const limit={...target,warehouse_scope:[a]},limitKey=randomUUID();
+  await Promise.all([0,1].map(()=>owner.fetch(assign,limit,"POST",200,limitKey)));
+  await checkRevoked(first);
+  const second=await activeControls();
+  assert.deepEqual((await second.client.fetch(me)).allowed_warehouse_ids,[a]);
+  await Promise.all([0,1].map(()=>owner.fetch(assign,target,"DELETE",200,removeKey)));
+  await checkRevoked(second);
+  const now=await (await member.login()).fetch(me);
+  assert(!now.permissions.includes("warehouse.move"));
+  const end=await count();
+  assert.deepEqual(end,{auth_version:before.auth_version+3,assignments:0,audits:3,deliveries:3,versions:1});
+  const transition=(await pool.query(`select after from audit_events where action='remove_custom_rbac_role' and entity_id=$1`,[member.id])).rows[0].after;
+  assert.equal(transition.scope_expanded,true);
+  assert(transition.removed.includes("warehouse.move"));
+  assert.deepEqual(transition.before.warehouses,[a]);
+
+  // All five successful receipts are still in flight when a real independent
+  // Owner removes the initiator's Owner grant. A fresh write also waits on the
+  // actual role lock; neither can rely on the pre-body actor or cached response.
+  const cached=await Promise.all([
+    owner.pendingControl(roles,spare,createKey),owner.pendingControl(archive,{},archiveKey),
+    owner.pendingControl(publish,why,publishKey),owner.pendingControl(assign,initial,grantKey),
+    owner.pendingControl(assign,target,removeKey,"DELETE"),
+  ]);
+  const fresh=await owner.pendingControl(assign,initial);
+  const denied=await atBlockedWrite("select pg_advisory_xact_lock(hashtextextended($1,0))","rbac_role:"+role.id,fresh,async()=>{
+    await author.fetch("/staff/users/"+ownerId+"/roles",{roles:["support"],reason:"Real independent owner downgrade"});
+  });
+  for(const res of [denied,...await Promise.all(cached.map(release=>release()))]) {
+    assert.equal(res.status,401);
+    assert.equal((await res.json()).error.code,"SIGN_IN_REQUIRED");
+  }
+  const delayed=await author.pendingControl(roles,payload,authorKey);
+  await pool.query("update sessions set mfa_at=now()-interval '16 minutes' where user_id=$1 and revoked_at is null",[authorId]);
+  const expired=await delayed();
+  assert.equal(expired.status,403);
+  assert.equal((await expired.json()).error.code,"STAFF_REAUTH_REQUIRED");
+  assert.deepEqual(await count(),end);
+});
+
+test("TASK-180 · all member challenges precede device locks and a real supervisor keeps new control",async()=>{
+  const {client:author,userId:authorId}=await createSuperAdmin("batch-author");
+  const {client:review}=await createSuperAdmin("batch-review");
+  const supervisor=await createSuperAdmin("batch-supervisor");
+  const site=randomUUID(),station=randomUUID(),device=randomUUID();
+  await pool.query(`insert into warehouses(id,warehouse_code,name_zh,name_en,status,allow_fulfillment,allow_dispatch)
+    values ($1,'WH78-BATCH','批审仓','Batch site','active',true,true)`,[site]);
+  const operators=[await rbacEmployee(author,[site]),await rbacEmployee(author,[site])].sort((a,b)=>a.id.localeCompare(b.id));
+  const roles="/staff/admin/rbac/roles";
+  const role=await author.fetch(roles,{role_code:"batch_review",display_name_zh:"批审岗",display_name_en:"Batch role",
+    permissions:["notifications.read_own"]},"POST",201);
+  const base=roles+"/"+role.id;
+  await review.fetch(base+"/publish",{reason:"Independent control test"});
+  for(const user of operators) await author.fetch("/staff/admin/rbac/assignments",{user_id:user.id,role_id:role.id,warehouse_scope:[site]});
+  const first=await operators[0].login(), second=await operators[1].login();
+  const {hash}=await import("../packages/core/common");
+  await pool.query(`insert into workstations(id,warehouse_id,station_code,station_type,name_zh,name_en,required_device_roles,status)
+    values ($1,$2,'W78-BATCH-B','B_inspection_shoot','检查台','Inspection',array['camera'],'active')`,[station,site]);
+  await pool.query(`insert into warehouse_devices(id,device_code,warehouse_id,workstation_id,device_role,ownership_type,
+    hardware_fingerprint_hash,approval_status,online_status,registered_by,approved_by,approved_at)
+    values ($1,'W78-BATCH-CAM',$2,$3,'camera','warehouse_owned',$4,'approved','online',$5,$6,now())`,
+    [device,site,station,hash(device),operators[0].id,authorId]);
+  const path="/staff/capture/pairing-challenges";
+  const claim=async (client:Client)=>{
+    const r=await client.fetch(path,{warehouse_id:site,workstation_id:station,camera_role:"A_overhead"},"POST",201);
+    await client.fetch(path+"/claim",{device_id:device,challenge_token:r.qr_payload.token});
+    return r.challenge.id;
+  };
+  const paired=await first.fetch(path+"/"+await claim(first)+"/confirm",{});
+  const later=await claim(second);
+  const proposed=await author.fetch(base+"/revisions",{
+    base_version:1,display_name_zh:"复核后岗位",display_name_en:"Reviewed role",
+    permissions:role.permissions,reason:"Update the membership title without transferring custody",
+  },"POST",201);
+  const view=await review.fetch(base+"/impact");
+  assert.equal(view.affected_staff_count,2);
+  const approve=await review.pendingControl(base+"/revisions/"+proposed.id+"/decision",{
+    decision:"approve",reason:"Review concurrent supervisor takeover",impact_hash:view.impact_hash,
+  });
+  let currentId:string|undefined;
+  const approved=await atBlockedWrite("select id from capture_pairing_challenges where id=$1 for update",later,approve,async()=>{
+    // The old per-user loop already owned the first person's device at
+    // this point, inverting the supervisor's challenge -> device order.
+    const free=await transaction(async db=>(await db.query(
+      "select pg_try_advisory_xact_lock(hashtextextended($1,0)) available",["device:"+device])).rows[0].available);
+    assert.equal(free,true);
+    const taken=await supervisor.client.fetch("/staff/capture/sessions/reconnect",{
+      pairing_id:paired.pairing.id,supervisor_takeover:true,takeover_reason:"Independent shift handover",
+    });
+    assert.equal(taken.session.operator_user_id,supervisor.userId);
+    currentId=taken.session.id;
+  });
+  assert.equal(approved.status,200);
+  assert.equal((await approved.json()).affected_users,2);
+  for (const client of [first,second]) await client.fetch("/staff/mobile/home",undefined,"GET",401);
+  const observed=(await pool.query(`select s.session_status,p.status pairing,p.paired_by,l.status lease,l.holder_user_id,
+      (select status from capture_pairing_challenges where id=$2) challenge
+    from capture_control_sessions s join capture_device_pairings p on p.id=s.pairing_id
+    join device_control_leases l on l.id=s.control_lease_id where s.id=$1`,[currentId,later])).rows[0];
+  assert.deepEqual(observed,{session_status:"active",pairing:"active",paired_by:operators[0].id,lease:"active",
+    holder_user_id:supervisor.userId,challenge:"cancelled"});
+});
+
+test("TASK-180 · 118-shaped role, assignment and active session survive the real 119 migration",async()=>{
+  // 119 adds a table and history triggers, not columns on these five relations.
+  // LIKE preserves the 118 column defaults, keys and checks without copying
+  // existing users or tokens. No migration record is edited or fabricated.
+  const sql=await readFile(new URL("../packages/db/migrations/119_rbac_role_revisions.sql",import.meta.url),"utf8");
+  const rollback=new Error("End isolated upgrade fixture");
+  await assert.rejects(transaction(async db=>{
+    assert.equal((await db.query("select 1 from public.qc_migrations where name='118_verified_batch_sla_start.sql'")).rowCount,1);
+    const schema="rbac_upgrade_"+randomUUID().replaceAll("-","");
+    await db.query("create schema "+schema);
+    await db.query("set local search_path to "+schema+",pg_catalog");
+    const tables=["users","rbac_roles","rbac_role_versions","staff_custom_role_assignments","sessions"];
+    for (const table of tables) await db.query("create table "+table+" (like public."+table+" including all)");
+    const [user,author,reviewer,role,site]=Array.from({length:5},()=>randomUUID());
+    await db.query("insert into users(id) values($1),($2),($3)",[user,author,reviewer]);
+    await db.query(`insert into rbac_roles(id,role_code,display_name_zh,display_name_en,status,permissions,created_by,approved_by)
+      values ($1,'previous_scope','旧仓岗','Earlier role','active',array['warehouse.move'],$2,$3)`,[role,author,reviewer]);
+    await db.query(`insert into rbac_role_versions(role_id,version,permissions,change_reason,changed_by,approved_by)
+      values($1,1,array['warehouse.move'],'Reviewed before 119',$2,$3)`,[role,author,reviewer]);
+    await db.query(`insert into staff_custom_role_assignments(user_id,role_id,warehouse_scope,assigned_by)
+      values($1,$2,array[$3::text],$4)`,[user,role,site,author]);
+    await db.query(`insert into sessions(id,user_id,kind,token_hash,auth_version,mfa_at,expires_at)
+      values($1,$2,'staff',md5($3::text),1,now(),now()+interval '1 hour')`,[randomUUID(),user,randomUUID()]);
+    const fingerprint=async()=>{
+      const rows=[];
+      for (const table of tables) rows.push((await db.query("select md5(to_jsonb(t)::text) digest from "+table+" t order by digest")).rows);
+      return rows;
+    };
+    const before=await fingerprint();
+    await db.query(sql);
+    assert.deepEqual(await fingerprint(),before);
+    assert.equal((await db.query("select 1 from rbac_role_revisions")).rowCount,0);
+    assert.equal((await db.query(`select 1 from pg_trigger where tgrelid='rbac_role_versions'::regclass
+      and tgname='rbac_role_version_history'`)).rowCount,1);
+    throw rollback;
+  }),error=>error===rollback);
 });

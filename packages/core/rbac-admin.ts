@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import { pepper } from "./crypto";
-import { revokePersonalControl } from "./staff-personal-control";
+import { revokePersonalControl, revokePersonalControls } from "./staff-personal-control";
 import { z } from "zod";
 import type { DB } from "../db";
 import { audit, guard, hash, idempotent, lock, one, role, uuid, type Actor } from "./common";
@@ -75,14 +75,7 @@ export async function listRbacRoles(db: Pick<DB, "query">, actor: Actor) {
   };
 }
 
-export async function createCustomRbacRoleDraft(
-  db: DB,
-  actor: Actor,
-  input: z.infer<typeof rbacRoleDraftSchema>,
-  sessionHash: string,
-) {
-  role(actor, "super_admin");
-  await requireStaffMfa(db, actor, sessionHash, 15);
+async function createCustomRbacRoleDraft(db:DB,actor:Actor,input:z.infer<typeof rbacRoleDraftSchema>) {
   guard(
     !STAFF_ROLES.includes(input.role_code as (typeof STAFF_ROLES)[number]),
     "ROLE_CODE_RESERVED",
@@ -93,8 +86,8 @@ export async function createCustomRbacRoleDraft(
   const id = uuid();
   const created = await one(
     db,
-    `insert into rbac_roles(id, role_code, display_name_zh, display_name_en, is_system_preset, status, version, permissions, created_by)
-     values($1, $2, $3, $4, false, 'draft', 1, $5::text[], $6)
+    `insert into rbac_roles(id, role_code, display_name_zh, display_name_en, is_system_preset, status, version, permissions, created_by, data_scope_policy)
+     values($1, $2, $3, $4, false, 'draft', 1, $5::text[], $6,'{"explicit_warehouses":true}'::jsonb)
      returning id, role_code, display_name_zh, display_name_en, is_system_preset, status, version, permissions, created_by`,
     [id, input.role_code, input.display_name_zh, input.display_name_en, validatedPerms, actor.id],
   );
@@ -122,7 +115,7 @@ type RoleRecord = RoleSettings & { id: string; role_code: string; status: string
 type Proposal = RoleSettings & {
   id: string; base_version: number; proposed_by: string; author: string; proposed_at: Date; reason: string;
 };
-type Grant = { role_id: string; warehouse_scope: string[]; permissions: string[] };
+type Grant = { role_id: string; warehouse_scope: string[]; permissions: string[]; explicit_warehouses:boolean };
 type Duty = { kind: string; id: string; site: string | null; state: string; generation: number };
 type Member = {
   user_id: string; display_name: string; employee_no: string | null; status: string;
@@ -139,6 +132,37 @@ function sensitive(code: string) {
 function warehouseAction(code: string) {
   const policy = ACTION_CATALOG[code as AuthzAction];
   return policy && "requiresWarehouseScope" in policy && policy.requiresWarehouseScope;
+}
+
+type SiteSnapshot = { initialized:boolean; active:Set<string> };
+const explicitPolicy = `r.data_scope_policy @> '{"explicit_warehouses":true}'::jsonb`;
+const siteId = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+async function siteSnapshot(db:Pick<DB,"query">,scope:string[],write=false):Promise<SiteSnapshot> {
+  const ids=[...new Set(scope.filter(v=>siteId.test(v)))];
+  const rows=ids.length ? (await db.query<{id:string;status:string}>(
+    "select id,status from warehouses where id=any($1::uuid[]) order by id"+(write?" for share":""),[ids])).rows : [];
+  const initialized=!!rows.length || Boolean((await db.query("select 1 from warehouses limit 1")).rowCount);
+  return {initialized,active:new Set(rows.filter(s=>s.status==="active").map(s=>s.id))};
+}
+
+function validAssignmentScope(scope:string[],profile:string[],sites:SiteSnapshot) {
+  // An absent or empty employee allow-list does not confer any site. An
+  // independent Owner must still select a non-empty set of real active sites.
+  return scope.length>0 && scope.every(id=>sites.active.has(id) && (!profile.length || profile.includes(id)));
+}
+
+async function assignmentScope(db:DB,requested:string[],profile:string[],grants:string[],explicit:boolean) {
+  const scope=[...new Set(requested.map(id=>siteId.test(id)?id.toLowerCase():id))];
+  if (!scope.length && !grants.some(warehouseAction)) return scope;
+  const sites=await siteSnapshot(db,scope,true);
+  // A warehouse-free installation may stage employees before the first
+  // physical facility exists. A textual scope never matches a facility UUID;
+  // an empty scope stages the assignment only, not its warehouse actions.
+  const staged=explicit && !sites.initialized && scope.every(id=>
+    /^wh-[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(id) && (!profile.length || profile.includes(id)));
+  guard(staged || validAssignmentScope(scope,profile,sites),"RBAC_WAREHOUSE_SCOPE_REQUIRED",
+    "Choose active warehouses within the employee’s allowed sites.",422);
+  return scope;
 }
 
 function grantDelta(before: string[], after: string[]) {
@@ -161,7 +185,8 @@ async function assignedMembers(db: Pick<DB, "query">, roleId: string) {
             coalesce(p.allowed_warehouse_ids, '{}'::text[]) profile_scope,
             array(select sr.role from staff_roles sr where sr.user_id=u.id order by sr.role) preset_roles,
             coalesce((select jsonb_agg(jsonb_build_object('role_id',r.id,'version',r.version,
-                    'warehouse_scope',g.warehouse_scope,'permissions',r.permissions) order by r.id)
+                    'warehouse_scope',g.warehouse_scope,'permissions',r.permissions,
+                    'explicit_warehouses',${explicitPolicy}) order by r.id)
                from staff_custom_role_assignments g join rbac_roles r on r.id=g.role_id and r.status='active'
               where g.user_id=u.id),'[]'::jsonb) grants,
             coalesce((select jsonb_agg(to_jsonb(w) order by w.kind,w.id) from (
@@ -185,11 +210,13 @@ async function assignedMembers(db: Pick<DB, "query">, roleId: string) {
       where a.role_id=$1 order by a.user_id`, [roleId])).rows;
 }
 
-function previewMember(member: Member, target: RoleRecord, proposal?: Proposal) {
+function previewMember(member: Member, target: RoleRecord, sites:SiteSnapshot, proposal?: Proposal) {
   const {user_id, warehouse_scope, assigned_at, display_name, employee_no, status, enabled, duties} = member;
-  const before = effectiveGrants(member.preset_roles, member.profile_scope, member.grants);
+  const before = effectiveGrants(member.preset_roles, member.profile_scope, member.grants,sites);
+  const governed=member.grants.find(g=>g.role_id===target.id)?.explicit_warehouses;
+  const scopeVerified=validAssignmentScope(warehouse_scope,member.profile_scope,sites);
   const after = proposal ? effectiveGrants(member.preset_roles, member.profile_scope, member.grants.map(grant =>
-    grant.role_id === target.id ? {...grant, permissions: proposal.permissions} : grant)) : before;
+    grant.role_id === target.id ? {...grant, explicit_warehouses:true, permissions: proposal.permissions} : grant),sites) : before;
   const change = enabled ? grantDelta(before.permissions, after.permissions) : {added: [], removed: []};
   const removedDomains = new Set<string>(change.removed.map(code => ACTION_CATALOG[code as AuthzAction].domain));
   const work: Record<string, number> = {};
@@ -197,8 +224,8 @@ function previewMember(member: Member, target: RoleRecord, proposal?: Proposal) 
   return {
     user_id, warehouse_scope, assigned_at, display_name, employee_no, status, enabled, work,
     warehouse_restricted: before.warehouse_restricted, effective_warehouses: before.allowed_warehouse_ids,
-    scope_required: Boolean(proposal && !warehouse_scope.length && !member.profile_scope.length &&
-      grantDelta(target.permissions,proposal.permissions).added.some(warehouseAction)),
+    scope_required:Boolean((proposal || governed) && !scopeVerified && (proposal?.permissions ?? target.permissions).some(warehouseAction)),
+    scope_pending:Boolean(governed && !scopeVerified && target.permissions.some(warehouseAction)),
     handover_required: duties.some(duty => conflictDomains[duty.kind]?.some(domain => removedDomains.has(domain))),
     ...change,
   };
@@ -211,7 +238,7 @@ function reviewHash(digest: string, actorId: string, minute: number) {
   return createHmac("sha256", pepper()).update(`role-impact:${actorId}:${minute}:${digest}`).digest("hex");
 }
 
-async function roleImpact(db: Pick<DB, "query">, roleId: string) {
+async function roleImpact(db: Pick<DB, "query">, roleId: string, write=false) {
   const target = await one<RoleRecord>(db,
     `select id,role_code,status,version,is_system_preset,permissions,display_name_zh,display_name_en
      from rbac_roles where id=$1`, [roleId]);
@@ -221,10 +248,11 @@ async function roleImpact(db: Pick<DB, "query">, roleId: string) {
        from rbac_role_revisions r join users u on u.id=r.proposed_by
       where r.role_id=$1 and r.status='pending'`, [roleId])).rows[0];
   const members = await assignedMembers(db,roleId);
-  const assignments = members.map(m => previewMember(m,target,proposal));
+  const sites=await siteSnapshot(db,members.flatMap(m=>m.grants.flatMap(g=>g.warehouse_scope)),write);
+  const assignments = members.map(m => previewMember(m,target,sites,proposal));
   const delta = grantDelta(target.permissions,proposal?.permissions ?? target.permissions);
   const digest = proposal ? hash(JSON.stringify({
-    target, proposal, members, assignments, delta,
+    target, proposal, members, assignments, delta, active_sites:[...sites.active].sort(),
     policies: [...new Set([...target.permissions,...proposal.permissions])].sort()
       .map(code => [code,ACTION_CATALOG[code as AuthzAction]]),
   })) : null;
@@ -291,7 +319,8 @@ async function publishGrants(
   const permissions = validateControlledPermissions(proposed.permissions);
   const published = await one<{version:number; role_code:string}>(db,
     `update rbac_roles set display_name_zh=$2,display_name_en=$3,permissions=$4,
-            approved_by=$5,version=version+1,updated_at=now()
+            approved_by=$5,version=version+1,updated_at=now(),
+            data_scope_policy=data_scope_policy || '{"explicit_warehouses":true}'::jsonb
       where id=$1 and status='active' and not is_system_preset and version=$6 returning role_code,version`,
     [roleId,proposed.display_name_zh,proposed.display_name_en,permissions,actor.id,proposed.base_version]);
   await db.query(
@@ -302,8 +331,9 @@ async function publishGrants(
     [userIds])).rows.sort((a,b) => a.id.localeCompare(b.id));
   const sessions = await db.query(
     "update sessions set revoked_at=now() where user_id=any($1::uuid[]) and revoked_at is null",[userIds]);
+  const cleanup = await revokePersonalControls(db,userIds,"staff_role_changed");
   for (const member of changed) {
-    const controls = await revokePersonalControl(db,member.id,"staff_role_changed");
+    const controls = cleanup.get(member.id);
     await audit(db,actor,"apply_rbac_role_revision","users",member.id,{
       role_id: roleId, revision_id: proposed.id, version: published.version, controls,
     });
@@ -318,7 +348,7 @@ async function publishGrants(
 }
 
 async function decideRole(db: DB, actor: Actor, roleId: string, input: Decision) {
-  const {target, proposal, assignments, digest} = await roleImpact(db,roleId);
+  const {target, proposal, assignments, digest} = await roleImpact(db,roleId,true);
   guard(proposal && digest && proposal.id===input.revision_id && proposal.base_version===target.version,
     "ROLE_REVISION_STALE",staleMessage,409);
   guard((input.decision==="withdraw")===(proposal.proposed_by===actor.id),
@@ -351,17 +381,25 @@ async function decideRole(db: DB, actor: Actor, roleId: string, input: Decision)
   return {...result,...publication};
 }
 
-export async function writeRoleRevision(
-  db: DB, actor: Actor, roleId: string, input: RevisionRequest | Decision, key: string, sessionHash: string,
-) {
+type RoleWriteTarget = {roleId:string; userId?:string} | {draftCode:string};
+
+// Reserve, but do not inspect, a receipt before taking domain locks. This is
+// also the lock order used by callers of the legacy generic write handler.
+// Old and new commands share role -> sorted people -> current session/Owner.
+// Authorization runs AFTER contention, even when the receipt already exists.
+async function authorizeRbacWrite(db:DB,actor:Actor,sessionHash:string,scope:string,key:string,target:RoleWriteTarget) {
   role(actor,"super_admin");
-  roleId = roleId.toLowerCase();
-  // Assignment, withdrawal and legacy re-publication share the same role lock.
-  // Take all personal execution locks in stable order before users or sessions,
-  // including the acting owner; never lock actor first and then another owner.
-  await lock(db,"rbac_role:"+roleId);
-  const members = (await db.query<{user_id:string}>(
-    "select user_id from staff_custom_role_assignments where role_id=$1",[roleId])).rows.map(r=>r.user_id);
+  await lock(db,scope+":"+key);
+  let members:string[]=[];
+  if ("draftCode" in target) {
+    await lock(db,"rbac_draft:"+target.draftCode);
+  } else {
+    const roleId=target.roleId.toLowerCase();
+    await lock(db,"rbac_role:"+roleId);
+    await db.query("select id from rbac_roles where id=$1 for update",[roleId]);
+    members=target.userId ? [target.userId.toLowerCase()] : (await db.query<{user_id:string}>(
+      "select user_id from staff_custom_role_assignments where role_id=$1",[roleId])).rows.map(r=>r.user_id);
+  }
   const people = [...new Set([actor.id, ...members])].sort();
   for (const id of people) await lock(db,"staff-execution:"+id);
   await db.query("select id from users where id=any($1::uuid[]) order by id for no key update",[people]);
@@ -379,8 +417,44 @@ export async function writeRoleRevision(
     for share of sr`,[actor.id]);
   guard(owner.rowCount,"FORBIDDEN","Current owner access required.",403);
   await requireStaffMfa(db,actor,sessionHash,15,"statement");
+  return members;
+}
+
+export type LegacyRbacMutation =
+  | {kind:"create"; body:z.infer<typeof rbacRoleDraftSchema>}
+  | {kind:"publish"; roleId:string; body:{reason:string}}
+  | {kind:"archive"; roleId:string; body:Record<string,never>}
+  | {kind:"assign"; body:z.infer<typeof rbacAssignmentSchema>}
+  | {kind:"remove"; body:{user_id:string;role_id:string}};
+
+export async function writeLegacyRbac(
+  db:DB,actor:Actor,path:string,key:string,sessionHash:string,command:LegacyRbacMutation,
+) {
+  // Keep the exact original path and parsed body. Existing receipts, including
+  // POST /assignments vs DELETE /assignments conflicts, must retain their scope.
+  const scope=actor.id+":"+path;
+  const target=command.kind==="create" ? {draftCode:command.body.role_code} :
+    "roleId" in command ? {roleId:command.roleId} : {roleId:command.body.role_id,userId:command.body.user_id};
+  const members=await authorizeRbacWrite(db,actor,sessionHash,scope,key,target);
+  return idempotent(db,scope,key,command.body,async()=>{
+    switch(command.kind) {
+      case "create": return createCustomRbacRoleDraft(db,actor,command.body);
+      case "publish": return publishRbacRole(db,actor,command.roleId,command.body.reason,members);
+      case "archive": return archiveRbacRole(db,actor,command.roleId);
+      case "assign": return assignCustomRoleToStaff(db,actor,command.body);
+      case "remove": return removeCustomRoleFromStaff(db,actor,command.body.user_id.toLowerCase(),command.body.role_id);
+    }
+  });
+}
+
+export async function writeRoleRevision(
+  db: DB, actor: Actor, roleId: string, input: RevisionRequest | Decision, key: string, sessionHash: string,
+) {
+  roleId=roleId.toLowerCase();
   const operation = "revision_id" in input ? input.revision_id : "create";
-  return idempotent(db,actor.id+":rbac-revision:"+roleId+":"+operation,key,input,async()=>{
+  const scope=actor.id+":rbac-revision:"+roleId+":"+operation;
+  const members=await authorizeRbacWrite(db,actor,sessionHash,scope,key,{roleId});
+  return idempotent(db,scope,key,input,async()=>{
     const target = await one<RoleRecord>(db,
       `select id,role_code,version,permissions,status,is_system_preset,display_name_zh,display_name_en
          from rbac_roles where id=$1 for update`, [roleId]);
@@ -392,11 +466,7 @@ export async function writeRoleRevision(
   });
 }
 
-export async function publishRbacRole(db: DB, actor: Actor, roleId: string, reason: string, sessionHash: string) {
-  role(actor, "super_admin");
-  await requireStaffMfa(db, actor, sessionHash, 15);
-  roleId = roleId.toLowerCase();
-  await lock(db, `rbac_role:${roleId}`);
+async function publishRbacRole(db:DB,actor:Actor,roleId:string,reason:string,affectedUsers:string[]) {
   const target = await one<{
     id: string;
     role_code: string;
@@ -432,15 +502,13 @@ export async function publishRbacRole(db: DB, actor: Actor, roleId: string, reas
   );
 
   // Revoke active PC & mobile sessions cleanly for every assigned staff member upon publish (§87.2/87.5).
-  const affectedUsers = (
-    await db.query<{ user_id: string }>(
-      "select user_id from staff_custom_role_assignments where role_id = $1",
-      [roleId],
-    )
-  ).rows.map((r) => r.user_id);
   if (affectedUsers.length) {
     await db.query("update users set auth_version = auth_version + 1, updated_at = now() where id = any($1::uuid[])", [affectedUsers]);
     await db.query("update sessions set revoked_at = now() where user_id = any($1::uuid[]) and revoked_at is null", [affectedUsers]);
+    const cleanup=await revokePersonalControls(db,affectedUsers,"staff_role_changed");
+    for (const [userId,controls] of cleanup) {
+      await audit(db,actor,"rotate_rbac_publication","users",userId,{role_id:roleId,version:nextVersion,controls});
+    }
   }
   await audit(db, actor, "publish_rbac_role", "rbac_roles", roleId, {
     role_code: target.role_code,
@@ -450,11 +518,7 @@ export async function publishRbacRole(db: DB, actor: Actor, roleId: string, reas
   return published;
 }
 
-export async function archiveRbacRole(db: DB, actor: Actor, roleId: string, sessionHash: string) {
-  role(actor, "super_admin");
-  await requireStaffMfa(db, actor, sessionHash, 15);
-  roleId = roleId.toLowerCase();
-  await lock(db, `rbac_role:${roleId}`);
+async function archiveRbacRole(db:DB,actor:Actor,roleId:string) {
   const target = await one<{ id: string; role_code: string; is_system_preset: boolean }>(
     db,
     "select id, role_code, is_system_preset from rbac_roles where id = $1 for update",
@@ -476,18 +540,36 @@ export async function archiveRbacRole(db: DB, actor: Actor, roleId: string, sess
   return archived;
 }
 
-export async function assignCustomRoleToStaff(
-  db: DB,
-  actor: Actor,
-  input: z.infer<typeof rbacAssignmentSchema>,
-  sessionHash: string,
-) {
-  role(actor, "super_admin");
-  await requireStaffMfa(db, actor, sessionHash, 15);
-  await lock(db, `rbac_role:${input.role_id}`);
-  const roleRow = await one<{ id: string; role_code: string; status: string; is_system_preset: boolean }>(
+// Audit effective permission and scope transitions, including removal of a
+// narrowing assignment. No credentials, session tokens or private case data.
+async function assignmentFacts(db:DB,userId:string) {
+  const roles=(await db.query<{role:string}>(
+    "select role from staff_roles where user_id=$1 order by role",[userId])).rows.map(r=>r.role);
+  const grants=await computeEffectiveStaffPermissions(db,{id:userId,kind:"staff",roles,org:null});
+  return {roles,permissions:grants.permissions,restricted:grants.warehouse_restricted,
+    warehouses:[...grants.allowed_warehouse_ids].sort()};
+}
+
+async function rotateAssignment(db:DB,actor:Actor,userId:string,roleId:string,action:"assign"|"remove",
+  before:Awaited<ReturnType<typeof assignmentFacts>>,details:Record<string,unknown>) {
+  const after=await assignmentFacts(db,userId);
+  const auth=await one<{auth_version:number}>(db,
+    "update users set auth_version=auth_version+1,updated_at=now() where id=$1 returning auth_version",[userId]);
+  const sessions=await db.query("update sessions set revoked_at=now() where user_id=$1 and revoked_at is null",[userId]);
+  const controls=await revokePersonalControl(db,userId,"staff_role_changed");
+  await audit(db,actor,action==="assign"?"assign_custom_rbac_role":"remove_custom_rbac_role","users",userId,{
+    ...details,role_id:roleId,before,after,...grantDelta(before.permissions,after.permissions),
+    scope_expanded:before.restricted && (!after.restricted || after.warehouses.some(w=>!before.warehouses.includes(w))),
+    revoked_sessions:sessions.rowCount,controls,auth_version:auth.auth_version,
+  });
+  return auth;
+}
+
+async function assignCustomRoleToStaff(db:DB,actor:Actor,input:z.infer<typeof rbacAssignmentSchema>) {
+  const roleRow = await one<RoleRecord & {explicit_warehouses:boolean}>(
     db,
-    "select id, role_code, status, is_system_preset from rbac_roles where id = $1 for update",
+    `select id, role_code, status, is_system_preset, permissions, ${explicitPolicy} explicit_warehouses
+      from rbac_roles r where id = $1 for update`,
     [input.role_id],
   );
   guard(
@@ -502,40 +584,36 @@ export async function assignCustomRoleToStaff(
     user_status: string;
     is_staff: boolean;
     employment_status: string | null;
+    account_security_status: string | null;
+    profile_scope: string[];
   }>(
     db,
     `select u.id, u.status as user_status,
             (exists(select 1 from staff_profiles where user_id = u.id) or exists(select 1 from staff_roles where user_id = u.id)) as is_staff,
-            (select sp.employment_status from staff_profiles sp where sp.user_id = u.id) as employment_status
-     from users u where u.id = $1 for update`,
+            p.employment_status,p.account_security_status,coalesce(p.allowed_warehouse_ids,'{}'::text[]) profile_scope
+     from users u left join staff_profiles p on p.user_id=u.id where u.id=$1 for no key update of u`,
     [input.user_id],
   );
   guard(input.user_id !== actor.id, "SELF_GRANT_FORBIDDEN", "You cannot grant a custom role to yourself.", 403);
   guard(staffMeta.is_staff, "NOT_STAFF_ACCOUNT", "Custom RBAC roles can only be assigned to staff accounts.", 422);
   guard(
-    staffMeta.user_status === "active" && (staffMeta.employment_status === null || staffMeta.employment_status === "active"),
+    staffMeta.user_status === "active" && (staffMeta.employment_status === null ||
+      (staffMeta.employment_status === "active" && staffMeta.account_security_status==="active")),
     "STAFF_OFFBOARDED",
     "Cannot assign custom RBAC roles to an offboarded or disabled staff account.",
     409,
   );
 
+  const warehouseScope=await assignmentScope(db,input.warehouse_scope,staffMeta.profile_scope,roleRow.permissions,roleRow.explicit_warehouses);
+  const before=await assignmentFacts(db,input.user_id);
   await db.query(
     `insert into staff_custom_role_assignments(user_id, role_id, warehouse_scope, assigned_by)
      values($1, $2, $3::text[], $4)
      on conflict (user_id, role_id) do update set warehouse_scope = excluded.warehouse_scope, assigned_by = excluded.assigned_by, assigned_at = now()`,
-    [input.user_id, input.role_id, input.warehouse_scope, actor.id],
+    [input.user_id, input.role_id, warehouseScope, actor.id],
   );
-  const authRow = await one<{ auth_version: number }>(
-    db,
-    "update users set auth_version = auth_version + 1, updated_at = now() where id = $1 returning auth_version",
-    [input.user_id],
-  );
-  await db.query("update sessions set revoked_at = now() where user_id = $1 and revoked_at is null", [input.user_id]);
-
-  await audit(db, actor, "assign_custom_rbac_role", "users", input.user_id, {
-    role_id: input.role_id,
-    role_code: roleRow.role_code,
-    warehouse_scope: input.warehouse_scope,
+  const authRow=await rotateAssignment(db,actor,input.user_id,input.role_id,"assign",before,{
+    role_code:roleRow.role_code,warehouse_scope:warehouseScope,
   });
   await emitCommunicationEvent(db, {
     sourceKind: "security_alert",
@@ -552,26 +630,15 @@ export async function assignCustomRoleToStaff(
   return { user_id: input.user_id, role_id: input.role_id, role_code: roleRow.role_code, session_revoked: true };
 }
 
-export async function removeCustomRoleFromStaff(
-  db: DB,
-  actor: Actor,
-  userId: string,
-  roleId: string,
-  sessionHash: string,
-) {
-  role(actor, "super_admin");
-  await requireStaffMfa(db, actor, sessionHash, 15);
-  roleId = roleId.toLowerCase();
-  await lock(db, `rbac_role:${roleId}`);
-  const removed = await db.query("delete from staff_custom_role_assignments where user_id = $1 and role_id = $2", [userId, roleId]);
+async function removeCustomRoleFromStaff(db:DB,actor:Actor,userId:string,roleId:string) {
+  guard(actor.id!==userId,"SELF_GRANT_FORBIDDEN","Have another owner remove the role and its scope restrictions.",403);
+  const before=await assignmentFacts(db,userId);
+  const removed=await db.query(
+    "delete from staff_custom_role_assignments where user_id=$1 and role_id=$2 returning warehouse_scope",[userId,roleId]);
   guard(removed.rowCount, "ROLE_NOT_ASSIGNED", "There is no current assignment to revoke.", 409);
-  const authRow = await one<{ auth_version: number }>(
-    db,
-    "update users set auth_version = auth_version + 1, updated_at = now() where id = $1 returning auth_version",
-    [userId],
-  );
-  await db.query("update sessions set revoked_at = now() where user_id = $1 and revoked_at is null", [userId]);
-  await audit(db, actor, "remove_custom_rbac_role", "users", userId, { role_id: roleId });
+  const authRow=await rotateAssignment(db,actor,userId,roleId,"remove",before,{
+    previous_warehouse_scope:removed.rows[0].warehouse_scope,
+  });
   await emitCommunicationEvent(db, {
     sourceKind: "security_alert",
     eventType: "staff.role_changed",
@@ -587,11 +654,14 @@ export async function removeCustomRoleFromStaff(
   return { removed: true, session_revoked: true };
 }
 
-function effectiveGrants(roles:string[], profileWarehouses:string[], customRows: Pick<Grant,"permissions" | "warehouse_scope">[]) {
+function effectiveGrants(roles:string[], profileWarehouses:string[], customRows: Grant[],sites: SiteSnapshot) {
   const presetPerms = resolvePermissionsForRoles(roles);
   const effectivePerms = new Set<string>(presetPerms);
   for (const row of customRows) {
+    const unresolved=row.explicit_warehouses && (!row.warehouse_scope.length ||
+      (sites.initialized && !validAssignmentScope(row.warehouse_scope,profileWarehouses,sites)));
     for (const p of row.permissions) {
+      if (unresolved && warehouseAction(p)) continue;
       if (Object.prototype.hasOwnProperty.call(ACTION_CATALOG, p)) {
         effectivePerms.add(p);
       }
@@ -603,11 +673,15 @@ function effectiveGrants(roles:string[], profileWarehouses:string[], customRows:
   let hasWarehouseConstraint = allowedWarehouses.length > 0;
   for (const row of customRows) {
     if (row.warehouse_scope.length > 0) {
+      // A retired or textual ID cannot turn an empty intersection back into
+      // unrestricted access, including after the first facility is created.
+      const scope=row.explicit_warehouses && sites.initialized
+        ? row.warehouse_scope.filter(id=>sites.active.has(id)) : row.warehouse_scope;
       if (!hasWarehouseConstraint) {
-        allowedWarehouses = [...new Set(row.warehouse_scope)];
+        allowedWarehouses = [...new Set(scope)];
         hasWarehouseConstraint = true;
       } else {
-        allowedWarehouses = allowedWarehouses.filter((w) => row.warehouse_scope.includes(w));
+        allowedWarehouses = allowedWarehouses.filter((w) => scope.includes(w));
       }
     }
   }
@@ -622,8 +696,8 @@ function effectiveGrants(roles:string[], profileWarehouses:string[], customRows:
 export async function computeEffectiveStaffPermissions(db: Pick<DB, "query">, actor: Actor) {
   guard(actor.kind === "staff", "FORBIDDEN", "Staff session required.", 403);
   const customRows = (
-    await db.query<{ permissions: string[]; warehouse_scope: string[] }>(
-      `select r.permissions, a.warehouse_scope
+    await db.query<Grant>(
+      `select r.id role_id,r.permissions,a.warehouse_scope,${explicitPolicy} explicit_warehouses
        from staff_custom_role_assignments a
        join rbac_roles r on r.id = a.role_id
        where a.user_id = $1 and r.status = 'active'`,
@@ -637,7 +711,10 @@ export async function computeEffectiveStaffPermissions(db: Pick<DB, "query">, ac
     )
   ).rows[0];
 
-  const grants = effectiveGrants(actor.roles,profileRow?.allowed_warehouse_ids ?? [],customRows);
+  const sites=customRows.some(row=>row.explicit_warehouses)
+    ? await siteSnapshot(db,customRows.flatMap(row=>row.warehouse_scope))
+    : {initialized:false,active:new Set<string>()};
+  const grants = effectiveGrants(actor.roles,profileRow?.allowed_warehouse_ids ?? [],customRows,sites);
   return {
     user_id: actor.id,
     preset_roles: actor.roles,

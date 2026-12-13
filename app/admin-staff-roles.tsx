@@ -89,7 +89,8 @@ export function RolesDesk({hub}: {hub:StaffHub}) {
 function roleError(cause:unknown,l:Locale) {
   if (cause instanceof RequestError) {
     if (cause.code==="NETWORK_ERROR") return l("连接中断，提交结果未知。请原样重试核对。","Connection lost. Retry the same request to check the outcome.");
-    if (cause.code==="SELF_GRANT_FORBIDDEN") return l("角色成员不能修订或批准自己的授权。","A recipient cannot propose or approve their own grant.");
+    if (cause.code==="SELF_GRANT_FORBIDDEN") return l("不能变更自己的授权或限制，请由另一位管理员操作。","Another administrator must change your grants or restrictions.");
+    if (cause.code==="RBAC_WAREHOUSE_SCOPE_REQUIRED") return l("请刷新并选择该员工授权范围内的在用仓库。","Refresh and select active sites within the employee’s scope.");
     if (cause.code==="UNKNOWN_PERMISSION_ACTION") return l("权限目录有变，请刷新后重新核对。","The permission catalog changed. Refresh and review again.");
     return l(localizeErrorCode(cause.code,"zh-CN","未能保存，请核对当前状态并刷新。"),
       localizeErrorCode(cause.code,"en-US","Could not save. Check the current state and refresh."));
@@ -273,14 +274,17 @@ function RoleDetail({role,hub,copy}:{role:Row;hub:StaffHub;copy:()=>void}) {
     <Panel title={l("已分配员工","Assigned employees")}>
       <Table headers={[l("员工","Employee"),l("仓库限制","Warehouse scope"),l("操作","Action")]} rows={members.map(s=>[
         <Link key="profile" href={"/admin/invitations?member="+s.user_id}>{s.display_name} {s.employee_no}</Link>,
+        s.scope_pending ? <Tag key="scope" tone="yellow">{l("待补仓库，此角色仓内权限未启用","Site required. This role’s warehouse grants are inactive.")}</Tag> :
         (s.warehouse_scope||s.allowed_warehouse_ids||[]).map((id:string)=>{
           const w=warehouses.find(w=>w.id===id);return w?warehouseName(w):l("历史仓库","Historical site");
         }).join(" / ")||l("遵循员工范围","Employee scope"),
         role.is_system_preset ? <Link key="preset" href="/admin/users">{l("管理预置岗位","Manage presets")}</Link> :
-          removing===s.user_id ? <Form key="remove" inline idempotent label={l("确认撤权并登出","Revoke and sign out")} run={async(_,key)=>{
+          s.user_id===actor.id ? l("请由其他管理员撤销","A different administrator must revoke this grant") :
+          removing===s.user_id ? <Form key="remove" inline idempotent formatError={e=>roleError(e,l)} label={l("确认撤权并登出","Revoke and sign out")} run={async(_,key)=>{
             await save("/staff/admin/rbac/assignments",{user_id:s.user_id,role_id:role.id},key,"DELETE");
             saved(l("已撤销授权和旧会话。","Access and old sessions revoked."));
           }} secondaryActions={<button type="button" className="button sm" onClick={()=>setRemoving("")}>{l("取消","Cancel")}</button>}>
+            <p>{l("这也会撤销个人控制。若本角色限制了仓库，移除后其余岗位的有效范围可能扩大。","This also revokes personal control. Removing a site restriction may widen the scope of remaining roles.")}</p>
             <input type="hidden" name="member" value={s.user_id}/>
           </Form> : <button key="revoke" type="button" className="button sm" onClick={()=>setRemoving(s.user_id)}>{l("撤销授权","Revoke")}</button>,
       ])} empty={l("尚未分配给员工。","No employees assigned.")}/>
@@ -316,12 +320,12 @@ function AssignmentForm({hub,role,members,done}:{hub:StaffHub;role:Row;members:R
   const [assigning, setAssigning]=useState("");
   const eligible=staff.filter(s=>s.user_id!==actor.id && s.employment_status==="active" && s.user_status==="active" && s.roles.length && !members.some(m=>m.user_id===s.user_id && !m.scope_required));
   const person=eligible.find(s=>s.user_id===assigning);
-  const sites=warehouses.filter(w=>person && (!person.allowed_warehouse_ids.length || person.allowed_warehouse_ids.includes(w.id)));
+  const sites=warehouses.filter(w=>w.status==="active" && person && (!person.allowed_warehouse_ids.length || person.allowed_warehouse_ids.includes(w.id)));
   const fixScope=members.some(m=>m.user_id===assigning && m.scope_required);
   const needsSite=fixScope || hub.policies.some(p=>p.warehouse && role.permissions.includes(p.code));
   return <Panel title={l("分配角色","Assign role")}>
-    {fixScope && <p className="notice">{l("此员工已获授权。保存会立即收窄其仓库范围并退出旧会话，修订仍须独立复核。","This employee already has the role. Saving narrows their warehouse scope and signs them out immediately. The revision still requires review.")}</p>}
-    <Form key={members.length} label={fixScope ? l("收窄仓库范围并登出","Restrict sites and sign out") : l("确认授权并撤销旧会话","Grant and revoke old sessions")} idempotent submitDisabled={!person || (needsSite && !sites.length)}
+    {fixScope && <p className="notice">{l("请选择在用仓库。保存会立即更新现行角色范围，撤销旧会话和个人控制。待审修订仍须独立复核。","Select active sites. Saving updates the current assignment and revokes old sessions and personal control. Pending revisions still require review.")}</p>}
+    <Form key={members.length} formatError={e=>roleError(e,l)} label={fixScope ? l("指定仓库并登出","Set sites and sign out") : l("确认授权并撤销旧会话","Grant and revoke old sessions")} idempotent submitDisabled={!person || (needsSite && !sites.length)}
       run={async(f,key)=>{
         const scope=f.getAll("scope").map(String);
         if (needsSite && !scope.length) throw new Error(l("需要至少一个授权仓库。","Choose at least one authorized warehouse."));

@@ -3,18 +3,41 @@ import { lock } from "./common";
 
 // Access rotation is not departure. Do not reassign or pause work,
 // change the shared hardware key, or erase originals awaiting review.
-export async function revokePersonalControl(db:DB,userId:string,reason:"staff_password_changed" | "staff_role_changed") {
-  // Confirmation locks its challenge before the device, including when the
-  // issuing employee differs from the person completing the pairing.
+type RotationReason = "staff_password_changed" | "staff_role_changed";
+
+// Every affected staff-execution key and user row is already held by the
+// caller. A supervisor may confirm a challenge issued by another employee.
+// Lock ALL their challenges before ANY device, including in multi-user edits.
+// A later update must not discover another challenge while holding a device.
+export async function revokePersonalControls(db:DB,userIds:readonly string[],reason:RotationReason) {
+  const people=[...new Set(userIds)].sort();
+  const results=new Map<string,Awaited<ReturnType<typeof revokeLockedControls>>>();
+  if (!people.length) return results;
+  const challenges=await db.query<{id:string}>(
+    `select id from capture_pairing_challenges
+      where (issued_by=any($1::uuid[]) or claimed_by=any($1::uuid[])) and status in ('pending','claimed')
+      order by id for update`,[people]);
+  const challengeIds=challenges.rows.map(c=>c.id);
+  const devices=await db.query<{device_id:string}>(
+    `select device_id from device_control_leases where holder_user_id=any($1::uuid[]) and status='active'
+      union select device_id from capture_control_sessions where operator_user_id=any($1::uuid[])
+        and session_status in ('active','reconnecting','disconnected') and closed_at is null
+      union select claimed_device_id from capture_pairing_challenges where id=any($2::uuid[]) and claimed_device_id is not null
+      order by device_id`,[people,challengeIds]);
+  for (const d of devices.rows) await lock(db,"device:"+d.device_id);
+  for (const id of people) results.set(id,await revokeLockedControls(db,id,reason,challengeIds));
+  return results;
+}
+
+export async function revokePersonalControl(db:DB,userId:string,reason:RotationReason) {
+  return (await revokePersonalControls(db,[userId],reason)).get(userId)!;
+}
+
+async function revokeLockedControls(db:DB,userId:string,reason:RotationReason,challengeIds:string[]) {
   const challenges=await db.query(
     `update capture_pairing_challenges set status='cancelled'
-      where (issued_by=$1 or claimed_by=$1) and status in ('pending','claimed')`,[userId]);
-  const devices=await db.query<{device_id:string}>(
-    `select device_id from device_control_leases where holder_user_id=$1 and status='active'
-       union select device_id from capture_control_sessions where operator_user_id=$1
-         and session_status in ('active','reconnecting','disconnected') and closed_at is null
-       order by device_id`,[userId]);
-  for(const d of devices.rows) await lock(db,"device:"+d.device_id);
+      where id=any($2::uuid[]) and (issued_by=$1 or claimed_by=$1)
+        and status in ('pending','claimed')`,[userId,challengeIds]);
 
   // paired_by alone is history, not current control. Never break a pairing
   // being used by a different inspector after a supervisor takeover.
