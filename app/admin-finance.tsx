@@ -47,14 +47,21 @@ function formatBalanceAmount(amount:number|string,currency:string) {
   return formatter.format(Number(amount)/10**decimals);
 }
 
+function useFinanceText() {
+  const { locale } = useLocale();
+  const zh = locale === "zh-CN";
+  return { locale, zh, l: (cn: string, en: string) => zh ? cn : en };
+}
+
 function FinanceSubNav({ active }: { active: "payments" | "refunds" | "finance" }) {
+  const { l } = useFinanceText();
   return (
     <div className="actions" style={{ marginBottom: 14 }}>
-      <Link className={`button sm${active === "payments" ? " primary" : ""}`} href="/admin/payments">支付流水与对账</Link>
-      <Link className={`button sm${active === "refunds" ? " primary" : ""}`} href="/admin/refunds">退款审批工作台</Link>
-      <Link className={`button sm${active === "finance" ? " primary" : ""}`} href="/admin/finance">财务收入与毛利分析</Link>
-      <Link className="button sm" href="/admin/reconciliation">六维守恒对账中心 (PAGE-M39) →</Link>
-      <Link className="button sm" href="/admin/pricing">统一定价、成本与毛利沙盘 (PAGE-M22) →</Link>
+      <Link className={`button sm${active === "payments" ? " primary" : ""}`} href="/admin/payments">{l("支付流水与对账", "Payments & reconciliation")}</Link>
+      <Link className={`button sm${active === "refunds" ? " primary" : ""}`} href="/admin/refunds">{l("退款审批工作台", "Refund approvals")}</Link>
+      <Link className={`button sm${active === "finance" ? " primary" : ""}`} href="/admin/finance">{l("财务收入与毛利分析", "Revenue & margins")}</Link>
+      <Link className="button sm" href="/admin/reconciliation">{l("六维守恒对账中心 (PAGE-M39) →", "Six-way reconciliation (PAGE-M39) →")}</Link>
+      <Link className="button sm" href="/admin/pricing">{l("统一定价、成本与毛利沙盘 (PAGE-M22) →", "Pricing, costs & margins (PAGE-M22) →")}</Link>
     </div>
   );
 }
@@ -70,9 +77,48 @@ const MANUAL_PAYPAL_STATE_ZH: Record<string, { label: string; tone: "green" | "b
   canceled: { label: "已作废取消", tone: "gray" },
 };
 
+// Keep the same business keys and badge tones in both locales. Never translate provider or customer data.
+function englishTags(source: typeof PAYMENT_STATE_ZH, names: Record<string, string>): typeof PAYMENT_STATE_ZH {
+  return Object.fromEntries(Object.entries(source).map(([key, tag]) => [key, { ...tag, label: names[key] ?? key }]));
+}
+
+const PAYMENT_STATE_EN = englishTags(PAYMENT_STATE_ZH, {
+  requires_payment: "Awaiting payment", processing: "Pending provider confirmation", succeeded: "Paid",
+  partially_refunded: "Partially refunded", refunded: "Fully refunded", failed: "Payment failed",
+  canceled: "Canceled or timed out", open: "Awaiting payment", paid: "Paid", void: "Void",
+  reconciliation: "Needs reconciliation", expired: "Quote expired",
+});
+const REFUND_STATE_EN = englishTags(REFUND_STATE_ZH, {
+  requested: "Awaiting independent approval", approved: "Approved, awaiting provider", succeeded: "Refunded",
+  rejected: "Rejected", failed: "Provider refund failed", none: "No refund", refund_pending: "Refund pending",
+  partial_refund: "Partially refunded", full_refund: "Fully refunded", refund_closed: "Refund request closed",
+});
+const RECON_STATE_EN = englishTags(RECON_STATE_ZH, {
+  reconciled: "Reconciled", pending_webhook: "Awaiting callback", issue: "Needs review",
+  disputed: "Dispute or chargeback", not_applicable: "Not posted",
+});
+const ORDER_STATE_EN = englishTags(ORDER_STATE_ZH, {
+  draft: "Draft", awaiting_payment: "Awaiting payment", awaiting_samples: "Awaiting samples",
+  samples_ready: "Samples verified", queued: "Queued", inspecting: "In inspection", qa_review: "Awaiting QA",
+  report_ready: "Report published", action_pending: "Awaiting customer action", closed: "Closed",
+  on_hold: "On hold", cancelled: "Canceled",
+});
+const MANUAL_PAYPAL_STATE_EN = englishTags(MANUAL_PAYPAL_STATE_ZH, {
+  requested: "Invoice requested", invoice_sent: "Invoice sent, awaiting payment",
+  receipt_recorded: "Recorded, awaiting independent review", underpaid: "Underpaid, activation blocked",
+  overpaid: "Overpaid, awaiting finance review", verified: "Receipt verified", rejected: "Rejected", canceled: "Voided",
+});
+const PURPOSE_EN: Record<string, string> = {
+  inspection: "Inspection fee", dispatch: "Dispatch / return shipping", storage: "Extended storage",
+};
+const SERVICE_CODE_EN: Record<string, string> = {
+  inspection: "Single or multi-item inspection", std: "Standard inspection",
+  compare: "Compare 2–3 samples", reference_match: "Reference sample check",
+};
+
 export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean; actor?: Row }) {
-  const { locale } = useLocale();
-  const zh = locale.startsWith("zh");
+  const { zh, l } = useFinanceText();
+  const paypalStates = zh ? MANUAL_PAYPAL_STATE_ZH : MANUAL_PAYPAL_STATE_EN;
   const searchParams = useSearchParams();
   const initTab = searchParams.get("tab") ?? "all";
   const [tab, setTab] = useState(initTab);
@@ -118,11 +164,11 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
     <>
       <div className="page-head row">
         <div>
-          <h1>支付与渠道对账工作台</h1>
-          <p className="muted">统一处理 Stripe HK 与 PayPal Manual Invoice 人工开票/录收款/双人核销/主动对账，所有状态直接展示。</p>
+          <h1>{l("支付与渠道对账工作台", "Payments and provider reconciliation")}</h1>
+          <p className="muted">{l("统一处理 Stripe HK 与 PayPal Manual Invoice 人工开票/录收款/双人核销/主动对账，所有状态直接展示。", "Review Stripe HK payments and PayPal manual invoices. Record receipts, verify them with a second reviewer and reconcile payments.")}</p>
         </div>
         <div className="head-actions">
-          <Link className="button sm" href="/admin/integrations/payments">支付渠道设置 →</Link>
+          <Link className="button sm" href="/admin/integrations/payments">{l("支付渠道设置 →", "Payment settings →")}</Link>
           <Action
             sm
             run={async () => {
@@ -141,49 +187,52 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
                 });
                 refreshReconciliation();
               } catch (e) {
-                setChannelError(e instanceof Error ? e.message : zh ? "主动对账失败" : "Stripe reconciliation failed.");
+                setChannelError(e instanceof RequestError && e.code === "STAFF_REAUTH_REQUIRED"
+                  ? l("请重新登录员工账号并完成 MFA 验证，在 15 分钟内再次核对收款。",
+                    "Sign in again with staff MFA, then check payments within 15 minutes.")
+                  : e instanceof Error ? e.message : l("主动对账失败", "Stripe reconciliation failed."));
               }
             }}
           >
             {zh ? "Stripe 主动对账" : "Reconcile Stripe"}
           </Action>
-          <button type="button" className="button sm" onClick={refreshReconciliation}>刷新数据</button>
+          <button type="button" className="button sm" onClick={refreshReconciliation}>{l("刷新数据", "Refresh data")}</button>
         </div>
       </div>
 
       <FinanceSubNav active="payments" />
 
       {demo && (
-        <StatusBanner tone="warning" title="演示环境账本边界提醒">
-          当前运行在本地演示模式（<code>QCW_DEMO=1</code>），标记为 <code>demo_</code> 的交易使用本地模拟结账，PayPal 人工开票与双人核销全程走真实数据库 SoD 约束与统一 <code>applyPayment</code> 激活规则。
+        <StatusBanner tone="warning" title={l("演示环境账本边界提醒", "Demo ledger")}>
+          {l("当前运行在本地演示模式（", "Local demo mode (")}<code>QCW_DEMO=1</code>{l("），标记为", "). Transactions marked")} <code>demo_</code> {l("的交易使用本地模拟结账，PayPal 人工开票与双人核销全程走真实数据库 SoD 约束与统一", "use simulated checkout. PayPal manual invoices still enforce separate finance reviewers in the database and the standard")} <code>applyPayment</code> {l("激活规则。", "activation rules.")}
         </StatusBanner>
       )}
-      {channelNotice && <StatusBanner tone={channelNotice.tone} title="渠道核销结果">{channelNotice.text}</StatusBanner>}
+      {channelNotice && <StatusBanner tone={channelNotice.tone} title={l("渠道核销结果", "Reconciliation result")}>{channelNotice.text}</StatusBanner>}
       {channelError && <ErrorBlock error={channelError} />}
 
       {error && <ErrorBlock error={error} />}
 
       {d && (
-        <div className="metric-strip" aria-label="支付统计概览">
+        <div className="metric-strip" aria-label={l("支付统计概览", "Payment summary")}>
           <div className="metric">
-            <span>累计成功收款</span>
+            <span>{l("累计成功收款", "Total collected")}</span>
             <strong><Money cents={summary.succeeded_cents ?? 0} align="left" /></strong>
-            <small>包含已部分/全额退款原收款</small>
+            <small>{l("包含已部分/全额退款原收款", "Includes original payments later refunded in part or in full")}</small>
           </div>
           <div className="metric">
-            <span>已执行成功退款</span>
+            <span>{l("已执行成功退款", "Completed refunds")}</span>
             <strong><Money cents={summary.refunded_cents ?? 0} align="left" /></strong>
-            <small>受原交易可退余额与独立审批约束</small>
+            <small>{l("受原交易可退余额与独立审批约束", "Limited to the refundable balance and subject to independent approval")}</small>
           </div>
           <div className="metric">
-            <span>待支付 / 确认中</span>
+            <span>{l("待支付 / 确认中", "Pending payments")}</span>
             <strong><Money cents={summary.pending_cents ?? 0} align="left" /></strong>
-            <small>尚未收到最终入账确认</small>
+            <small>{l("尚未收到最终入账确认", "Awaiting final confirmation")}</small>
           </div>
           <div className="metric">
-            <span>对账关注 / 异常笔数</span>
+            <span>{l("对账关注 / 异常笔数", "Reconciliation issues")}</span>
             <strong>{summary.reconciliation_issue_count ?? 0}</strong>
-            <small>争议冻结、迟到回调或账目待核销</small>
+            <small>{l("争议冻结、迟到回调或账目待核销", "Dispute holds, late callbacks or unresolved entries")}</small>
           </div>
         </div>
       )}
@@ -192,12 +241,12 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
         active={tab}
         onChange={next => { setTab(next); setPage(1); }}
         tabs={[
-          { id: "all", label: "全部支付", count: counts.all },
-          { id: "pending", label: "待确认 / 处理中", count: counts.pending },
-          { id: "succeeded", label: "支付成功", count: counts.succeeded },
-          { id: "failed", label: "失败 / 取消", count: counts.failed },
-          { id: "refund_related", label: "退款相关", count: counts.refund_related },
-          { id: "reconciliation_issues", label: "对账异常 / 争议", count: counts.reconciliation_issues },
+          { id: "all", label: l("全部支付", "All payments"), count: counts.all },
+          { id: "pending", label: l("待确认 / 处理中", "Pending / processing"), count: counts.pending },
+          { id: "succeeded", label: l("支付成功", "Successful"), count: counts.succeeded },
+          { id: "failed", label: l("失败 / 取消", "Failed / canceled"), count: counts.failed },
+          { id: "refund_related", label: l("退款相关", "Refunds"), count: counts.refund_related },
+          { id: "reconciliation_issues", label: l("对账异常 / 争议", "Issues / disputes"), count: counts.reconciliation_issues },
         ]}
       />
 
@@ -210,60 +259,65 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
         }}
       >
         <label>
-          搜索单号 / 客户 / 渠道凭据
+          {l("搜索单号 / 客户 / 渠道凭据", "Payment, customer or provider reference")}
           <input
             type="search"
             value={searchInput}
             onChange={e => setSearchInput(e.target.value)}
-            placeholder="PAY-... / QW-... / QCW-... / 邮箱 / cs_..."
+            placeholder={l("PAY-... / QW-... / QCW-... / 邮箱 / cs_...", "PAY-... / QW-... / QCW-... / email / cs_...")}
           />
         </label>
         <label>
-          收费类型
+          {l("收费类型", "Charge type")}
           <select value={purpose} onChange={e => { setPurpose(e.target.value); setPage(1); }}>
-            <option value="all">全部用途</option>
-            <option value="inspection">质检服务费</option>
-            <option value="dispatch">出库/退货运费</option>
-            <option value="storage">延期仓储费</option>
+            <option value="all">{l("全部用途", "All purposes")}</option>
+            <option value="inspection">{l("质检服务费", "Inspection fee")}</option>
+            <option value="dispatch">{l("出库/退货运费", "Dispatch / return shipping")}</option>
+            <option value="storage">{l("延期仓储费", "Extended storage")}</option>
           </select>
         </label>
         <label>
-          环境范围
+          {l("环境范围", "Environment")}
           <select value={testMode} onChange={e => { setTestMode(e.target.value); setPage(1); }}>
-            <option value="all">全部订单 (含测试单)</option>
-            <option value="production">仅正式业务订单</option>
-            <option value="test">仅测试订单</option>
+            <option value="all">{l("全部订单 (含测试单)", "All orders, including tests")}</option>
+            <option value="production">{l("仅正式业务订单", "Production only")}</option>
+            <option value="test">{l("仅测试订单", "Test orders only")}</option>
           </select>
         </label>
         <div className="actions">
-          <button type="submit" className="button primary sm">筛选查询</button>
+          <button type="submit" className="button primary sm">{l("筛选查询", "Apply filters")}</button>
           <button
             type="button"
             className="button sm"
             onClick={() => { setSearchInput(""); setQ(""); setPurpose("all"); setTestMode("all"); setTab("all"); setPage(1); }}
           >
-            重置条件
+            {l("重置条件", "Reset")}
           </button>
         </div>
       </form>
 
-      <Panel title="支付交易明细" subtitle={`当前视图共 ${d?.total ?? 0} 笔记录（第 ${page} 页）`}>
-        {!d && !error && <p role="status">正在加载支付流水…</p>}
+      <Panel title={l("支付交易明细", "Payment transactions")} subtitle={zh ? `当前视图共 ${d?.total ?? 0} 笔记录（第 ${page} 页）` : `Records: ${d?.total ?? 0} · Page ${page}`}>
+        {!d && !error && <p role="status">{l("正在加载支付流水…", "Loading payments…")}</p>}
         {d && rows.length === 0 && (
           <EmptyState
             kind={q || purpose !== "all" || tab !== "all" ? "filtered" : "empty"}
-            title={q || purpose !== "all" || tab !== "all" ? "当前筛选条件下没有支付记录" : "尚无支付交易记录"}
+            title={q || purpose !== "all" || tab !== "all" ? l("当前筛选条件下没有支付记录", "No payments match these filters") : l("尚无支付交易记录", "No payments yet")}
             description={q || purpose !== "all" || tab !== "all"
-              ? "请尝试清空关键词、切换全部状态页签或包含测试订单范围。"
-              : "客户确认报价并发起结账后，系统会自动记录每笔收费单与支付尝试。"}
+              ? l("请尝试清空关键词、切换全部状态页签或包含测试订单范围。", "Clear your search, select all statuses or include test orders.")
+              : l("客户确认报价并发起结账后，系统会自动记录每笔收费单与支付尝试。", "Charges and payment attempts appear here once a customer accepts a quote and starts checkout.")}
             onAction={() => { setSearchInput(""); setQ(""); setPurpose("all"); setTestMode("all"); setTab("all"); setPage(1); }}
-            actionLabel="查看全部支付记录"
+            actionLabel={l("查看全部支付记录", "View all payments")}
           />
         )}
         {d && rows.length > 0 && (
           <>
             <Table
-              headers={["支付单号", "客户", "关联订单 / 批次", "收费类型", "金额 (USD)", "支付渠道", "支付状态", "退款情况", "对账状态", "付款/创建时间", "操作"]}
+              headers={[
+                l("支付单号", "Payment ID"), l("客户", "Customer"), l("关联订单 / 批次", "Order / batch"), l("收费类型", "Charge type"),
+                l("金额 (USD)", "Amount (USD)"), l("支付渠道", "Payment provider"), l("支付状态", "Payment status"),
+                l("退款情况", "Refund status"), l("对账状态", "Reconciliation"), l("付款/创建时间", "Paid / created"),
+                l("操作", "Action"),
+              ]}
               rows={rows.map(r => {
                 const orders: Row[] = r.linked_orders ?? [];
                 return [
@@ -271,62 +325,62 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
                     <Link href={`/admin/payments/${r.id}`}>
                       <strong className="code nowrap">{r.display_ref}</strong>
                     </Link>
-                    {r.is_test && <Tag tone="gray">测试单</Tag>}
+                    {r.is_test && <Tag tone="gray">{l("测试单", "Test")}</Tag>}
                   </div>,
                   <div key="cust" className="cell-stack">
                     {r.customer_user_id ? (
                       <Link href={`/admin/customers/${r.customer_user_id}`}>
-                        <strong className="code nowrap">{r.receiving_code ?? "查看客户"}</strong>
+                        <strong className="code nowrap">{r.receiving_code ?? l("查看客户", "View customer")}</strong>
                       </Link>
-                    ) : <span className="muted">未关联客户</span>}
+                    ) : <span className="muted">{l("未关联客户", "No linked customer")}</span>}
                     <small>{r.customer_email ?? r.customer_name ?? "—"}</small>
                   </div>,
                   <div key="ord" className="cell-stack">
                     {orders.length > 0
                       ? orders.map(o => <Link key={o.id} className="code nowrap" href={`/admin/orders/${o.public_no}`}>{o.public_no}</Link>)
-                      : <span className="muted">{r.purpose === "dispatch" && r.dispatch_batch_id ? "未分摊出库批次" : "未直接绑单"}</span>}
-                    {r.dispatch_batch_id && <Link className="small code" href={`/wh/dispatch/${r.dispatch_batch_id}`}>批次 #{String(r.dispatch_batch_id).slice(0, 8)}</Link>}
+                      : <span className="muted">{r.purpose === "dispatch" && r.dispatch_batch_id ? l("未分摊出库批次", "Unallocated dispatch batch") : l("未直接绑单", "No direct order link")}</span>}
+                    {r.dispatch_batch_id && <Link className="small code" href={`/wh/dispatch/${r.dispatch_batch_id}`}>{l("批次 #", "Batch #")}{String(r.dispatch_batch_id).slice(0, 8)}</Link>}
                   </div>,
                   <div key="purp" className="cell-stack">
-                    <span className="nowrap">{PURPOSE_ZH[r.purpose] ?? r.purpose}</span>
-                    {r.scope_revision_id && <small>增补检测范围费用</small>}
+                    <span className="nowrap">{(zh ? PURPOSE_ZH : PURPOSE_EN)[r.purpose] ?? r.purpose}</span>
+                    {r.scope_revision_id && <small>{l("增补检测范围费用", "Additional inspection scope")}</small>}
                   </div>,
                   <Money key="amt" cents={r.amount_cents} currency={r.currency} />,
                   <div key="ch" className="cell-stack">
                     <span className="nowrap">
-                      {r.is_demo_tx ? "Stripe (模拟)" : r.provider === "paypal_manual" ? "PayPal 人工发票" : String(r.provider).toUpperCase()}
+                      {r.is_demo_tx ? l("Stripe (模拟)", "Stripe (simulated)") : r.provider === "paypal_manual" ? l("PayPal 人工发票", "PayPal manual invoice") : String(r.provider).toUpperCase()}
                     </span>
                     <small className="code mono-wrap">
-                      {r.external_invoice_no ?? r.external_transaction_id ?? (r.provider_ref ? (r.provider_ref.length > 20 ? `${r.provider_ref.slice(0, 16)}…` : r.provider_ref) : "待外部凭据")}
+                      {r.external_invoice_no ?? r.external_transaction_id ?? (r.provider_ref ? (r.provider_ref.length > 20 ? `${r.provider_ref.slice(0, 16)}…` : r.provider_ref) : l("待外部凭据", "Awaiting reference"))}
                     </small>
                     {r.manual_state && (
-                      <Tag tone={(MANUAL_PAYPAL_STATE_ZH[r.manual_state]?.tone ?? "gray")}>{MANUAL_PAYPAL_STATE_ZH[r.manual_state]?.label ?? r.manual_state}</Tag>
+                      <Tag tone={(paypalStates[r.manual_state]?.tone ?? "gray")}>{paypalStates[r.manual_state]?.label ?? r.manual_state}</Tag>
                     )}
                   </div>,
-                  <BizTag key="st" dict={PAYMENT_STATE_ZH} value={r.state} />,
+                  <BizTag key="st" dict={zh ? PAYMENT_STATE_ZH : PAYMENT_STATE_EN} value={r.state} />,
                   <div key="rf" className="cell-stack">
-                    <BizTag dict={REFUND_STATE_ZH} value={r.refund_status} />
-                    {r.refunded_cents > 0 && <small>已退 <Money cents={r.refunded_cents} align="left" /></small>}
+                    <BizTag dict={zh ? REFUND_STATE_ZH : REFUND_STATE_EN} value={r.refund_status} />
+                    {r.refunded_cents > 0 && <small>{l("已退", "Refunded")} <Money cents={r.refunded_cents} align="left" /></small>}
                   </div>,
                   <div key="rc" className="cell-stack">
-                    <BizTag dict={RECON_STATE_ZH} value={r.reconciliation_status} />
+                    <BizTag dict={zh ? RECON_STATE_ZH : RECON_STATE_EN} value={r.reconciliation_status} />
                     {r.recon_ticket_id && r.recon_ticket_no && (
-                      <Link className="small code" href={`/admin/tickets/${r.recon_ticket_id}`}>异常工单 {r.recon_ticket_no}</Link>
+                      <Link className="small code" href={`/admin/tickets/${r.recon_ticket_id}`}>{l("异常工单", "Issue ticket")} {r.recon_ticket_no}</Link>
                     )}
                   </div>,
                   <div key="tm" className="cell-stack nowrap">
-                    <span>{stamp(r.paid_at ?? r.created_at, true)}</span>
-                    {r.paid_at && <small>创建 {stamp(r.created_at, true)}</small>}
+                    <span>{stamp(r.paid_at ?? r.created_at, zh)}</span>
+                    {r.paid_at && <small>{l("创建", "Created")} {stamp(r.created_at, zh)}</small>}
                   </div>,
-                  <Link key="act" className="button sm nowrap" href={`/admin/payments/${r.id}`}>支付详情 →</Link>,
+                  <Link key="act" className="button sm nowrap" href={`/admin/payments/${r.id}`}>{l("支付详情 →", "Payment details →")}</Link>,
                 ];
               })}
             />
             {(page > 1 || d.has_more) && (
               <div className="actions" style={{ marginTop: 12 }}>
-                <button type="button" className="button sm" disabled={page <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>上一页</button>
-                <span className="small">第 {page} 页</span>
-                <button type="button" className="button sm" disabled={!d.has_more} onClick={() => setPage(p => p + 1)}>下一页</button>
+                <button type="button" className="button sm" disabled={page <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>{l("上一页", "Previous")}</button>
+                <span className="small">{zh ? `第 ${page} 页` : `Page ${page}`}</span>
+                <button type="button" className="button sm" disabled={!d.has_more} onClick={() => setPage(p => p + 1)}>{l("下一页", "Next")}</button>
               </div>
             )}
           </>
@@ -334,18 +388,22 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
       </Panel>
 
       {paypalRows.length > 0 && <Panel
-        title={`PayPal 人工开票与双人核销队列 (${paypalRows.length})`}
-        subtitle="所有待处理与历史 PayPal Manual Invoice 直接展开可见：客户申请后不可自激活，必须由财务开票录实收并由另一位财务/超管 MFA 独立核销。"
+        title={zh ? `PayPal 人工开票与双人核销队列 (${paypalRows.length})` : `PayPal manual invoices and independent verification (${paypalRows.length})`}
+        subtitle={l("所有待处理与历史 PayPal Manual Invoice 直接展开可见：客户申请后不可自激活，必须由财务开票录实收并由另一位财务/超管 MFA 独立核销。", "Review open and past invoices. A customer request cannot activate an order. Finance must issue the invoice and record receipt, then a different finance user or super admin must verify it with MFA.")}
       >
         {paypalRows.length === 0 ? (
-          <p className="muted">当前暂无 PayPal 人工开票申请。</p>
+          <p className="muted">{l("当前暂无 PayPal 人工开票申请。", "No PayPal invoice requests.")}</p>
         ) : (
           <Table
-            headers={["关联订单 / 客户", "应收金额", "实收 / 手续费 / 净额", "发票号 / PayPal 交易号", "经办人与 SoD 状态", "当前阶段", "操作"]}
+            headers={[
+              l("关联订单 / 客户", "Order / customer"), l("应收金额", "Amount due"), l("实收 / 手续费 / 净额", "Received / fee / net"),
+              l("发票号 / PayPal 交易号", "Invoice / PayPal transaction ID"),
+              l("经办人与 SoD 状态", "Staff / separation of duties"), l("当前阶段", "Stage"), l("操作", "Action"),
+            ]}
             rows={paypalRows.map((pr) => {
               const st = pr.manual_state==="verified"&&!pr.applied
-                ? {label:"实收已核实 · 待对账",tone:"yellow" as const}
-                : MANUAL_PAYPAL_STATE_ZH[pr.manual_state ?? pr.state] ?? { label: pr.manual_state ?? pr.state, tone: "gray" as const };
+                ? {label:l("实收已核实 · 待对账", "Payment verified · reconciliation pending"),tone:"yellow" as const}
+                : paypalStates[pr.manual_state ?? pr.state] ?? { label: pr.manual_state ?? pr.state, tone: "gray" as const };
               const sameRecorder = Boolean(actor && pr.recorded_by && pr.recorded_by === actor.id);
               return [
                 <div key="o" className="cell-stack">
@@ -354,17 +412,17 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
                 </div>,
                 <Money key="exp" cents={pr.expected_amount_cents ?? pr.amount_cents} currency={pr.currency} />,
                 <div key="rec" className="cell-stack">
-                  <span>实收：{pr.received_amount_cents != null ? <Money cents={pr.received_amount_cents} currency={pr.currency} align="left" /> : "—"}</span>
-                  <small>净额：{pr.net_amount_cents != null ? <Money cents={pr.net_amount_cents} currency={pr.currency} align="left" /> : "—"}</small>
-                  {pr.received_at&&<small>到账：{stamp(pr.received_at,true)}</small>}
+                  <span>{l("实收：", "Received: ")}{pr.received_amount_cents != null ? <Money cents={pr.received_amount_cents} currency={pr.currency} align="left" /> : "—"}</span>
+                  <small>{l("净额：", "Net: ")}{pr.net_amount_cents != null ? <Money cents={pr.net_amount_cents} currency={pr.currency} align="left" /> : "—"}</small>
+                  {pr.received_at&&<small>{l("到账：", "Received at: ")}{stamp(pr.received_at, zh)}</small>}
                 </div>,
                 <div key="ref" className="cell-stack">
-                  <span className="code mono-wrap">发票: {pr.external_invoice_no ?? "待开具"}</span>
-                  <small className="code mono-wrap">TX: {pr.external_transaction_id ?? (pr.provider_data?.customer_reported_tx_ref ? `客户自报 ${pr.provider_data.customer_reported_tx_ref}` : "待录实收")}</small>
+                  <span className="code mono-wrap">{l("发票:", "Invoice:")} {pr.external_invoice_no ?? l("待开具", "Not issued")}</span>
+                  <small className="code mono-wrap">TX: {pr.external_transaction_id ?? (pr.provider_data?.customer_reported_tx_ref ? (zh ? `客户自报 ${pr.provider_data.customer_reported_tx_ref}` : `Reported by customer: ${pr.provider_data.customer_reported_tx_ref}`) : l("待录实收", "Receipt not recorded"))}</small>
                 </div>,
                 <div key="sod" className="cell-stack">
-                  <small>开票：{pr.issued_by_name ?? "—"} · 录款：{pr.recorded_by_name ?? "—"}</small>
-                  <small>核销：{pr.verified_by_name ?? (sameRecorder ? "⚠️ 需换另一人核销" : "待第二人核销")}</small>
+                  <small>{l("开票：", "Invoiced by: ")}{pr.issued_by_name ?? "—"} {l("· 录款：", "· Recorded by: ")}{pr.recorded_by_name ?? "—"}</small>
+                  <small>{l("核销：", "Verified by: ")}{pr.verified_by_name ?? (sameRecorder ? l("⚠️ 需换另一人核销", "A different reviewer is required") : l("待第二人核销", "Awaiting a second reviewer"))}</small>
                 </div>,
                 <Tag key="st" tone={st.tone}>{st.label}</Tag>,
                 <button
@@ -373,7 +431,7 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
                   className={`button sm${selectedPaypal?.id === pr.id ? " primary" : ""}`}
                   onClick={() => setActiveManualId(pr.id)}
                 >
-                  {selectedPaypal?.id === pr.id ? "处理中" : "打开处理台"}
+                  {selectedPaypal?.id === pr.id ? l("处理中", "Selected") : l("打开处理台", "Open")}
                 </button>,
               ];
             })}
@@ -383,17 +441,17 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
         {selectedPaypal && (
           <div key={selectedPaypal.id} className="split-grid" style={{ marginTop: 14 }}>
             <div className="panel" style={{ padding: 14 }}>
-              <h3>1. 开具发票 &amp; 2. 登记实收 · {selectedPaypal.order_public_no ?? selectedPaypal.id.slice(0, 8)}</h3>
+              <h3>{l("1. 开具发票 & 2. 登记实收 ·", "1. Issue invoice & 2. Record receipt ·")} {selectedPaypal.order_public_no ?? selectedPaypal.id.slice(0, 8)}</h3>
               <p className="small muted">
-                客户申请金额：<Money cents={selectedPaypal.expected_amount_cents ?? selectedPaypal.amount_cents} currency={selectedPaypal.currency} align="left" /> · 客户 PayPal 邮箱：<code className="code">{selectedPaypal.payer_email ?? selectedPaypal.customer_email ?? "—"}</code>
-                {selectedPaypal.provider_data?.customer_reported_tx_ref ? ` · 客户自报交易号：${selectedPaypal.provider_data.customer_reported_tx_ref}` : ""}
+                {l("客户申请金额：", "Requested amount: ")}<Money cents={selectedPaypal.expected_amount_cents ?? selectedPaypal.amount_cents} currency={selectedPaypal.currency} align="left" /> {l("· 客户 PayPal 邮箱：", "· Customer PayPal email: ")}<code className="code">{selectedPaypal.payer_email ?? selectedPaypal.customer_email ?? "—"}</code>
+                {selectedPaypal.provider_data?.customer_reported_tx_ref ? (zh ? ` · 客户自报交易号：${selectedPaypal.provider_data.customer_reported_tx_ref}` : ` · Customer-reported transaction: ${selectedPaypal.provider_data.customer_reported_tx_ref}`) : ""}
               </p>
 
               {!['succeeded','partially_refunded','refunded'].includes(selectedPaypal.state) &&
                 (selectedPaypal.state!=="canceled"||selectedPaypal.external_invoice_no) && (
                 <>
                   {selectedPaypal.state!=="canceled"&&<Form
-                    label="步骤 A：记录已发送的 PayPal Invoice 编号"
+                    label={l("步骤 A：记录已发送的 PayPal Invoice 编号", "A. Save the sent PayPal invoice number")}
                     idempotent
                     run={async (f, key) => {
                       setChannelError(undefined);
@@ -404,21 +462,21 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
                           ...(text(f, "payer_email") ? { payer_email: text(f, "payer_email") } : {}),
                           ...(text(f, "notes") ? { notes: text(f, "notes") } : {}),
                         }, key);
-                        setChannelNotice({ tone: "success", text: `已记录发票号并标记为“已发发票”。` });
+                        setChannelNotice({ tone: "success", text: l("已记录发票号并标记为“已发发票”。", "Invoice number saved and invoice marked as sent.") });
                         reloadAll();
                       } catch (e) {
-                        setChannelError(e instanceof Error ? e.message : "记录发票失败");
+                        setChannelError(e instanceof Error ? e.message : l("记录发票失败", "Could not save the invoice."));
                         throw e;
                       }
                     }}
                   >
                     <div className="filters-grid">
                       <label>
-                        PayPal 发票号 (如 INV2-XXXX)
+                        {l("PayPal 发票号 (如 INV2-XXXX)", "PayPal invoice number (e.g. INV2-XXXX)")}
                         <input name="external_invoice_no" required defaultValue={selectedPaypal.external_invoice_no ?? ""} placeholder="INV2-2026-0001" />
                       </label>
                       <label>
-                        发票链接 (可选，必须为 paypal.com HTTPS)
+                        {l("发票链接 (可选，必须为 paypal.com HTTPS)", "Invoice URL (optional, HTTPS on paypal.com)")}
                         <input name="invoice_url" type="url" defaultValue={selectedPaypal.invoice_url ?? ""} placeholder="https://www.paypal.com/invoice/p/..." />
                       </label>
                     </div>
@@ -427,7 +485,7 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
                   <hr className="sep" />
 
                   <Form
-                    label={selectedPaypal.state==="canceled"?"登记作废发票的实际到账":"步骤 B：登记到账实收（PayPal TX ID 与净额）"}
+                    label={selectedPaypal.state==="canceled"?l("登记作废发票的实际到账", "Record payment on a void invoice"):l("步骤 B：登记到账实收（PayPal TX ID 与净额）", "B. Record receipt and net amount using the PayPal transaction ID")}
                     idempotent
                     run={async (f, key) => {
                       setChannelError(undefined);
@@ -442,7 +500,7 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
                         const recCents = Math.round(Number(text(f, "received_usd")) * 100);
                         const feeCents = Math.round(Number(text(f, "fee_usd") || "0") * 100);
                         const receivedAt=new Date(text(f,"received_at")+"Z");
-                        if(!Number.isFinite(receivedAt.valueOf()))throw new Error("请填写 PayPal 凭证上的到账时间（UTC）。");
+                        if(!Number.isFinite(receivedAt.valueOf()))throw new Error(l("请填写 PayPal 凭证上的到账时间（UTC）。", "Enter the payment time shown on the PayPal receipt in UTC."));
                         const res = await request(`/staff/finance/paypal-invoices/${selectedPaypal.id}/record-receipt`, "POST", {
                           external_transaction_id: text(f, "external_transaction_id"),
                           received_amount_cents: recCents,
@@ -454,40 +512,40 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
                         paypalEvidenceAttempt.current=null;
                         setChannelNotice({
                           tone: res.manual_state === "receipt_recorded" ? "success" : "warning",
-                          text: `已录入交易 ${res.external_transaction_id}（阶段：${MANUAL_PAYPAL_STATE_ZH[res.manual_state]?.label ?? res.manual_state}），现等待另一位财务/超管独立核销。`,
+                          text: (zh ? `已录入交易 ${res.external_transaction_id}（阶段：${paypalStates[res.manual_state]?.label ?? res.manual_state}），现等待另一位财务/超管独立核销。` : `Transaction ${res.external_transaction_id} recorded (${paypalStates[res.manual_state]?.label ?? res.manual_state}). A different finance user or super admin must verify it.`),
                         });
                         reloadAll();
                       } catch (e) {
-                        setChannelError(e instanceof Error ? e.message : "录入实收失败");
+                        setChannelError(e instanceof Error ? e.message : l("录入实收失败", "Could not record this payment."));
                         throw e;
                       }
                     }}
                   >
                     <div className="filters-grid">
                       <label>
-                        PayPal 交易号 (唯一防重)
-                        <input name="external_transaction_id" required defaultValue={selectedPaypal.external_transaction_id ?? selectedPaypal.provider_data?.customer_reported_tx_ref ?? ""} placeholder="例如 9AB12345CD678901E" />
+                        {l("PayPal 交易号 (唯一防重)", "PayPal transaction ID (unique)")}
+                        <input name="external_transaction_id" required defaultValue={selectedPaypal.external_transaction_id ?? selectedPaypal.provider_data?.customer_reported_tx_ref ?? ""} placeholder={l("例如 9AB12345CD678901E", "e.g. 9AB12345CD678901E")} />
                       </label>
                       <label>
-                        实收总金额 (USD)
+                        {l("实收总金额 (USD)", "Gross receipt (USD)")}
                         <input name="received_usd" type="number" step="0.01" min="0.01" required defaultValue={((selectedPaypal.received_amount_cents ?? selectedPaypal.expected_amount_cents ?? selectedPaypal.amount_cents) / 100).toFixed(2)} />
                       </label>
                       <label>
-                        PayPal 手续费 (USD)
+                        {l("PayPal 手续费 (USD)", "PayPal fee (USD)")}
                         <input name="fee_usd" type="number" step="0.01" min="0" defaultValue={((selectedPaypal.fee_amount_cents ?? 0) / 100).toFixed(2)} />
                       </label>
                       <label>
-                        凭证到账时间（UTC）
+                        {l("凭证到账时间（UTC）", "Receipt time (UTC)")}
                         <input name="received_at" type="datetime-local" step="1" required defaultValue={selectedPaypal.received_at?.slice(0,19)??""}/>
                       </label>
                     </div>
                     <label>
-                      上传收款截图或凭证 PDF（{selectedPaypal.state==="canceled"?"必填":"可选"}）
+                      {l("上传收款截图或凭证 PDF（", "Upload a payment screenshot or PDF (")}{selectedPaypal.state==="canceled"?l("必填", "required"):l("可选", "optional")}{zh ? "）" : ")"}
                       <input type="file" name="proof" required={selectedPaypal.state==="canceled"} accept="image/jpeg,image/png,image/webp,application/pdf" />
                     </label>
                     <label>
-                      财务对账备注
-                      <input name="notes" defaultValue={selectedPaypal.manual_notes ?? ""} placeholder="核实汇款人、货币与 PayPal 到账状态" />
+                      {l("财务对账备注", "Reconciliation notes")}
+                      <input name="notes" defaultValue={selectedPaypal.manual_notes ?? ""} placeholder={l("核实汇款人、货币与 PayPal 到账状态", "Verify the sender, currency and PayPal payment status")} />
                     </label>
                   </Form>
                 </>
@@ -495,23 +553,23 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
             </div>
 
             <div className="panel" style={{ padding: 14 }}>
-              <h3>3. 独立二次核销激活 (SoD) / 作废取消</h3>
+              <h3>{l("3. 独立二次核销激活 (SoD) / 作废取消", "3. Independent verification and activation, or cancellation")}</h3>
               <p className="small muted">
-                服务端强制校验：<code>verified_by !== recorded_by</code>。少付（Underpaid）严禁激活订单。
+                {l("服务端强制校验：", "Server rule: ")}<code>verified_by !== recorded_by</code>{l("。少付（Underpaid）严禁激活订单。", ". An underpaid order cannot be activated.")}
               </p>
               {['succeeded','partially_refunded','refunded'].includes(selectedPaypal.state) ? (
-                <StatusBanner tone={selectedPaypal.applied?"success":"warning"} title={selectedPaypal.applied?"收款已应用到收费项":"实收已核实，等待人工对账"}>
-                  交易号 <code className="code">{selectedPaypal.external_transaction_id}</code> 已由 {selectedPaypal.verified_by_name ?? "独立审核人"} 复核。
+                <StatusBanner tone={selectedPaypal.applied?"success":"warning"} title={selectedPaypal.applied?l("收款已应用到收费项", "Payment applied to the charge"):l("实收已核实，等待人工对账", "Payment verified, awaiting manual reconciliation")}>
+                  {l("交易号", "Transaction")} <code className="code">{selectedPaypal.external_transaction_id}</code> {l("已由", "was verified by")} {selectedPaypal.verified_by_name ?? l("独立审核人", "an independent reviewer")}{l(" 复核。", ".")}
                 </StatusBanner>
               ) : selectedPaypal.state === "canceled" && !selectedPaypal.recorded_by ? (
-                <StatusBanner tone="info" title="该发票申请已作废">已发发票若确认到账，可登记凭证后独立复核，转人工对账。</StatusBanner>
+                <StatusBanner tone="info" title={l("该发票申请已作废", "Invoice request voided")}>{l("已发发票若确认到账，可登记凭证后独立复核，转人工对账。", "If a payment arrives for an issued invoice, record the evidence for independent review and manual reconciliation.")}</StatusBanner>
               ) : (
                 <>
-                  {selectedPaypal.recorded_by&&<p className="small">凭证到账时间（UTC）：{selectedPaypal.received_at??"缺失，请根据原凭证补录"}</p>}
-                  {selectedPaypal.evidence_media_id&&<a className="button sm" href={`/api/v1/media/${selectedPaypal.evidence_media_id}`} target="_blank" rel="noreferrer">查看实收凭证</a>}
+                  {selectedPaypal.recorded_by&&<p className="small">{l("凭证到账时间（UTC）：", "Receipt time (UTC): ")}{selectedPaypal.received_at??l("缺失，请根据原凭证补录", "Missing. Enter the time shown on the receipt.")}</p>}
+                  {selectedPaypal.evidence_media_id&&<a className="button sm" href={`/api/v1/media/${selectedPaypal.evidence_media_id}`} target="_blank" rel="noreferrer">{l("查看实收凭证", "View payment evidence")}</a>}
                   {actor && selectedPaypal.recorded_by === actor.id && (
-                    <StatusBanner tone="warning" title="职责分离提醒 (SoD)">
-                      该笔实收由您本人（{actor.id.slice(0, 8)}）录入，无法自录自核；请由另一位财务或超管账号登录验证并核销。
+                    <StatusBanner tone="warning" title={l("职责分离提醒 (SoD)", "Separate reviewers required")}>
+                      {l("该笔实收由您本人（", "You recorded this payment (")}{actor.id.slice(0, 8)}{l("）录入，无法自录自核；请由另一位财务或超管账号登录验证并核销。", "). You cannot verify your own entry. A different finance user or super admin must sign in to verify it.")}
                     </StatusBanner>
                   )}
                   <div className="actions" style={{ flexWrap: "wrap", marginTop: 8 }}>
@@ -521,7 +579,7 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
                       run={async () => {
                         setChannelError(undefined);
                         const acceptOver = selectedPaypal.state!=="canceled"&&selectedPaypal.manual_state === "overpaid"
-                          ? window.confirm("检测到实收大于应收（超付），是否明确确认接受超付并激活关联订单/发运？")
+                          ? window.confirm(l("检测到实收大于应收（超付），是否明确确认接受超付并激活关联订单/发运？", "The amount received exceeds the amount due. Accept the overpayment and activate the linked order or shipment?"))
                           : false;
                         const result=await request(`/staff/finance/paypal-invoices/${selectedPaypal.id}/verify`, "POST", {
                           decision: "approve",
@@ -530,37 +588,37 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
                           expected_recorded_at:selectedPaypal.recorded_at,
                         });
                         setChannelNotice(result.applied
-                          ? {tone:"success",text:"已复核实收并应用到收费项。"}
-                          : {tone:"warning",text:"实收已复核，暂未应用到收费项。请处理关联的对账工单。"});
+                          ? {tone:"success",text:l("已复核实收并应用到收费项。", "Payment verified and applied to the charge.")}
+                          : {tone:"warning",text:l("实收已复核，暂未应用到收费项。请处理关联的对账工单。", "Payment verified but not applied. Review the linked reconciliation ticket.")});
                         reloadAll();
                       }}
                     >
-                      复核并确认实收
+                      {l("复核并确认实收", "Verify receipt")}
                     </Action>
                     <Action
                       disabled={!selectedPaypal.recorded_by || (Boolean(actor) && selectedPaypal.recorded_by === actor?.id)}
                       run={async () => {
-                        const note = window.prompt("填写驳回退回原因（将清空待核实收以便重录）：", "Transaction details mismatch");
+                        const note = window.prompt(l("填写驳回退回原因（将清空待核实收以便重录）：", "Reason for rejection (clears the pending receipt for re-entry):"), "Transaction details mismatch");
                         if (!note) return;
                         await request(`/staff/finance/paypal-invoices/${selectedPaypal.id}/verify`, "POST", { decision: "reject", note,expected_recorded_at:selectedPaypal.recorded_at });
-                        setChannelNotice({ tone: "warning", text: "已驳回该条收款登记，等待重新核对。" });
+                        setChannelNotice({ tone: "warning", text: l("已驳回该条收款登记，等待重新核对。", "Receipt rejected. A new review is required.") });
                         reloadAll();
                       }}
                     >
-                      核销驳回退回
+                      {l("核销驳回退回", "Reject receipt")}
                     </Action>
                     <Action
                       run={async () => {
-                        const reason = window.prompt("填写取消发票原因：", "Customer canceled manual invoice");
+                        const reason = window.prompt(l("填写取消发票原因：", "Reason for canceling the invoice:"), "Customer canceled manual invoice");
                         if (!reason) return;
                         await request(`/staff/finance/paypal-invoices/${selectedPaypal.id}/cancel`, "POST", { reason });
-                        setChannelNotice({ tone: "info", text: "已作废该笔 PayPal 人工发票申请。" });
+                        setChannelNotice({ tone: "info", text: l("已作废该笔 PayPal 人工发票申请。", "PayPal invoice request voided.") });
                         reloadAll();
                       }}
                     >
-                      作废取消发票
+                      {l("作废取消发票", "Void invoice")}
                     </Action>
-                    <Link className="button sm" href={`/admin/payments/${selectedPaypal.id}`}>查看完整支付详情 →</Link>
+                    <Link className="button sm" href={`/admin/payments/${selectedPaypal.id}`}>{l("查看完整支付详情 →", "Full payment details →")}</Link>
                   </div>
                 </>
               )}
@@ -570,34 +628,37 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
       </Panel>}
 
       {disputeRows.length > 0 && (
-        <Panel title={`渠道争议与拒付冻结队列 (${disputeRows.length})`} subtitle="涉及支付争议的订单会自动进入暂停（on_hold）并冻结关联出库批次，需在外部争议完结后人工核销解冻。">
+        <Panel title={zh ? `渠道争议与拒付冻结队列 (${disputeRows.length})` : `Disputes and chargeback holds (${disputeRows.length})`} subtitle={l("涉及支付争议的订单会自动进入暂停（on_hold）并冻结关联出库批次，需在外部争议完结后人工核销解冻。", "A dispute puts orders on hold and freezes linked dispatch batches. After the provider closes the dispute, staff must review it before releasing the hold.")}>
           <Table
-            headers={["争议单号", "关联支付", "关联订单", "争议金额", "当前状态", "举证截止", "人工处理结果"]}
+            headers={[
+              l("争议单号", "Dispute ID"), l("关联支付", "Payment"), l("关联订单", "Order"), l("争议金额", "Disputed amount"),
+              l("当前状态", "Status"), l("举证截止", "Evidence due"), l("人工处理结果", "Staff review"),
+            ]}
             rows={disputeRows.map(dp => [
               <CopyId key="id" value={dp.provider_dispute_id} />,
-              <Link key="p" className="code nowrap" href={`/admin/payments/${dp.payment_id}`}>查看支付单 →</Link>,
+              <Link key="p" className="code nowrap" href={`/admin/payments/${dp.payment_id}`}>{l("查看支付单 →", "View payment →")}</Link>,
               dp.public_no ? <Link key="o" className="code nowrap" href={`/admin/orders/${dp.public_no}`}>{dp.public_no}</Link> : "—",
               <Money key="a" cents={dp.amount_cents} currency={dp.currency} />,
-              <Tag key="s" tone={dp.status === "resolved_by_staff" ? "green" : "red"}>{dp.status === "resolved_by_staff" ? "已人工核销" : dp.status}</Tag>,
-              stamp(dp.evidence_due_at, true),
+              <Tag key="s" tone={dp.status === "resolved_by_staff" ? "green" : "red"}>{dp.status === "resolved_by_staff" ? l("已人工核销", "Resolved by staff") : dp.status}</Tag>,
+              stamp(dp.evidence_due_at, zh),
               <div key="review" className="cell-stack">
-                {dp.staff_decision&&<span>{dp.staff_decision==="release_freeze"?"上次复核：解除冻结":"上次复核：维持冻结"} · {dp.staff_note}</span>}
+                {dp.staff_decision&&<span>{dp.staff_decision==="release_freeze"?l("上次复核：解除冻结", "Last review: hold released"):l("上次复核：维持冻结", "Last review: hold maintained")} · {dp.staff_note}</span>}
                 {dp.can_review?<details>
-                  <summary>复核争议</summary>
-                  <Form key={dp.updated_at} idempotent label="保存复核决定" run={async(f,key)=>{
+                  <summary>{l("复核争议", "Review dispute")}</summary>
+                  <Form key={dp.updated_at} idempotent label={l("保存复核决定", "Save review")} run={async(f,key)=>{
                     await request(`/staff/disputes/${encodeURIComponent(dp.provider_dispute_id)}/resolve`,"POST",{
                       decision:text(f,"decision"),reason:text(f,"reason").trim(),
                     },key);
                     reloadAll();
                   }}>
-                    <label>复核决定<select name="decision" defaultValue="" required>
-                      <option value="" disabled>选择复核决定</option>
-                      <option value="maintain_hold">维持冻结</option>
-                      <option value="release_freeze">解除冻结</option>
+                    <label>{l("复核决定", "Decision")}<select name="decision" defaultValue="" required>
+                      <option value="" disabled>{l("选择复核决定", "Select a decision")}</option>
+                      <option value="maintain_hold">{l("维持冻结", "Keep hold")}</option>
+                      <option value="release_freeze">{l("解除冻结", "Release hold")}</option>
                     </select></label>
-                    <label>核验依据（必填）<textarea name="reason" required minLength={2} maxLength={1000}/></label>
+                    <label>{l("核验依据（必填）", "Evidence for decision (required)")}<textarea name="reason" required minLength={2} maxLength={1000}/></label>
                   </Form>
-                </details>:dp.status!=="resolved_by_staff"?<small>等待渠道结案后复核</small>:null}
+                </details>:dp.status!=="resolved_by_staff"?<small>{l("等待渠道结案后复核", "Review after the provider closes the dispute")}</small>:null}
               </div>,
             ])}
           />
@@ -860,6 +921,7 @@ export function AdminPaymentDetail({ id, demo = false }: { id: string; demo?: bo
 }
 
 export function AdminRefundsWorkbench() {
+  const { zh, l } = useFinanceText();
   const [state, setState] = useState("all");
   const [q, setQ] = useState("");
   const [searchInput, setSearchInput] = useState("");
@@ -877,11 +939,11 @@ export function AdminRefundsWorkbench() {
     <>
       <div className="page-head row">
         <div>
-          <h1>退款审批与执行工作台</h1>
-          <p className="muted">每笔退款申请必须进入完整详情工作台核对客户、原始订单、报告交付状态、剩余可退余额及职责分离要求后，方可由独立复核人批准或驳回。</p>
+          <h1>{l("退款审批与执行工作台", "Refund approvals and processing")}</h1>
+          <p className="muted">{l("每笔退款申请必须进入完整详情工作台核对客户、原始订单、报告交付状态、剩余可退余额及职责分离要求后，方可由独立复核人批准或驳回。", "Open each request to check the customer, original order, report delivery, refundable balance and separation of duties. Only an independent reviewer can approve or reject a refund.")}</p>
         </div>
         <div className="head-actions">
-          <button type="button" className="button sm" onClick={reload}>刷新队列</button>
+          <button type="button" className="button sm" onClick={reload}>{l("刷新队列", "Refresh queue")}</button>
         </div>
       </div>
 
@@ -890,26 +952,26 @@ export function AdminRefundsWorkbench() {
       {error && <ErrorBlock error={error} />}
 
       {d && (
-        <div className="metric-strip" aria-label="退款审批概览">
+        <div className="metric-strip" aria-label={l("退款审批概览", "Refund summary")}>
           <div className="metric">
-            <span>待独立审批笔数</span>
+            <span>{l("待独立审批笔数", "Awaiting independent approval")}</span>
             <strong>{summary.pending_count ?? 0}</strong>
-            <small>需 super_admin + 近 15 分钟 MFA 确认</small>
+            <small>{l("需 super_admin + 近 15 分钟 MFA 确认", "Requires a super admin with MFA verified in the last 15 minutes")}</small>
           </div>
           <div className="metric">
-            <span>待审申请金额合计</span>
+            <span>{l("待审申请金额合计", "Amount awaiting approval")}</span>
             <strong><Money cents={summary.requested_cents ?? 0} align="left" /></strong>
-            <small>批准后才触发后台原路退款作业</small>
+            <small>{l("批准后才触发后台原路退款作业", "Refunds to the original payment method are queued only after approval")}</small>
           </div>
           <div className="metric">
-            <span>已执行成功退款总额</span>
+            <span>{l("已执行成功退款总额", "Completed refunds")}</span>
             <strong><Money cents={summary.succeeded_cents ?? 0} align="left" /></strong>
-            <small>已原路结算并同步客户账单</small>
+            <small>{l("已原路结算并同步客户账单", "Settled to the original payment method and reflected on the customer statement")}</small>
           </div>
           <div className="metric">
-            <span>驳回 / 执行失败</span>
+            <span>{l("驳回 / 执行失败", "Rejected / failed")}</span>
             <strong>{(counts.rejected ?? 0) + (counts.failed ?? 0)}</strong>
-            <small>驳回 {counts.rejected ?? 0} 笔 · 失败 {counts.failed ?? 0} 笔</small>
+            <small>{zh ? `驳回 ${counts.rejected ?? 0} 笔 · 失败 ${counts.failed ?? 0} 笔` : `Rejected: ${counts.rejected ?? 0} · Failed: ${counts.failed ?? 0}`}</small>
           </div>
         </div>
       )}
@@ -918,12 +980,12 @@ export function AdminRefundsWorkbench() {
         active={state}
         onChange={next => { setState(next); setPage(1); }}
         tabs={[
-          { id: "all", label: "全部退款", count: counts.all },
-          { id: "requested", label: "待独立审批", count: counts.requested },
-          { id: "approved", label: "已批待渠道退款", count: counts.approved },
-          { id: "succeeded", label: "退款已成功", count: counts.succeeded },
-          { id: "rejected", label: "已驳回", count: counts.rejected },
-          { id: "failed", label: "渠道失败", count: counts.failed },
+          { id: "all", label: l("全部退款", "All refunds"), count: counts.all },
+          { id: "requested", label: l("待独立审批", "Awaiting approval"), count: counts.requested },
+          { id: "approved", label: l("已批待渠道退款", "Approved, awaiting provider"), count: counts.approved },
+          { id: "succeeded", label: l("退款已成功", "Refunded"), count: counts.succeeded },
+          { id: "rejected", label: l("已驳回", "Rejected"), count: counts.rejected },
+          { id: "failed", label: l("渠道失败", "Provider failed"), count: counts.failed },
         ]}
       />
 
@@ -936,66 +998,71 @@ export function AdminRefundsWorkbench() {
         }}
       >
         <label>
-          检索退款号 / 订单号 / 客户 / 原因
+          {l("检索退款号 / 订单号 / 客户 / 原因", "Refund, order, customer or reason")}
           <input
             type="search"
             value={searchInput}
             onChange={e => setSearchInput(e.target.value)}
-            placeholder="RFD-... / QW-... / QCW-... / 邮箱 / 退款原因"
+            placeholder={l("RFD-... / QW-... / QCW-... / 邮箱 / 退款原因", "RFD-... / QW-... / QCW-... / email / reason")}
           />
         </label>
         <div className="actions">
-          <button type="submit" className="button primary sm">查询退款</button>
-          <button type="button" className="button sm" onClick={() => { setSearchInput(""); setQ(""); setState("all"); setPage(1); }}>重置</button>
+          <button type="submit" className="button primary sm">{l("查询退款", "Search refunds")}</button>
+          <button type="button" className="button sm" onClick={() => { setSearchInput(""); setQ(""); setState("all"); setPage(1); }}>{l("重置", "Reset")}</button>
         </div>
       </form>
 
-      <Panel title="退款申请及处理列表" subtitle="安全门禁：列表仅展示完整上下文并引导进入决策工作台，禁止未核对订单与余额的盲目快捷审批。">
-        {!d && !error && <p role="status">正在加载退款队列…</p>}
+      <Panel title={l("退款申请及处理列表", "Refund requests and processing")} subtitle={l("安全门禁：列表仅展示完整上下文并引导进入决策工作台，禁止未核对订单与余额的盲目快捷审批。", "Review the order and refundable balance in the request details before making a decision. Refunds cannot be approved from this list.")}>
+        {!d && !error && <p role="status">{l("正在加载退款队列…", "Loading refund requests…")}</p>}
         {d && rows.length === 0 && (
           <EmptyState
             kind={q || state !== "all" ? "filtered" : "empty"}
-            title={q || state !== "all" ? "当前筛选条件下没有退款记录" : "当前没有待处理的退款申请"}
-            description={q || state !== "all" ? "尝试切换为全部状态或清除搜索关键词。" : "需发起退款时，可前往对应订单详情的「报价与账本」区块依据服务阶段发起申请。"}
+            title={q || state !== "all" ? l("当前筛选条件下没有退款记录", "No refunds match these filters") : l("当前没有待处理的退款申请", "No pending refund requests")}
+            description={q || state !== "all" ? l("尝试切换为全部状态或清除搜索关键词。", "Select all statuses or clear your search.") : l("需发起退款时，可前往对应订单详情的「报价与账本」区块依据服务阶段发起申请。", "To request a refund, open the order’s quote and ledger section and check the current service stage.")}
             onAction={() => { setSearchInput(""); setQ(""); setState("all"); setPage(1); }}
-            actionLabel="查看全部退款"
+            actionLabel={l("查看全部退款", "View all refunds")}
           />
         )}
         {d && rows.length > 0 && (
           <Table
-            headers={["退款单号", "客户", "原订单", "原收费 / 实付", "申请退款金额", "当前可退余额", "原因摘要", "审批状态", "渠道执行", "申请人 / 审批人", "申请时间", "决策入口"]}
+            headers={[
+              l("退款单号", "Refund ID"), l("客户", "Customer"), l("原订单", "Original order"), l("原收费 / 实付", "Charge / paid"),
+              l("申请退款金额", "Refund requested"), l("当前可退余额", "Refundable balance"), l("原因摘要", "Reason"),
+              l("审批状态", "Approval status"), l("渠道执行", "Provider status"), l("申请人 / 审批人", "Requester / reviewer"),
+              l("申请时间", "Requested at"), l("决策入口", "Action"),
+            ]}
             rows={rows.map(r => {
               const orders: Row[] = r.linked_orders ?? [];
               return [
                 <div key="id" className="cell-stack">
                   <Link href={`/admin/refunds/${r.id}`}><strong className="code nowrap">{r.display_ref}</strong></Link>
-                  <small>{r.source === "provider_dashboard" ? "渠道后台" : "平台申请"}</small>
+                  <small>{r.source === "provider_dashboard" ? l("渠道后台", "Provider dashboard") : l("平台申请", "Platform request")}</small>
                 </div>,
                 <div key="c" className="cell-stack">
-                  {r.customer_user_id ? <Link className="code nowrap" href={`/admin/customers/${r.customer_user_id}`}>{r.receiving_code ?? "客户档案"}</Link> : "—"}
+                  {r.customer_user_id ? <Link className="code nowrap" href={`/admin/customers/${r.customer_user_id}`}>{r.receiving_code ?? l("客户档案", "Customer profile")}</Link> : "—"}
                   <small>{r.customer_email ?? r.customer_name ?? "—"}</small>
                 </div>,
                 <div key="o" className="cell-stack">
                   {orders.length > 0 ? orders.map(o => <Link key={o.id} className="code nowrap" href={`/admin/orders/${o.public_no}`}>{o.public_no}</Link>) : "—"}
                 </div>,
                 <div key="chg" className="cell-stack">
-                  <span className="nowrap">{PURPOSE_ZH[r.purpose] ?? r.purpose}</span>
-                  <small>实付 <Money cents={r.payment_amount_cents} currency={r.currency} align="left" /></small>
+                  <span className="nowrap">{(zh ? PURPOSE_ZH : PURPOSE_EN)[r.purpose] ?? r.purpose}</span>
+                  <small>{l("实付", "Paid")} <Money cents={r.payment_amount_cents} currency={r.currency} align="left" /></small>
                 </div>,
                 <Money key="amt" cents={r.amount_cents} currency={r.currency} />,
                 <Money key="rem" cents={r.remaining_refundable_cents} currency={r.currency} />,
                 <span key="rsn" title={r.reason}>{r.reason.length > 40 ? `${r.reason.slice(0, 40)}…` : r.reason}</span>,
-                <BizTag key="st" dict={REFUND_STATE_ZH} value={r.state} />,
+                <BizTag key="st" dict={zh ? REFUND_STATE_ZH : REFUND_STATE_EN} value={r.state} />,
                 <span key="ch" className="nowrap">
-                  {r.channel_status === "settled" ? "渠道已退款" : r.channel_status === "queued" ? "待后台下发" : r.channel_status === "failed" ? "渠道执行失败" : r.channel_status === "cancelled" ? "未发送渠道" : "等待审批通过"}
+                  {r.channel_status === "settled" ? l("渠道已退款", "Refunded by provider") : r.channel_status === "queued" ? l("待后台下发", "Queued for submission") : r.channel_status === "failed" ? l("渠道执行失败", "Provider failed") : r.channel_status === "cancelled" ? l("未发送渠道", "Not sent to provider") : l("等待审批通过", "Awaiting approval")}
                 </span>,
                 <div key="actr" className="cell-stack">
-                  <span>申：{r.requested_by_name ?? "—"}</span>
-                  <small>审：{r.approved_by_name ?? (r.state === "requested" ? "待独立复核" : "—")}</small>
+                  <span>{l("申：", "Requested by: ")}{r.requested_by_name ?? "—"}</span>
+                  <small>{l("审：", "Reviewed by: ")}{r.approved_by_name ?? (r.state === "requested" ? l("待独立复核", "Awaiting independent review") : "—")}</small>
                 </div>,
-                <span key="tm" className="nowrap">{stamp(r.created_at, true)}</span>,
+                <span key="tm" className="nowrap">{stamp(r.created_at, zh)}</span>,
                 <Link key="go" className={`button sm nowrap${r.state === "requested" ? " primary" : ""}`} href={`/admin/refunds/${r.id}`}>
-                  {r.state === "requested" ? "核对与审批" : "查看详情"}
+                  {r.state === "requested" ? l("核对与审批", "Review request") : l("查看详情", "View details")}
                 </Link>,
               ];
             })}
@@ -1294,7 +1361,7 @@ export function AdminRefundDetail({ id, demo = false, actor: _actor }: { id: str
 export function AdminFinanceAnalytics({ demo = false, actor }: { demo?: boolean; actor: Row }) {
   const canReviewAiReservations = actor.kind === "staff" && Array.isArray(actor.roles) && (actor.roles.includes("finance") || actor.roles.includes("super_admin"));
   const aiCostLedger = useLoad(canReviewAiReservations ? "/staff/admin/ai/costs" : null);
-  const { locale } = useLocale();
+  const { locale, zh, l } = useFinanceText();
   const hasAnchoredAiReview = Boolean(aiCostLedger.data || aiCostLedger.error);
   const returnFocusApplied = useRef(false);
   useEffect(() => {
@@ -1330,11 +1397,11 @@ export function AdminFinanceAnalytics({ demo = false, actor }: { demo?: boolean;
     <>
       <div className="page-head row">
         <div>
-          <h1>业务财务对账与订单贡献毛利</h1>
-          <p className="muted">严格区分平台服务收入、代收代付运费（Pass-through）、已退款支出及估算检查工时成本（显式标记估算口径）。</p>
+          <h1>{l("业务财务对账与订单贡献毛利", "Reconciliation and order contribution margin")}</h1>
+          <p className="muted">{l("严格区分平台服务收入、代收代付运费（Pass-through）、已退款支出及估算检查工时成本（显式标记估算口径）。", "Service revenue, pass-through shipping, refunds and estimated inspection labor costs are shown separately.")}</p>
         </div>
         <div className="head-actions">
-          <a className="button sm primary" href={`/api/v1/staff/admin/finance/ledger.csv?include_test=${includeTest ? "1" : "0"}&limit=${limit}`}>导出订单账本 CSV</a>
+          <a className="button sm primary" href={`/api/v1/staff/admin/finance/ledger.csv?include_test=${includeTest ? "1" : "0"}&limit=${limit}`}>{l("导出订单账本 CSV", "Export order ledger CSV")}</a>
         </div>
       </div>
 
@@ -1342,8 +1409,8 @@ export function AdminFinanceAnalytics({ demo = false, actor }: { demo?: boolean;
       {canReviewAiReservations && <div id="ai-reservations" role="region" aria-label={locale === "zh-CN" ? "AI 费用预占与核销" : "AI reservation billing"} tabIndex={-1} style={{ scrollMarginTop: 110 }}><AiReservationReview ledger={aiCostLedger} returnTo="/admin/finance" /></div>}
 
       {demo && (
-        <StatusBanner tone="warning" title="口径与演示边界">
-          人工工时成本当前按计件模型 <strong>每小时 $15.00 USD 费率估算</strong>（标记为估算值，并非实际工资发放账单）；代收运费按外部承运商实报代收口径独立列示，不计入平台质检毛收入。
+        <StatusBanner tone="warning" title={l("口径与演示边界", "Demo calculations")}>
+          {l("人工工时成本当前按计件模型", "The per-item model estimates labor at")} <strong>{l("每小时 $15.00 USD 费率估算", "USD 15.00 per hour")}</strong>{l("（标记为估算值，并非实际工资发放账单）；代收运费按外部承运商实报代收口径独立列示，不计入平台质检毛收入。", ". This is not a payroll record. Carrier charges are reported separately and excluded from gross inspection revenue.")}
         </StatusBanner>
       )}
 
@@ -1351,80 +1418,84 @@ export function AdminFinanceAnalytics({ demo = false, actor }: { demo?: boolean;
 
       <div className="admin-toolbar">
         <label>
-          订单 / 客户收件码过滤
-          <input type="search" value={orderSearch} maxLength={80} onChange={e=>{setOrderSearch(e.target.value);setChargePage(1);}} placeholder="订单号或客户收件码" />
+          {l("订单 / 客户收件码过滤", "Filter by order or receiving code")}
+          <input type="search" value={orderSearch} maxLength={80} onChange={e=>{setOrderSearch(e.target.value);setChargePage(1);}} placeholder={l("订单号或客户收件码", "Order number or receiving code")} />
         </label>
         <label>
-          费用类型筛选
+          {l("费用类型筛选", "Charge type")}
           <select value={purposeFilter} onChange={e=>{setPurposeFilter(e.target.value);setChargePage(1);}}>
-            <option value="all">全部收费类型</option>
-            <option value="inspection">质检服务费</option>
-            <option value="dispatch">发运代收运费</option>
-            <option value="storage">延期仓储费</option>
+            <option value="all">{l("全部收费类型", "All charge types")}</option>
+            <option value="inspection">{l("质检服务费", "Inspection fee")}</option>
+            <option value="dispatch">{l("发运代收运费", "Pass-through shipping")}</option>
+            <option value="storage">{l("延期仓储费", "Extended storage")}</option>
           </select>
         </label>
         <label>
-          账本统计样本上限
+          {l("账本统计样本上限", "Order sample limit")}
           <select value={String(limit)} onChange={e => setLimit(Number(e.target.value))}>
-            <option value="30">最近 30 单</option>
-            <option value="50">最近 50 单</option>
-            <option value="100">最近 100 单</option>
-            <option value="200">最近 200 单</option>
+            <option value="30">{l("最近 30 单", "Latest 30 orders")}</option>
+            <option value="50">{l("最近 50 单", "Latest 50 orders")}</option>
+            <option value="100">{l("最近 100 单", "Latest 100 orders")}</option>
+            <option value="200">{l("最近 200 单", "Latest 200 orders")}</option>
           </select>
         </label>
         <div className="actions">
           <label className="check" style={{ margin: 0 }}>
             <input type="checkbox" checked={includeTest} onChange={e=>{setIncludeTest(e.target.checked);setChargePage(1);}} />
-            <span>包含测试交易</span>
+            <span>{l("包含测试交易", "Include test transactions")}</span>
           </label>
-          <button type="button" className="button sm" onClick={() => { recon.reload(); ledger.reload(); }}>刷新</button>
+          <button type="button" className="button sm" onClick={() => { recon.reload(); ledger.reload(); }}>{l("刷新", "Refresh")}</button>
         </div>
       </div>
 
       {summary && (
-        <div className="metric-strip" aria-label="对账财务汇总">
+        <div className="metric-strip" aria-label={l("对账财务汇总", "Reconciliation summary")}>
           <div className="metric">
-            <span>质检服务实收</span>
+            <span>{l("质检服务实收", "Inspection fees received")}</span>
             <strong><Money cents={summary.inspection_paid_cents ?? 0} align="left" /></strong>
-            <small>不含待付及已作废收费</small>
+            <small>{l("不含待付及已作废收费", "Excludes unpaid and voided charges")}</small>
           </div>
           <div className="metric">
-            <span>代收发运运费 (Pass-through)</span>
+            <span>{l("代收发运运费 (Pass-through)", "Pass-through shipping")}</span>
             <strong><Money cents={summary.dispatch_paid_cents ?? 0} align="left" /></strong>
-            <small>待分摊余款 <Money cents={summary.unallocated_dispatch_cents ?? 0} align="left" /></small>
+            <small>{l("待分摊余款", "Unallocated")} <Money cents={summary.unallocated_dispatch_cents ?? 0} align="left" /></small>
           </div>
           <div className="metric">
-            <span>延期仓储服务收入</span>
+            <span>{l("延期仓储服务收入", "Extended storage revenue")}</span>
             <strong><Money cents={summary.storage_paid_cents ?? 0} align="left" /></strong>
-            <small>按实际入账周期核算</small>
+            <small>{l("按实际入账周期核算", "Based on the posting period")}</small>
           </div>
           <div className="metric">
-            <span>全渠道净收款（扣减退款后）</span>
+            <span>{l("全渠道净收款（扣减退款后）", "Net receipts after refunds")}</span>
             <strong><Money cents={summary.net_received_cents ?? 0} align="left" /></strong>
-            <small>总实收 <Money cents={summary.paid_cents ?? 0} align="left" /> · 已退 <Money cents={summary.refunded_cents ?? 0} align="left" /></small>
-            {(summary.pending_refund_cents??0)>0&&<small>已批准待结算 <Money cents={summary.pending_refund_cents} align="left" /></small>}
+            <small>{l("总实收", "Received")} <Money cents={summary.paid_cents ?? 0} align="left" /> {l("· 已退", "· Refunded")} <Money cents={summary.refunded_cents ?? 0} align="left" /></small>
+            {(summary.pending_refund_cents??0)>0&&<small>{l("已批准待结算", "Approved, awaiting settlement")} <Money cents={summary.pending_refund_cents} align="left" /></small>}
           </div>
         </div>
       )}
 
       {ld && (
-        <Panel title={`订单盈利能力与估算工时核算（共 ${ldOrders.length} / ${ld.summary.order_count} 单）`}>
+        <Panel title={zh ? `订单盈利能力与估算工时核算（共 ${ldOrders.length} / ${ld.summary.order_count} 单）` : `Order profitability and estimated labor costs (${ldOrders.length} of ${ld.summary.order_count} orders)`}>
           <div className="metric-strip" style={{ marginBottom: 14 }}>
-            <div className="metric"><span>质检净收入</span><strong><Money cents={ld.summary.net_inspection_cents} align="left" /></strong><small>实收扣减退款</small></div>
-            <div className="metric"><span>估算工时成本（费率模型）</span><strong><Money cents={ld.summary.total_labor_cost_cents} align="left" /></strong><small>总工时 {(ld.summary.total_inspection_seconds / 60).toFixed(1)} 分钟</small></div>
-            <div className="metric"><span>订单估算贡献毛利</span><strong><Money cents={ld.summary.total_contribution_cents} align="left" /></strong>
-              <small>已记录渠道手续费 <Money cents={ld.summary.channel_fee_cents??0} align="left"/></small>
-              {(ld.summary.orders_pending_stripe_settlement??0)>0&&<small>{ld.summary.orders_pending_stripe_settlement} 单待 Stripe 结算</small>}
-              {!ld.summary.recomputable_balanced&&<small>勾稽差异告警</small>}
+            <div className="metric"><span>{l("质检净收入", "Net inspection revenue")}</span><strong><Money cents={ld.summary.net_inspection_cents} align="left" /></strong><small>{l("实收扣减退款", "Receipts less refunds")}</small></div>
+            <div className="metric"><span>{l("估算工时成本（费率模型）", "Estimated labor cost")}</span><strong><Money cents={ld.summary.total_labor_cost_cents} align="left" /></strong><small>{l("总工时", "Total time:")} {(ld.summary.total_inspection_seconds / 60).toFixed(1)} {l("分钟", "minutes")}</small></div>
+            <div className="metric"><span>{l("订单估算贡献毛利", "Estimated order contribution margin")}</span><strong><Money cents={ld.summary.total_contribution_cents} align="left" /></strong>
+              <small>{l("已记录渠道手续费", "Recorded provider fees")} <Money cents={ld.summary.channel_fee_cents??0} align="left"/></small>
+              {(ld.summary.orders_pending_stripe_settlement??0)>0&&<small>{ld.summary.orders_pending_stripe_settlement} {l("单待 Stripe 结算", "orders awaiting Stripe settlement")}</small>}
+              {!ld.summary.recomputable_balanced&&<small>{l("勾稽差异告警", "Reconciliation discrepancy")}</small>}
             </div>
-            <div className="metric"><span>渠道流水对账率</span><strong>{ld.summary.all_channel_reconciled ? "全部齐备" : "存在待补凭据"}</strong><small>{ld.summary.include_test ? "含测试单" : "已隔离测试单"}</small></div>
+            <div className="metric"><span>{l("渠道流水对账率", "Provider reconciliation")}</span><strong>{ld.summary.all_channel_reconciled ? l("全部齐备", "Complete") : l("存在待补凭据", "Missing references")}</strong><small>{ld.summary.include_test ? l("含测试单", "Test orders included") : l("已隔离测试单", "Test orders excluded")}</small></div>
           </div>
 
           <Table
-            headers={["品类", "服务类型", "订单数", "样件数", "实录工时 (分)", "单件平均秒数", "质检净收入", "估算工时成本(估)", "贡献毛利"]}
+            headers={[
+              l("品类", "Category"), l("服务类型", "Service type"), l("订单数", "Orders"), l("样件数", "Samples"),
+              l("实录工时 (分)", "Recorded minutes"), l("单件平均秒数", "Seconds per sample"),
+              l("质检净收入", "Net inspection revenue"), l("估算工时成本(估)", "Est. labor cost"), l("贡献毛利", "Contribution margin"),
+            ]}
             rows={(ld.by_category_service ?? []).map((g: Row) => [
               g.category_slug,
-              SERVICE_CODE_ZH[g.service_code] ?? g.service_code,
+              (zh ? SERVICE_CODE_ZH : SERVICE_CODE_EN)[g.service_code] ?? g.service_code,
               g.order_count,
               g.sample_count,
               (g.inspection_seconds / 60).toFixed(1),
@@ -1433,71 +1504,80 @@ export function AdminFinanceAnalytics({ demo = false, actor }: { demo?: boolean;
               <Money key="lc" cents={g.labor_cost_cents} />,
               <Money key="c" cents={g.contribution_cents} />,
             ])}
-            empty="当前口径下尚无订单盈利数据。"
+            empty={l("当前口径下尚无订单盈利数据。", "No order profitability data for this selection.")}
           />
 
           <details className="card" style={{ marginTop: 14 }} open={ldOrders.length <= 20}>
-            <summary>查看单笔订单收入、退款与估算毛利明细 ({ldOrders.length} 单)</summary>
+            <summary>{l("查看单笔订单收入、退款与估算毛利明细 (", "Order revenue, refunds and estimated margin (")}{ldOrders.length} {l("单)", "orders)")}</summary>
             <Table
-              headers={["订单编号", "客户", "状态", "品类/服务", "件数", "应收报价", "实收质检", "退款", "质检净收", "代收运费", "估算工时(估)", "渠道手续费", "贡献毛利", "渠道对账"]}
+              headers={[
+                l("订单编号", "Order ID"), l("客户", "Customer"), l("状态", "Status"), l("品类/服务", "Category / service"),
+                l("件数", "Units"), l("应收报价", "Quoted amount"), l("实收质检", "Inspection paid"), l("退款", "Refunds"),
+                l("质检净收", "Net inspection"), l("代收运费", "Pass-through shipping"), l("估算工时(估)", "Est. labor cost"),
+                l("渠道手续费", "Provider fees"), l("贡献毛利", "Contribution margin"), l("渠道对账", "Reconciliation"),
+              ]}
               rows={ldOrders.map((o: Row) => [
                 <div key="n" className="cell-stack">
                   <Link className="code nowrap" href={`/admin/orders/${o.public_no}`}>{o.public_no}</Link>
-                  {o.is_test && <Tag tone="gray">测试</Tag>}
+                  {o.is_test && <Tag tone="gray">{l("测试", "Test")}</Tag>}
                 </div>,
                 <span key="c" className="code nowrap">{o.receiving_code ?? "—"}</span>,
-                <BizTag key="st" dict={ORDER_STATE_ZH} value={o.state} />,
-                `${o.category_slug} / ${SERVICE_CODE_ZH[o.service_code] ?? o.service_code}`,
+                <BizTag key="st" dict={zh ? ORDER_STATE_ZH : ORDER_STATE_EN} value={o.state} />,
+                `${o.category_slug} / ${(zh ? SERVICE_CODE_ZH : SERVICE_CODE_EN)[o.service_code] ?? o.service_code}`,
                 o.sample_count,
                 <Money key="rec" cents={o.receivable_cents} />,
                 <Money key="p" cents={o.inspection_paid_cents} />,
                 <Money key="r" cents={o.inspection_refunded_cents} mutedZero />,
                 <Money key="n2" cents={o.net_inspection_cents} />,
                 <Money key="d" cents={o.pass_through_shipping_cents} mutedZero />,
-                <span key="l" className="nowrap"><Money cents={o.labor_cost_cents} align="left" /> <Tag tone="outline">估</Tag></span>,
+                <span key="l" className="nowrap"><Money cents={o.labor_cost_cents} align="left" /> <Tag tone="outline">{l("估", "Est.")}</Tag></span>,
                 <div key="fee" className="cell-stack"><Money cents={o.channel_fee_cents??0} mutedZero/>
-                  {o.stripe_settlement_pending_count>0&&<small>Stripe 待结算</small>}
+                  {o.stripe_settlement_pending_count>0&&<small>{l("Stripe 待结算", "Stripe settlement pending")}</small>}
                 </div>,
                 <Money key="co" cents={o.contribution_cents} />,
-                <Tag key="ch" tone={o.channel_reconciled ? "green" : "red"}>{o.channel_reconciled ? "已齐备" : "待核对"}</Tag>,
+                <Tag key="ch" tone={o.channel_reconciled ? "green" : "red"}>{o.channel_reconciled ? l("已齐备", "Complete") : l("待核对", "Needs review")}</Tag>,
               ])}
             />
           </details>
         </Panel>
       )}
 
-      <Panel title="收费项分摊与收支勾稽明细" subtitle="按订单或收件码筛选明细。上方总额统计当前环境的全部收费项。">
-        {!recon.data&&!recon.error&&<p role="status">正在加载收费明细…</p>}
+      <Panel title={l("收费项分摊与收支勾稽明细", "Charge allocations and reconciliation")} subtitle={l("按订单或收件码筛选明细。上方总额统计当前环境的全部收费项。", "Filter by order or receiving code. The summary above includes all charges in the selected environment.")}>
+        {!recon.data&&!recon.error&&<p role="status">{l("正在加载收费明细…", "Loading charges…")}</p>}
         {recon.data&&<Table
-          headers={["收费编号", "类型", "客户", "原订单 / 分摊订单", "应收金额", "实收", "已退款", "净额", "状态", "关联支付单"]}
+          headers={[
+            l("收费编号", "Charge ID"), l("类型", "Type"), l("客户", "Customer"),
+            l("原订单 / 分摊订单", "Original / allocated order"), l("应收金额", "Amount due"), l("实收", "Received"),
+            l("已退款", "Refunded"), l("净额", "Net"), l("状态", "Status"), l("关联支付单", "Payment"),
+          ]}
           rows={rows.map(r => [
             <CopyId key="id" value={r.charge_item_id} />,
-            PURPOSE_ZH[r.purpose] ?? r.purpose,
+            (zh ? PURPOSE_ZH : PURPOSE_EN)[r.purpose] ?? r.purpose,
             <span key="rc" className="code nowrap">{r.receiving_code ?? "—"}</span>,
             <div key="ord" className="cell-stack">
               {r.order_public_no && <Link className="code nowrap" href={`/admin/orders/${r.order_public_no}`}>{r.order_public_no}</Link>}
               {(r.allocations ?? []).filter((a: Row) => a.public_no !== r.order_public_no).map((a: Row) => (
                 <small key={a.order_id}>
-                  分摊 <Link className="code" href={`/admin/orders/${a.public_no}`}>{a.public_no}</Link> (<Money cents={a.amount_cents} align="left" />)
+                  {l("分摊", "Allocated")} <Link className="code" href={`/admin/orders/${a.public_no}`}>{a.public_no}</Link> (<Money cents={a.amount_cents} align="left" />)
                 </small>
               ))}
-              {!r.order_public_no && !(r.allocations ?? []).length && <span className="muted">待分摊</span>}
+              {!r.order_public_no && !(r.allocations ?? []).length && <span className="muted">{l("待分摊", "Unallocated")}</span>}
             </div>,
             <Money key="a" cents={r.amount_cents} currency={r.currency} />,
             <Money key="p" cents={r.paid_cents} currency={r.currency} />,
             <div key="rf" className="cell-stack"><Money cents={r.refunded_cents} currency={r.currency} mutedZero />
-              {(r.pending_refund_cents??0)>0&&<small>待结算 <Money cents={r.pending_refund_cents} currency={r.currency} align="left" /></small>}
+              {(r.pending_refund_cents??0)>0&&<small>{l("待结算", "Pending settlement")} <Money cents={r.pending_refund_cents} currency={r.currency} align="left" /></small>}
             </div>,
             <Money key="nt" cents={r.net_cents} currency={r.currency} />,
-            <BizTag key="st" dict={PAYMENT_STATE_ZH} value={r.state} />,
+            <BizTag key="st" dict={zh ? PAYMENT_STATE_ZH : PAYMENT_STATE_EN} value={r.state} />,
             r.payment_id ? <Link key="pay" className="button sm nowrap" href={`/admin/payments/${r.payment_id}`}>{r.payment_display_ref}</Link> : "—",
           ])}
-          empty="当前筛选条件下暂无收费分摊记录。"
+          empty={l("当前筛选条件下暂无收费分摊记录。", "No charge allocations match these filters.")}
         />}
-        {(chargePage>1||recon.data?.has_more)&&<nav className="actions" aria-label="收费明细分页">
-          <button type="button" className="button sm" disabled={chargePage===1} onClick={()=>setChargePage(page=>page-1)}>上一页</button>
-          <span>第 {chargePage} 页</span>
-          <button type="button" className="button sm" disabled={!recon.data?.has_more} onClick={()=>setChargePage(page=>page+1)}>下一页</button>
+        {(chargePage>1||recon.data?.has_more)&&<nav className="actions" aria-label={l("收费明细分页", "Charge pagination")}>
+          <button type="button" className="button sm" disabled={chargePage===1} onClick={()=>setChargePage(page=>page-1)}>{l("上一页", "Previous")}</button>
+          <span>{zh ? `第 ${chargePage} 页` : `Page ${chargePage}`}</span>
+          <button type="button" className="button sm" disabled={!recon.data?.has_more} onClick={()=>setChargePage(page=>page+1)}>{l("下一页", "Next")}</button>
         </nav>}
       </Panel>
     </>

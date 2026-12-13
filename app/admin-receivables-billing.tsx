@@ -4,12 +4,38 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Action, Empty, ErrorBlock, Form, Panel, RequestError, Table, Tag, request, useLoad, type Row } from "./ui";
 import { useLocale } from "./locale-context";
 
+type BillingLabels = Record<string, [string, string]>;
+
+const purposes: BillingLabels = {
+  inspection: ["质检", "Inspection"], scope_addition: ["追加范围", "Additional scope"],
+  domestic_freight: ["国内运费", "Domestic freight"], seller_return: ["退商运费", "Seller return freight"],
+  packing_handling: ["打包与作业费", "Packing and handling"], overdue_storage: ["逾期仓储费", "Overdue storage"],
+  reference_sealing: ["确认样封存", "Sample sealing"], reference_renewal: ["确认样续存", "Sample renewal"],
+  customer_reinspection: ["客户申请复检", "Customer-requested reinspection"],
+};
+const billingStates: BillingLabels = {
+  estimated: ["估算", "Estimated"], pending_confirmation: ["待确认", "Pending confirmation"],
+  open: ["待付款", "Awaiting payment"], requires_payment: ["待付款", "Awaiting payment"],
+  processing: ["付款处理中", "Payment processing"], partially_paid: ["部分已付", "Partially paid"],
+  paid: ["已结清", "Settled"], succeeded: ["收款成功", "Payment received"], failed: ["付款失败", "Payment failed"],
+  canceled: ["已取消", "Canceled"], cancelled: ["已取消", "Canceled"], expired: ["已过期", "Expired"],
+  superseded: ["已替代", "Replaced"], refunding: ["退款中", "Refund pending"],
+  partially_refunded: ["部分退款", "Partially refunded"], refunded: ["已退款", "Refunded"],
+  disputed: ["款项争议待核", "Payment disputed"],
+};
+const refundStates: BillingLabels = {
+  requested: ["待独立审批", "Awaiting review"], approved: ["已批待渠道退款", "Approved, awaiting provider"],
+  succeeded: ["退款成功", "Refunded"], failed: ["退款失败", "Refund failed"], rejected: ["已驳回", "Rejected"],
+};
+
 export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPayments }: {
   refreshVersion?: number;
   onRefreshPayments?: () => void;
 }) {
   const { locale } = useLocale();
-  const label = (zh: string, en: string) => locale.startsWith("zh") ? zh : en;
+  const zh = locale.startsWith("zh");
+  const label = (cn: string, en: string) => zh ? cn : en;
+  const display = (names: BillingLabels, key: string) => Object.hasOwn(names, key) ? label(...names[key]) : key;
   const obLoad = useLoad("/staff/billing/obligations");
   const recLoad = useLoad("/staff/billing/reconciliation");
   const rfLoad = useLoad("/staff/billing/refunds");
@@ -60,8 +86,8 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
     <div style={{ marginTop: 18 }}>
       <Panel
         title={label("应收账单与商户对账", "Receivables and merchant reconciliation")}
-        subtitle="按收款商户实例与币种核对毛收入、平台网关手续费、渠道实结、人工录得快递/包材成本、原商户退款、争议冻结与账龄分布。"
-        badge={<button type="button" className="button sm" onClick={refreshReconciliation}>刷新账务</button>}
+        subtitle={label("按收款商户实例与币种核对毛收入、平台网关手续费、渠道实结、人工录得快递/包材成本、原商户退款、争议冻结与账龄分布。", "Review gross receipts, gateway fees, net settlements, carrier and packing costs, refunds, dispute holds and aging by merchant account and currency.")}
+        badge={<button type="button" className="button sm" onClick={refreshReconciliation}>{label("刷新账务", "Refresh billing")}</button>}
       >
         {(obLoad.error || recLoad.error || rfLoad.error) && (
           <ErrorBlock error={obLoad.error ?? recLoad.error ?? rfLoad.error} />
@@ -70,7 +96,7 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
         {notice && <p role="status" className="notice">{notice}</p>}
         {staffPayUrl && (
           <p className="notice">
-            已签发免登录账单链接（仅展示一次）：<code className="code">{staffPayUrl}</code>
+            {label("已签发免登录账单链接（仅展示一次）：", "Payment link issued. No sign-in needed. Shown once: ")}<code className="code">{staffPayUrl}</code>
           </p>
         )}
 
@@ -113,17 +139,22 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
         {recLoad.data && (agingByCur.length > 0 ? agingByCur : [aging]).map((ag, idx) => (
           <div key={String(ag.currency ?? idx)} className="row flexwrap" style={{ gap: 12, marginBottom: 10 }}>
             <Tag tone="gray">{ag.currency ?? "USD"}</Tag>
-            <Tag tone="blue">0–7天待收: {fmtCur(ag.currency, ag.bucket_0_7d_cents)}</Tag>
-            <Tag tone="yellow">8–30天待收: {fmtCur(ag.currency, ag.bucket_8_30d_cents)}</Tag>
-            <Tag tone="yellow">31–60天逾期: {fmtCur(ag.currency, ag.bucket_31_60d_cents)}</Tag>
-            <Tag tone="red">60天+逾期: {fmtCur(ag.currency, ag.bucket_over_60d_cents)}</Tag>
-            <Tag tone="green">已核准零费/豁免: {fmtCur(ag.currency, ag.total_free_authorized_cents)}</Tag>
+            <Tag tone="blue">{label("0–7天待收:", "Outstanding 0–7 days:")} {fmtCur(ag.currency, ag.bucket_0_7d_cents)}</Tag>
+            <Tag tone="yellow">{label("8–30天待收:", "Outstanding 8–30 days:")} {fmtCur(ag.currency, ag.bucket_8_30d_cents)}</Tag>
+            <Tag tone="yellow">{label("31–60天逾期:", "31–60 days overdue:")} {fmtCur(ag.currency, ag.bucket_31_60d_cents)}</Tag>
+            <Tag tone="red">{label("60天+逾期:", "Over 60 days overdue:")} {fmtCur(ag.currency, ag.bucket_over_60d_cents)}</Tag>
+            <Tag tone="green">{label("已核准零费/豁免:", "Approved zero fees / waivers:")} {fmtCur(ag.currency, ag.total_free_authorized_cents)}</Tag>
           </div>
         ))}
 
         {byMerchant.length > 0 && (
           <Table
-            headers={["商户实例", "币种", "毛收入", "网关手续费", "实结净额", "直采快递/包材成本", "原商户已退", "争议冻结"]}
+            headers={[
+              label("商户实例", "Merchant account"), label("币种", "Currency"), label("毛收入", "Gross receipts"),
+              label("网关手续费", "Gateway fees"), label("实结净额", "Net settled"),
+              label("直采快递/包材成本", "Carrier / packing costs"), label("原商户已退", "Original merchant refunds"),
+              label("争议冻结", "Dispute holds"),
+            ]}
             rows={byMerchant.map((m) => [
               <strong key="m" className="code">{m.instance_code} ({m.provider})</strong>,
               <span key="c">{m.currency}</span>,
@@ -172,18 +203,18 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
                     <label>{label("退款依据", "Reason")}<textarea name="reason" minLength={3} maxLength={500} required /></label>
                   </Form>
                 </details>
-              ) : <span key="state">{r.state}</span>,
+              ) : <span key="state">{display(billingStates, r.state)}</span>,
             ])}/>
           </section>
         )}
 
         <div className="card" style={{ padding: 12, marginTop: 14 }}>
-          <strong>补录外部实际承运商/包材成本凭证（禁止将毛收等同现金/净利润）</strong>
+          <strong>{label("补录外部实际承运商/包材成本凭证（禁止将毛收等同现金/净利润）", "Record actual carrier or packing costs. Gross receipts are not cash balances or net profit.")}</strong>
           <div className="row flexwrap" style={{ gap: 8, marginTop: 8 }}>
-            <input value={costChannel} onChange={(e) => setCostChannel(e.target.value)} placeholder="渠道 (cainiao_manual)" />
-            <input value={costRef} onChange={(e) => setCostRef(e.target.value)} placeholder="外部运单/账单号（防重）" />
-            <input value={costCents} onChange={(e) => setCostCents(e.target.value)} placeholder="金额(分 cents)" />
-            <input value={costNote} onChange={(e) => setCostNote(e.target.value)} placeholder="凭证说明" />
+            <input value={costChannel} onChange={(e) => setCostChannel(e.target.value)} placeholder={label("渠道 (cainiao_manual)", "Channel (cainiao_manual)")} />
+            <input value={costRef} onChange={(e) => setCostRef(e.target.value)} placeholder={label("外部运单/账单号（防重）", "Unique tracking or invoice number")} />
+            <input value={costCents} onChange={(e) => setCostCents(e.target.value)} placeholder={label("金额(分 cents)", "Amount (cents)")} />
+            <input value={costNote} onChange={(e) => setCostNote(e.target.value)} placeholder={label("凭证说明", "Evidence notes")} />
             <Action
               primary
               sm
@@ -198,33 +229,36 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
                     cost_cents: Number(costCents),
                     voucher_note: costNote.trim(),
                   });
-                  setNotice("已记录实际外部成本流水。");
+                  setNotice(label("已记录实际外部成本流水。", "External cost recorded."));
                   setCostRef("");
                   reloadAll();
                 } catch (e) {
-                  setErr(e instanceof Error ? e.message : "录入成本失败。");
+                  setErr(e instanceof Error ? e.message : label("录入成本失败。", "Could not record the cost."));
                 }
               }}
             >
-              登记成本
+              {label("登记成本", "Record cost")}
             </Action>
           </div>
         </div>
 
         <div style={{ marginTop: 14 }}>
-          <h4>统一应收义务流水 ({obligations.length})</h4>
+          <h4>{label("统一应收义务流水 (", "Receivable obligations (")}{obligations.length})</h4>
           {obligations.length === 0 ? (
-            <Empty>暂无独立应收义务记录。</Empty>
+            <Empty>{label("暂无独立应收义务记录。", "No separate receivable obligations.")}</Empty>
           ) : (
             <Table
-              headers={["义务编号", "用途", "商户实例", "金额", "已付 / 豁免", "状态"]}
+              headers={[
+                label("义务编号", "Obligation ID"), label("用途", "Purpose"), label("商户实例", "Merchant account"),
+                label("金额", "Amount"), label("已付 / 豁免", "Paid / waived"), label("状态", "Status"),
+              ]}
               rows={obligations.slice(0, 20).map((o) => [
                 <span key="no" className="code">{o.obligation_no}</span>,
-                <span key="p">{o.purpose}{o.rework_zero_fee ? " (平台返工$0)" : ""}</span>,
+                <span key="p">{display(purposes, o.purpose)}{o.rework_zero_fee ? label(" (平台返工$0)", " (platform rework $0)") : ""}</span>,
                 <span key="m" className="code">{o.instance_code ?? "—"}</span>,
                 `${o.currency} ${(Number(o.amount_cents) / 100).toFixed(2)}`,
-                `付 ${(Number(o.paid_cents ?? 0) / 100).toFixed(2)} · 豁 ${(Number(o.waived_cents ?? 0) / 100).toFixed(2)}`,
-                <Tag key="st" tone={o.state === "paid" ? "green" : o.state === "disputed" ? "red" : "yellow"}>{o.state}</Tag>,
+                `${label("付", "Paid")} ${(Number(o.paid_cents ?? 0) / 100).toFixed(2)} · ${label("豁", "Waived")} ${(Number(o.waived_cents ?? 0) / 100).toFixed(2)}`,
+                <Tag key="st" tone={o.state === "paid" ? "green" : o.state === "disputed" ? "red" : "yellow"}>{display(billingStates, o.state)}</Tag>,
               ])}
             />
           )}
@@ -232,14 +266,17 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
 
         {statements.length > 0 && (
           <div style={{ marginTop: 14 }}>
-            <h4>二次合并账单与免登录链接 ({statements.length})</h4>
+            <h4>{label("二次合并账单与免登录链接 (", "Consolidated secondary statements and payment links without sign-in (")}{statements.length})</h4>
             <Table
-              headers={["账单号", "商户", "金额", "状态", "免登录链接操作"]}
+              headers={[
+                label("账单号", "Statement ID"), label("商户", "Merchant"), label("金额", "Amount"), label("状态", "Status"),
+                label("免登录链接操作", "No-sign-in payment link"),
+              ]}
               rows={statements.slice(0, 12).map((st) => [
                 <span key="no" className="code">{st.statement_no}</span>,
                 <span key="m" className="code">{st.instance_code}</span>,
                 fmtCur(st.currency, st.total_cents),
-                <Tag key="s" tone={st.state === "paid" ? "green" : st.state === "open" ? "yellow" : "gray"}>{st.state}</Tag>,
+                <Tag key="s" tone={st.state === "paid" ? "green" : st.state === "open" ? "yellow" : "gray"}>{display(billingStates, st.state)}</Tag>,
                 st.state === "open" ? (
                   <Action
                     key="lnk"
@@ -249,16 +286,16 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
                       try {
                         const res = await request(`/staff/billing/statements/${st.id}/payment-links`, "POST", { purpose: "statement_checkout" });
                         setStaffPayUrl(res.payment_url ?? "");
-                        setNotice(`已为 ${st.statement_no} 生成签名免登录链接 ${res.link?.link_code ?? ""}。`);
+                        setNotice(zh ? `已为 ${st.statement_no} 生成签名免登录链接 ${res.link?.link_code ?? ""}。` : `Signed payment link ${res.link?.link_code ?? ""} issued for ${st.statement_no}. No sign-in required.`);
                       } catch (e) {
-                        setErr(e instanceof Error ? e.message : "生成免登录链接失败。");
+                        setErr(e instanceof Error ? e.message : label("生成免登录链接失败。", "Could not generate the payment link."));
                       }
                     }}
                   >
-                    生成付款链接
+                    {label("生成付款链接", "Create payment link")}
                   </Action>
                 ) : (
-                  <span key="done" className="small muted">{st.state}</span>
+                  <span key="done" className="small muted">{display(billingStates, st.state)}</span>
                 ),
               ])}
             />
@@ -267,17 +304,22 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
 
         {(refunds.length > 0 || disputes.length > 0) && (
           <div style={{ marginTop: 14 }}>
-            <h4>二次账单原商户退款（{refunds.length}）与争议（{disputes.length}）</h4>
+            <h4>{zh
+              ? `二次账单原商户退款（${refunds.length}）与争议（${disputes.length}）`
+              : `Secondary statements: original-merchant refunds (${refunds.length}) and disputes (${disputes.length})`}</h4>
             <Table
-              headers={["账单 / 争议", "原商户", "金额", "状态", "实物交接风险", label("复核 / 实结净额", "Review / settled net")]}
+              headers={[
+                label("账单 / 争议", "Statement / dispute"), label("原商户", "Original merchant"), label("金额", "Amount"),
+                label("状态", "Status"), label("实物交接风险", "Handover risk"), label("复核 / 实结净额", "Review / settled net"),
+              ]}
               rows={[
                 ...refunds.map((r) => [
                   <div key="ref"><strong>{r.statement_no}</strong><br/>{r.customer}
                     <br/><small>{r.source === "provider_dashboard" ? label("渠道发起", "Provider initiated") : r.reason}</small></div>,
                   <span key="m" className="code">{r.instance_code}</span>,
                   `${r.currency} ${(Number(r.amount_cents) / 100).toFixed(2)}`,
-                  <Tag key="st" tone={r.state === "succeeded" ? "green" : r.state === "rejected" ? "red" : "yellow"}>{r.state}</Tag>,
-                  r.requires_manual_risk_review ? "实物已出库：人工风险复核" : r.reconciliation_reason ? "未分配款" : "未标记交接风险",
+                  <Tag key="st" tone={r.state === "succeeded" ? "green" : r.state === "rejected" ? "red" : "yellow"}>{display(refundStates, r.state)}</Tag>,
+                  r.requires_manual_risk_review ? label("实物已出库：人工风险复核", "Already dispatched: manual risk review required") : r.reconciliation_reason ? label("未分配款", "Unapplied payment") : label("未标记交接风险", "No handover risk flagged"),
                   r.state === "requested" && rfLoad.data?.can_approve_refund && !r.is_requester ?
                     <details key={r.id}>
                       <summary>{label("独立复核", "Review")}</summary>
@@ -319,8 +361,8 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
                   <span key="id" className="code">{d.provider_dispute_id}</span>,
                   <span key="m" className="code">{d.instance_code}</span>,
                   `${d.currency} ${(Number(d.amount_cents) / 100).toFixed(2)}`,
-                  <Tag key="st" tone={d.state === "resolved_by_staff" ? "green" : "red"}>{d.state}</Tag>,
-                  d.requires_manual_risk_review ? "实物已出库：人工风险复核" : "在仓冻结",
+                  <Tag key="st" tone={d.state === "resolved_by_staff" ? "green" : "red"}>{d.state === "resolved_by_staff" ? label("已人工核销", "Resolved by staff") : d.state}</Tag>,
+                  d.requires_manual_risk_review ? label("实物已出库：人工风险复核", "Already dispatched: manual risk review required") : label("在仓冻结", "Held in warehouse"),
                   "—",
                 ]),
               ]}

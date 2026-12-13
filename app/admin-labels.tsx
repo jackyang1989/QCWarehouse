@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useLocale } from "./locale-context";
 import { useState, type ReactNode } from "react";
 
 export const ORDER_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "blue" | "red" | "gray" }> = {
@@ -652,6 +653,7 @@ export function CopyId({
   label?: string;
   copyTitle?: string;
 }) {
+  const zh = useLocale().locale === "zh-CN";
   const [copied, setCopied] = useState(false);
   if (!value) return <span className="muted">—</span>;
   const shown = label ?? (short && value.length > 14 ? `${value.slice(0, 8)}…${value.slice(-4)}` : value);
@@ -661,7 +663,7 @@ export function CopyId({
       <button
         type="button"
         className="copy-id-btn"
-        title={copyTitle ?? `复制完整编号：${value}`}
+        title={copyTitle ?? (zh ? `复制完整编号：${value}` : `Copy full ID: ${value}`)}
         onClick={async () => {
           try {
             await navigator.clipboard.writeText(value);
@@ -672,7 +674,7 @@ export function CopyId({
           }
         }}
       >
-        {copied ? "已复制" : "复制"}
+        {copied ? (zh ? "已复制" : "Copied") : (zh ? "复制" : "Copy")}
       </button>
     </span>
   );
@@ -721,11 +723,16 @@ export function EmptyState({
   actionLabel?: string;
   onAction?: () => void;
 }) {
-  const badgeMap = {
+  const badgeMap = useLocale().locale === "zh-CN" ? {
     empty: "当前无待处理记录",
     filtered: "筛选条件无匹配",
     unconfigured: "外部/平台能力待配置",
     forbidden: "权限受限说明",
+  } : {
+    empty: "No pending records",
+    filtered: "No matching results",
+    unconfigured: "Setup required",
+    forbidden: "Access restricted",
   };
   return (
     <div className="admin-empty-box" role="status">
