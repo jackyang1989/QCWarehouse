@@ -1323,6 +1323,48 @@ async function assertFinanceProfitAccess(db: DB, actor: Actor) {
   return eff;
 }
 
+/** Reject an out-of-range input or intermediate total before returning rounded cents. */
+function sumProfitCents(...parts: number[]) {
+  let total = 0;
+  for (const part of parts) {
+    guard(Number.isSafeInteger(part) && Number.isSafeInteger(total + part),
+      "PROFIT_AMOUNT_OUT_OF_RANGE", "Profit amount exceeds safe integer cents.");
+    total += part;
+  }
+  return total;
+}
+
+type AiProfitRow = {
+  currency: string | null; cents: string | null; entries: number; catalog: boolean;
+  source: "reconciled" | "linked_invocation_reconciled" | "estimated" | "other_known" | "unknown_invocation" | "unknown_reservation";
+};
+
+export function aggregateAiProfitCosts(aiRows: readonly AiProfitRow[]) {
+  const aiCostByCurrency: Record<string, number> = {};
+  const aiReconciled: Record<string, number> = {};
+  const aiLinked: Record<string, number> = {};
+  const aiEstimated: Record<string, number> = {};
+  const aiOperating: Record<string, number> = {};
+  const aiDirect: Record<string, number> = {};
+  let aiUnknownInvocations = 0, aiUnknownReservations = 0;
+  for (const row of aiRows) {
+    if (row.source === "unknown_invocation") { aiUnknownInvocations += row.entries; continue; }
+    if (row.source === "unknown_reservation") { aiUnknownReservations += row.entries; continue; }
+    guard(row.currency && row.cents !== null, "AI_COST_UNVERIFIED", "Missing AI cost or currency.");
+    guard(/^[0-9]+$/.test(row.cents), "AI_COST_UNVERIFIED", "Invalid AI cost in cents.");
+    const currency = row.currency, cents = Number(row.cents);
+    const add = (map: Record<string,number>) => { map[currency] = sumProfitCents(map[currency] ?? 0, cents); };
+    add(aiCostByCurrency);
+    add(row.catalog ? aiOperating : aiDirect);
+    if (row.source === "reconciled") add(aiReconciled);
+    if (row.source === "linked_invocation_reconciled") add(aiLinked);
+    if (row.source === "estimated") add(aiEstimated);
+  }
+  const aiUnknownCount = aiUnknownInvocations + aiUnknownReservations;
+  return { aiCostByCurrency, aiReconciled, aiLinked, aiEstimated, aiOperating, aiDirect,
+    aiUnknownInvocations, aiUnknownReservations, aiUnknownCount };
+}
+
 /** Helper converting a currency-keyed cents map into USD cents using explicit fx_cny_per_usd; flags unsupported/missing FX! */
 function convertCurrencyMapToUsd(
   map: Record<string, number>,
@@ -1331,13 +1373,13 @@ function convertCurrencyMapToUsd(
   let usdCents = 0;
   let missingFx = false;
   for (const [rawCur, cents] of Object.entries(map)) {
-    if (!cents) continue;
+    if (cents === 0) continue;
     const cur = rawCur.toUpperCase();
     if (cur === "USD") {
-      usdCents += cents;
+      usdCents = sumProfitCents(usdCents, cents);
     } else if (cur === "CNY") {
       if (fxCnyPerUsd && fxCnyPerUsd > 0) {
-        usdCents += Math.round(cents / fxCnyPerUsd);
+        usdCents = sumProfitCents(usdCents, Math.round(cents / fxCnyPerUsd));
       } else {
         missingFx = true;
       }
@@ -1507,16 +1549,14 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
     )
   ).rows[0]!;
 
-  // `53.12: a catalog reservation and its later receipt are the same
+  // §53.12: a catalog reservation and its later receipt are the same
   // attempt. Anchor it to the original UTC event *before* period filtering.
   // A monthly invoice is evidence, not another expense on its posting date.
-  const aiRows = (await db.query<{
-    currency: string | null; cents: string | null; entries: number; catalog: boolean;
-    source: "reconciled" | "estimated" | "other_known" | "unknown_invocation" | "unknown_reservation";
-  }>(
+  const aiRows = (await db.query<AiProfitRow>(
     `WITH catalog AS (
        SELECT r.id,r.reservation_key,r.created_at,r.status,p.environment,
-              bill.currency,bill.billed_cents
+              r.instance_id,r.model_id,r.rate_version_id,r.purpose_code,
+              j.id AS job_id,j.entity_id,j.cost_center,bill.currency,bill.billed_cents
        FROM ai_budget_reservations r
        JOIN ai_provider_instances p ON p.id=r.instance_id
        JOIN ai_translation_jobs j ON j.id::text=split_part(r.reservation_key,':',2)
@@ -1530,15 +1570,33 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
            AND e.billing_period=d.billing_period AND e.provider_invoice_ref=d.provider_invoice_ref
        ) bill ON bill.reservation_id=r.id AND bill.instance_id=r.instance_id
        WHERE r.reservation_key ~ '^job:[0-9a-f-]{36}:a[1-9][0-9]*:(primary|fallback)$'
-     ), costs AS (
-       SELECT upper(v.currency) AS currency,v.cost_cents AS cents,
-              CASE WHEN v.cost_cents IS NULL OR v.cost_status='unknown_pending' THEN 'unknown_invocation'
-                   WHEN v.cost_status='estimated' THEN 'estimated' ELSE 'other_known' END AS source,
+     ), linked AS (
+       -- Count ALL adjustments before checking their scope. Filtering out
+       -- conflicting rows first would make an ambiguous receipt look unique.
+       SELECT d.invocation_id,
+              CASE WHEN count(*)=1 THEN max(d.billed_cents) FILTER (WHERE
+                d.instance_id=v.instance_id AND upper(d.currency)=upper(v.currency)
+                AND d.currency ~ '^[a-zA-Z]{3}$' AND v.cost_status='reconciled'
+                AND v.instance_id=c.instance_id AND v.environment=c.environment
+                AND v.model_id=c.model_id AND v.rate_version_id IS NOT DISTINCT FROM c.rate_version_id
+                AND v.logical_task_id=c.job_id AND v.attempt_key=c.reservation_key
+                AND v.purpose_code=c.purpose_code AND v.entity_type=$5 AND v.entity_id=c.entity_id
+                AND v.cost_center='operating_expense' AND c.cost_center='operating_expense'
+                AND v.invocation_kind='production_translation' AND NOT v.cache_hit AND v.status<>'budget_blocked'
+              ) END AS billed_cents
+       FROM ai_cost_reconciliation_adjustments d
+       JOIN ai_invocations v ON v.id=d.invocation_id
+       LEFT JOIN catalog c ON c.id=v.reservation_id
+       GROUP BY d.invocation_id
+     ), receipts AS (
+       SELECT upper(v.currency) AS currency,v.cost_cents,v.cost_status,l.billed_cents,
+              (l.invocation_id IS NOT NULL OR v.cost_status='reconciled') AS has_reconciliation,
               (c.id IS NOT NULL OR v.entity_type IS NOT DISTINCT FROM $5 OR j.id IS NOT NULL) AS catalog,
               coalesce(c.created_at,v.created_at) AS event_at
        FROM ai_invocations v
        LEFT JOIN catalog c ON c.id=v.reservation_id
        LEFT JOIN ai_translation_jobs j ON j.id=v.logical_task_id AND j.entity_type=$5
+       LEFT JOIN linked l ON l.invocation_id=v.id
        WHERE c.billed_cents IS NULL
          AND ($1::boolean OR (v.environment='production' AND coalesce(c.environment,'production')='production'))
          AND ($2::uuid IS NULL OR (c.id IS NULL AND v.entity_type IS DISTINCT FROM $5 AND j.id IS NULL AND (
@@ -1546,6 +1604,14 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
            OR (v.entity_type='ticket' AND EXISTS (SELECT 1 FROM tickets tk WHERE tk.id=v.entity_id AND tk.org_id=$2))
            OR EXISTS (SELECT 1 FROM memberships m WHERE m.user_id=v.actor_user_id AND m.org_id=$2)
          )))
+     ), costs AS (
+       SELECT currency,CASE WHEN catalog AND has_reconciliation THEN billed_cents ELSE cost_cents END AS cents,
+              CASE WHEN catalog AND has_reconciliation THEN
+                     CASE WHEN billed_cents IS NULL THEN 'unknown_invocation' ELSE 'linked_invocation_reconciled' END
+                   WHEN cost_cents IS NULL OR cost_status='unknown_pending' THEN 'unknown_invocation'
+                   WHEN cost_status='estimated' THEN 'estimated' ELSE 'other_known' END AS source,
+              catalog,event_at
+       FROM receipts
        UNION ALL
        SELECT c.currency,c.billed_cents,
               CASE WHEN c.billed_cents IS NULL THEN 'unknown_reservation' ELSE 'reconciled' END,
@@ -1560,24 +1626,8 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
      GROUP BY currency,source,catalog`,
     [q.include_test, q.org_id ?? null, fromTs, toTs, categoryLabelEntity],
   )).rows;
-  const aiCostByCurrency: Record<string, number> = {};
-  const aiReconciled: Record<string, number> = {};
-  const aiEstimated: Record<string, number> = {};
-  const aiOperating: Record<string, number> = {};
-  const aiDirect: Record<string, number> = {};
-  let aiUnknownInvocations = 0, aiUnknownReservations = 0;
-  for (const row of aiRows) {
-    if (row.source === "unknown_invocation") { aiUnknownInvocations += row.entries; continue; }
-    if (row.source === "unknown_reservation") { aiUnknownReservations += row.entries; continue; }
-    guard(row.currency && row.cents !== null, "AI_COST_UNVERIFIED", "Missing AI cost or currency.");
-    const currency = row.currency, cents = Number(row.cents);
-    const add = (map: Record<string,number>) => { map[currency] = (map[currency] ?? 0) + cents; };
-    add(aiCostByCurrency);
-    add(row.catalog ? aiOperating : aiDirect);
-    if (row.source === "reconciled") add(aiReconciled);
-    if (row.source === "estimated") add(aiEstimated);
-  }
-  const aiUnknownCount = aiUnknownInvocations + aiUnknownReservations;
+  const { aiCostByCurrency, aiReconciled, aiLinked, aiEstimated, aiOperating, aiDirect,
+    aiUnknownInvocations, aiUnknownReservations, aiUnknownCount } = aggregateAiProfitCosts(aiRows);
 
   // 7. Notification Channel Cost Ledger (scopes org_id via recipient_user_id -> memberships!)
   const notifRows = (
@@ -1710,19 +1760,14 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
   let consolidatedContributionUsdCents: number | null = null;
   let consolidatedOperatingProfitUsdCents: number | null = null;
   if (!hasUnknownCosts && !hasUnassignedCash) {
-    const directVarUsd =
-      feeConv.usdCents +
-      (shipConv.usdCents ?? 0) +
-      (packConv.usdCents ?? 0) +
-      (laborConv.usdCents ?? 0) +
-      aiConv.usdCents +
-      notifActConv.usdCents +
-      notifEstConv.usdCents +
-      (storageConv.usdCents ?? 0);
-    consolidatedContributionUsdCents = netConv.usdCents - directVarUsd;
+    const directVarUsd = sumProfitCents(
+      feeConv.usdCents, shipConv.usdCents ?? 0, packConv.usdCents ?? 0, laborConv.usdCents ?? 0,
+      aiConv.usdCents, notifActConv.usdCents, notifEstConv.usdCents, storageConv.usdCents ?? 0,
+    );
+    consolidatedContributionUsdCents = sumProfitCents(netConv.usdCents, -directVarUsd);
     consolidatedOperatingProfitUsdCents =
       fixedConv.usdCents !== null
-        ? consolidatedContributionUsdCents - fixedConv.usdCents - aiOperatingConv.usdCents
+        ? sumProfitCents(consolidatedContributionUsdCents, -fixedConv.usdCents, -aiOperatingConv.usdCents)
         : null;
   }
 
@@ -1786,6 +1831,7 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
         // Subsets of known_by_currency, not additional charges.
         known_by_currency: aiCostByCurrency,
         reconciled_by_currency: aiReconciled,
+        linked_invocation_reconciled_by_currency: aiLinked,
         estimated_by_currency: aiEstimated,
         operating_expense_by_currency: aiOperating,
         unknown_invocation_count: aiUnknownInvocations,

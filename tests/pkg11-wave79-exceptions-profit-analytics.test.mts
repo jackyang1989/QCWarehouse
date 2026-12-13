@@ -517,15 +517,15 @@ test("T79-7: catalog AI holds, verified lines and late receipts share one UTC pe
     return ()=>financeStaff.client.fetch(billing+"/reconcile",{...target,evidence_id:checked.body.evidence_id},"POST",201);
   }
   async function late(h:CatalogHold,cents:number|null) {
-    await pool.query(
+    return (await pool.query(
       `insert into ai_invocations(attempt_key,logical_task_id,reservation_id,instance_id,model_id,rate_version_id,
         purpose_code,invocation_kind,environment,actor_user_id,entity_type,entity_id,cost_center,status,
         usage_source,cost_cents,cost_status,currency,created_at)
        values($1,$2,$3,$4,$5,$6,$7,'production_translation',$8,$9,'category_label_draft',$10,'operating_expense',
-        $11,$12,$13,$14,'USD','2026-01-01T00:00:00Z')`,
+        $11,$12,$13,$14,'USD','2026-01-01T00:00:00Z') returning id`,
       [h.key,h.job,h.hold,h.instance,h.model,h.rate,purpose,h.environment,superAdmin.id,h.entity,
        cents===null?"timeout_unknown":"succeeded",cents===null?"unknown":"provider_reported",cents,
-       cents===null?"unknown_pending":"estimated"]);
+       cents===null?"unknown_pending":"estimated"])).rows[0].id as string;
   }
   const legacyEstimate = (currency:string,cents:number,at:string) => pool.query(
     `insert into ai_invocations(attempt_key,instance_id,model_id,purpose_code,invocation_kind,environment,cost_center,
@@ -559,7 +559,7 @@ test("T79-7: catalog AI holds, verified lines and late receipts share one UTC pe
     assert.deepEqual(costs(settled).estimated_by_currency,{});
     assert.equal(settled.profitability.contribution_margin_usd_cents,base.profitability.contribution_margin_usd_cents);
     assert.equal(settled.profitability.operating_profit_usd_cents,base.profitability.operating_profit_usd_cents-17);
-    await late(h,4);
+    const strictReceipt=await late(h,4);
     assert.deepEqual(costs(await report()),costs(settled),"a later estimate cannot duplicate a confirmed line");
     assert.deepEqual(costs(await report("",nextDay)).known_by_currency,{});
     assert.deepEqual(costs(await report(org)),costs(scoped));
@@ -589,7 +589,7 @@ test("T79-7: catalog AI holds, verified lines and late receipts share one UTC pe
     assert.equal(missingFx.profitability.operating_profit_usd_cents,null);
 
     const unknown=await recover(prod);
-    await late(unknown,null);
+    const pendingReceipt=await late(unknown,null);
     const awaiting=await report();
     assert.equal(costs(awaiting).unknown_reservation_count,0);
     assert.equal(costs(awaiting).unknown_invocation_count,1);
@@ -600,9 +600,79 @@ test("T79-7: catalog AI holds, verified lines and late receipts share one UTC pe
     for (const user of [customerUser,reviewerStaff,supportStaff]) {
       await user.client.fetch(endpoint+range,undefined,"GET",403);
     }
+
+    // The invocation-based finance route is distinct from a two-person
+    // verified statement line. Its DTO keeps the original estimate intact.
+    const invoice = (invocation_id:string,billed_cents:number,currency="USD") =>
+      financeStaff.client.fetch(billing+"/reconcile",{
+        invocation_id,instance_id:prod.instance,billing_period:"2026-01",billed_cents,currency,
+      },"POST",201);
+    await invoice(pendingReceipt,11);
+    const receipt=await late(await recover(prod),3);
+    const beforeInvoice=await report();
+    assert.deepEqual(costs(beforeInvoice).known_by_currency,{USD:31,CNY:720});
+    assert.deepEqual(costs(beforeInvoice).estimated_by_currency,{USD:3,CNY:720});
+    assert.equal(costs(beforeInvoice).unknown_invocation_count,0);
+    await invoice(receipt,17);
+    assert.equal((await pool.query("select cost_cents from ai_invocations where id=$1",[receipt])).rows[0].cost_cents,3);
+    const corrected=await report();
+    assert.deepEqual(costs(corrected).known_by_currency,{USD:45,CNY:720});
+    assert.deepEqual(costs(corrected).operating_expense_by_currency,{USD:45});
+    assert.deepEqual(costs(corrected).reconciled_by_currency,{USD:17});
+    assert.deepEqual(costs(corrected).linked_invocation_reconciled_by_currency,{USD:28});
+    assert.deepEqual(costs(corrected).estimated_by_currency,{CNY:720});
+    assert.equal(corrected.profitability.operating_profit_usd_cents,priced.profitability.operating_profit_usd_cents-28);
+    assert.equal(corrected.profitability.contribution_margin_usd_cents,priced.profitability.contribution_margin_usd_cents);
+    assert.deepEqual(costs(await report("",nextDay)),costs(missingFx),"billed month cannot move the attempt");
+    assert.deepEqual(costs(await report(org)),costs(scoped));
+
+    // Historical anomalies not writable through the guarded route today.
+    // A duplicate, a mismatched instance or currency, or an unproven
+    // attempt cannot be repaired by guessing which amount is authoritative.
+    async function oldLine(id:string,instance=prod.instance) {
+      await pool.query(
+        `insert into ai_cost_reconciliation_adjustments(invocation_id,instance_id,billing_period,billed_cents,currency,recorded_by)
+         values($1,$2,'2026-01',9,'USD',$3)`,[id,instance,financeStaff.id]);
+    }
+    // Some historical reconciled rows retained NULL instead of an estimate.
+    await pool.query("update ai_invocations set cost_cents=null where id=$1 and cost_status='reconciled'",[pendingReceipt]);
+    assert.deepEqual(costs(await report()),costs(corrected),"absence of an estimate cannot erase a linked bill");
+    await oldLine(strictReceipt);
+    assert.deepEqual(costs(await report()),costs(corrected),"strict reservation evidence takes precedence");
+    await oldLine(receipt);
+    const ambiguous=await report();
+    assert.deepEqual(costs(ambiguous).known_by_currency,{USD:28,CNY:720});
+    assert.deepEqual(costs(ambiguous).linked_invocation_reconciled_by_currency,{USD:11});
+    assert.equal(costs(ambiguous).unknown_invocation_count,1);
+    assert.equal(ambiguous.profitability.operating_profit_usd_cents,null);
+    await invoice(await late(await recover(prod),3),99,"CNY");
+    const wrongInstance=await late(await recover(prod),5);
+    await oldLine(wrongInstance,sandbox.instance);
+    await pool.query("update ai_invocations set cost_status='reconciled' where id=$1",[wrongInstance]);
+    const mismatched=await recover(prod);
+    await invoice(await late({...mismatched,entity:randomUUID()},6),21);
+    const unproven=await report();
+    assert.deepEqual(costs(unproven).known_by_currency,costs(ambiguous).known_by_currency);
+    assert.deepEqual(costs(unproven).estimated_by_currency,{CNY:720});
+    assert.equal(costs(unproven).unknown_invocation_count,4);
+    assert.equal(costs(unproven).unknown_reservation_count,0);
+    assert.equal(unproven.profitability.operating_profit_usd_cents,null);
+    assert.deepEqual(costs(await report(org)),costs(scoped));
   } finally {
     await pool.query("update cost_models set status='retired' where code='w79_utc_ai'");
   }
+});
+
+test("T79-8: reject unsafe AI aggregate inputs and cross-source currency sums without rounding", async () => {
+  const { aggregateAiProfitCosts } = await import("../packages/core/exception-profit-center");
+  const max=Number.MAX_SAFE_INTEGER;
+  const actual={currency:"USD",catalog:true,entries:1,cents:String(max),source:"reconciled" as const};
+  const linked={...actual,cents:"1",source:"linked_invocation_reconciled" as const};
+  assert.equal(aggregateAiProfitCosts([{...actual,cents:String(max-1)},linked]).aiOperating.USD,max);
+  for (const rows of [[{...actual,cents:"9007199254740993"}],[actual,linked]]) {
+    assert.throws(()=>aggregateAiProfitCosts(rows),{code:"PROFIT_AMOUNT_OUT_OF_RANGE"});
+  }
+  assert.throws(()=>aggregateAiProfitCosts([{...actual,cents:"1.5"}]),{code:"AI_COST_UNVERIFIED"});
 });
 
 test("T79-3: multi-currency profit analytics, test-order exclusion (T56), honest unknown costs, and CSV formula neutralization", async () => {
