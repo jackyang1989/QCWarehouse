@@ -1168,6 +1168,36 @@ export async function cancelOrExpireSecondaryStatement(
   return updated;
 }
 
+// Shared by checkout authorization and the strictly read-only public summary.
+export async function hasUnresolvedSecondaryCheckout(db: DB, orgId: string, statementId: string) {
+  // A local deadline or canceled statement is not a provider rejection. Do
+  // not replace an uncertain charge on this obligation, including re-packing
+  // that issues a fresh version of the same outbound freight/handling bill.
+  const unknown = await db.query(`
+    SELECT 1 FROM billing_payment_intents p
+    LEFT JOIN (${legacySecondaryReviewSql}) old ON old.id=p.id
+    WHERE p.org_id=$2 AND p.provider='stripe' AND (
+      old.id IS NOT NULL OR
+      (p.provider_ref IS NULL AND p.provider_data ? 'checkout_submitted_at'
+        AND NOT (p.statement_id=$1 AND p.state='requires_payment' AND p.checkout_expires_at>clock_timestamp()))
+      OR (p.provider_data ? 'stripe_amount_review' AND NOT EXISTS (
+        SELECT 1 FROM billing_payment_intents cash WHERE cash.discrepant_checkout_id=p.id
+          AND cash.state='refunded' AND cash.amount_cents=(SELECT sum(r.amount_cents) FROM billing_refunds r
+            WHERE r.payment_intent_id=cash.id AND r.state='succeeded' AND r.currency=cash.currency
+              AND r.merchant_instance_id=cash.merchant_instance_id AND r.provider_ref IS NOT NULL)
+      )))
+      AND (p.statement_id=$1 OR EXISTS (
+        SELECT 1 FROM billing_statement_items prev
+        JOIN receivable_obligations o ON o.id=prev.obligation_id
+        JOIN billing_statement_items cur ON cur.statement_id=$1 AND cur.is_active
+        JOIN receivable_obligations n ON n.id=cur.obligation_id
+        WHERE prev.statement_id=p.statement_id AND (n.id=o.id OR
+          (o.dispatch_batch_id=n.dispatch_batch_id AND o.source_ref_type=n.source_ref_type
+            AND n.source_ref_type IN ('dispatch_pack_freight','dispatch_pack_material_handling')))
+      )) LIMIT 1`,[statementId,orgId]);
+  return Boolean(unknown.rowCount);
+}
+
 export async function initiateSecondaryStatementCheckout(
   db: DB,
   actor: Actor,
@@ -1276,32 +1306,8 @@ export async function initiateSecondaryStatementCheckout(
     `UPDATE billing_payment_intents SET state='canceled', checkout_stop_reason='session_deadline', updated_at=now()
      WHERE statement_id=$1 AND provider='stripe' AND state='requires_payment'
        AND checkout_expires_at <= clock_timestamp()`, [st.id]);
-  // A local deadline or canceled statement is not a provider rejection. Do
-  // not replace an uncertain charge on this obligation, including re-packing
-  // that issues a fresh version of the same outbound freight/handling bill.
-  const unknown = await db.query(`
-    SELECT 1 FROM billing_payment_intents p
-    LEFT JOIN (${legacySecondaryReviewSql}) old ON old.id=p.id
-    WHERE p.org_id=$2 AND p.provider='stripe' AND (
-      old.id IS NOT NULL OR
-      (p.provider_ref IS NULL AND p.provider_data ? 'checkout_submitted_at'
-        AND NOT (p.statement_id=$1 AND p.state='requires_payment' AND p.checkout_expires_at>clock_timestamp()))
-      OR (p.provider_data ? 'stripe_amount_review' AND NOT EXISTS (
-        SELECT 1 FROM billing_payment_intents cash WHERE cash.discrepant_checkout_id=p.id
-          AND cash.state='refunded' AND cash.amount_cents=(SELECT sum(r.amount_cents) FROM billing_refunds r
-            WHERE r.payment_intent_id=cash.id AND r.state='succeeded' AND r.currency=cash.currency
-              AND r.merchant_instance_id=cash.merchant_instance_id AND r.provider_ref IS NOT NULL)
-      )))
-      AND (p.statement_id=$1 OR EXISTS (
-        SELECT 1 FROM billing_statement_items prev
-        JOIN receivable_obligations o ON o.id=prev.obligation_id
-        JOIN billing_statement_items cur ON cur.statement_id=$1 AND cur.is_active
-        JOIN receivable_obligations n ON n.id=cur.obligation_id
-        WHERE prev.statement_id=p.statement_id AND (n.id=o.id OR
-          (o.dispatch_batch_id=n.dispatch_batch_id AND o.source_ref_type=n.source_ref_type
-            AND n.source_ref_type IN ('dispatch_pack_freight','dispatch_pack_material_handling')))
-      )) LIMIT 1`,[st.id,orgId]);
-  guard(!unknown.rowCount,"CHECKOUT_UNAVAILABLE","Confirm the previous checkout with the original merchant before paying.",409);
+  guard(!await hasUnresolvedSecondaryCheckout(db,orgId,st.id),
+    "CHECKOUT_UNAVAILABLE","Confirm the previous checkout with the original merchant before paying.",409);
   let existingOpen: Record<string,unknown> | undefined = (
     await db.query<Record<string, unknown>>(
       `SELECT * FROM billing_payment_intents WHERE statement_id = $1 AND state IN ('requires_payment', 'processing') LIMIT 1 FOR UPDATE`,

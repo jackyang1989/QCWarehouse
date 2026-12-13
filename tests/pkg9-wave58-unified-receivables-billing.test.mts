@@ -2123,6 +2123,38 @@ test("T58-24: a packed shipment cannot open or issue a separate PayPal freight i
 async function discrepancyLegs(id:string) {
   return (await pool.query(`SELECT * FROM billing_payment_intents WHERE discrepant_checkout_id=$1`,[id])).rows;
 }
+async function signedSummary(statementId:string) {
+  const issued=(await custA.client.fetch(`/me/billing/statements/${statementId}/payment-links`,
+    {purpose:"statement_checkout"},"POST",201)).body;
+  const token=String(issued.payment_url).split("/pay/")[1]!;
+  assert.match(token,/^[A-Za-z0-9_-]{43}$/);
+  const path=`/public/pay/${token}`;
+  const visitor=new Client(); // no authentication or account cookies
+  return {
+    read:async (status:string,refunded=0)=>{
+      const before=await statementIntents(statementId);
+      const counts=[stripeCallLog.length,mockSessions.size,issuedRefunds.size];
+      const view=(await visitor.fetch(path)).body;
+      assert.equal(view.status,status);
+      assert.equal(view.processing_payment,status==="payment_review");
+      assert.deepEqual(view.available_providers,status==="payable"?["stripe"]:[]);
+      assert.deepEqual([view.statement.currency,view.statement.refunded_cents],["USD",refunded]);
+      assert.deepEqual(await statementIntents(statementId),before);
+      assert.deepEqual([stripeCallLog.length,mockSessions.size,issuedRefunds.size],counts);
+      const serialized=JSON.stringify(view);
+      for(const hidden of [merchantBId,leBId,custA.orgId,custA.email,ACCT_B,token,statementId,"stripe-w58-b",
+        "provider_data","payment_intent","evt_","cs_test_","pi_w58_","ch_pi_",'"CNY"',"stripe_amount_review"])
+        assert(!serialized.includes(hidden),"Only the scoped statement summary is public");
+    },
+    denied:async()=>{
+      const count=mockSessions.size;
+      const result=await visitor.fetch(path+"/checkout",requestStripe,"POST",409);
+      assert.equal(result.body.error.code,"CHECKOUT_UNAVAILABLE");
+      assert(!result.body.checkout_url);assert.equal(mockSessions.size,count);
+    },
+  };
+}
+
 async function expectBlockedDiscrepancy(item:Awaited<ReturnType<typeof openBillingCheckout>>) {
   const before=mockSessions.size;
   const blocked=await custA.client.fetch(item.checkoutPath,requestStripe,"POST",409);
@@ -2134,6 +2166,7 @@ async function expectBlockedDiscrepancy(item:Awaited<ReturnType<typeof openBilli
 test("T58-25 QC-AUD-003: signed discrepancy is merchant-proved cash once, not service; exact SoD refund frees a new checkout",async()=>{
   const { importStripeSettlement }=await import("../packages/core/stripe-settlements");
   const item=await openBillingCheckout(751);
+  const sameCurrencyLink=await signedSummary(item.statement.id);
   const event=mockDiscrepancy(item,711,"usd");
   const results=await Promise.all([1,2].map(()=>sendSignedWebhook(event,WHSEC_B)));
   for (const r of results) assert.equal(r.status,409,JSON.stringify(r.body));
@@ -2216,16 +2249,20 @@ test("T58-25 QC-AUD-003: signed discrepancy is merchant-proved cash once, not se
   assert.deepEqual(movements.map(x=>[x.movement_cents,x.currency,x.fee_cents,x.net_cents,x.movement_at.valueOf()]),
     [[711,"USD",17,694,event.created*1000],[-711,"USD",-2,-709,refund.succeeded_at.valueOf()]]);
   await checkUnpaid();
+  // USD 711 returned was surplus cash, never a refund of this USD 751 statement.
+  await sameCurrencyLink.read("payable");
   const replacement=(await custA.client.fetch(item.checkoutPath,requestStripe)).body;
   assert(replacement.checkout_url && replacement.intent.id!==item.intent.id && replacement.intent.provider_ref!==item.session.id);
 });
 
 test("T58-26 QC-AUD-003: missing proof holds, original merchant recovers actual currency; conflicting and unsupported units never auto-post",async()=>{
   const item=await openBillingCheckout(761);
+  const link=await signedSummary(item.statement.id);
   const evt=mockDiscrepancy(item,815,"cny");
   const proof=discrepancyProofs.get(item.session.payment_intent)!;
   assert.equal((await sendSignedWebhook({...evt,id:"evt_foreign_"+randomUUID(),account:ACCT_A},WHSEC_A)).status,409);
   assert(!(await statementIntents(item.statement.id))[0].provider_data.stripe_amount_review);
+  await link.read("payable");
   proof.captured=false;
   assert.equal((await sendSignedWebhook(evt,WHSEC_B)).status,409);
   assert.equal((await discrepancyLegs(item.intent.id)).length,0);
@@ -2234,6 +2271,7 @@ test("T58-26 QC-AUD-003: missing proof holds, original merchant recovers actual 
     const account=(await financeStaff.client.fetch("/staff/billing/refunds")).body;
     return account.pending.find((r:{statement_no:string})=>r.statement_no===statement);
   };
+  await link.read("payment_review"); await link.denied();
   const missing=await pending(item.statement.statement_no);
   assert.equal(missing.reason,"stripe_amount_review");assert.equal(missing.received_minor,null);
   proof.captured=true;
@@ -2267,12 +2305,25 @@ test("T58-26 QC-AUD-003: missing proof holds, original merchant recovers actual 
   await drainBillingWorkers();
   assert.equal((await discrepancyLegs(item.intent.id))[0].state,"partially_refunded");
   await expectBlockedDiscrepancy(item);
+  await link.read("payment_review");
   await act(second.body.refund.id);
   await drainBillingWorkers();
   assert.deepEqual((await pool.query(`SELECT movement_cents,currency FROM payment_cash_movements
     WHERE secondary AND id=$1 ORDER BY movement_cents DESC`,[cash[0].id])).rows,
     [{movement_cents:815,currency:"CNY"},{movement_cents:-385,currency:"CNY"},{movement_cents:-430,currency:"CNY"}]);
   assert.equal((await discrepancyLegs(item.intent.id))[0].state,"refunded");
+  // Both CNY refunds were for unallocated cash: neither is a USD statement refund.
+  await link.read("payable");
+  const winner=(await custA.client.fetch(item.checkoutPath,requestStripe)).body.intent;
+  assert.equal((await sendSignedWebhook(providerPaymentEvent(winner.provider_ref),WHSEC_B)).status,200);
+  await link.read("paid");
+  const applied=await financeStaff.client.fetch(`/staff/billing/intents/${winner.id}/refunds`,
+    {amount_cents:115,reason:"Partial refund of the applied USD obligation"},"POST",201);
+  await superAdmin.client.fetch(`/staff/billing/refunds/${applied.body.refund.id}/decision`,
+    {decision:"approve",revision:1,reason:"Verify USD allocation against the winning original receipt"});
+  await link.read("paid");
+  await drainBillingWorkers();
+  await link.read("paid",115);
   for(const [actual,unit] of [[812,"jpy"],[771,"usd"]] as const) {
     const review=await openBillingCheckout(771);
     const evidence=mockDiscrepancy(review,actual,unit);
@@ -2338,11 +2389,13 @@ test("T58-28 QC-AUD-003: only a proved pre-114 processed paid mismatch blocks re
     return ticket;
   };
   const affected=await openBillingCheckout(872);
+  const oldLink=await signedSummary(affected.statement.id);
   const evt=mockDiscrepancy(affected,843);
   const number=await historical(affected,evt);
   const unchanged=await statementIntents(affected.statement.id);
   assert.equal(unchanged[0].provider_data.checkout_url,affected.session.url);
   await expectBlockedDiscrepancy(affected);
+  await oldLink.read("payment_review"); await oldLink.denied();
   const review=async()=> (await financeStaff.client.fetch("/staff/billing/refunds")).body.pending
     .filter((p:{statement_no:string})=>p.statement_no===affected.statement.statement_no);
   const prior=await review();
@@ -2360,8 +2413,11 @@ test("T58-28 QC-AUD-003: only a proved pre-114 processed paid mismatch blocks re
     e.data.object.amount_total=885;
     await historical(other,e,kind);
   }
+  const unrelatedLink=await signedSummary(other.statement.id);
+  await unrelatedLink.read("payable");
   assert.equal((await custA.client.fetch(other.checkoutPath,requestStripe)).body.checkout_url,other.session.url);
   assert.equal((await sendBillingCash(other,Math.floor(Date.now()/1000))).status,200);
+  await unrelatedLink.read("paid");
   // Even a late historical anomaly cannot undo a settled winner.
   const late=providerPaymentEvent(other.session.id);
   late.data.object.amount_total=888;
@@ -2373,7 +2429,10 @@ test("T58-28 QC-AUD-003: only a proved pre-114 processed paid mismatch blocks re
   await financeStaff.client.fetch(`/staff/billing/statements/${affected.statement.id}/cancel`,
     {reason:"Submit revised statement; do not re-charge unresolved funds"});
   await drainBillingWorkers();
+  await oldLink.read("revoked");
   const replacement=await prepareBillingCheckout(872,affected.obligation);
+  const newLink=await signedSummary(replacement.statement.id);
+  await newLink.read("payment_review"); await newLink.denied();
   await expectBlockedDiscrepancy({...affected,...replacement});
   assert.equal((await statementIntents(replacement.statement.id)).length,0);
   assert.equal((await review()).length,1);
@@ -2399,6 +2458,7 @@ test("T58-28 QC-AUD-003: only a proved pre-114 processed paid mismatch blocks re
   await expectBlockedDiscrepancy({...affected,...replacement});
   await drainBillingWorkers();
   assert.equal((await discrepancyLegs(affected.intent.id))[0].state,"refunded");
+  await newLink.read("payable");
   const fresh=(await custA.client.fetch(replacement.checkoutPath,requestStripe)).body;
   assert(fresh.checkout_url && fresh.checkout_url!==affected.session.url);
   assert.equal((await pool.query("SELECT paid_cents FROM receivable_obligations WHERE id=$1",

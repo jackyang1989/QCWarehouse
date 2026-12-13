@@ -7,7 +7,7 @@ import { emitCommunicationEvent } from "./communications";
 import { stripeSettingsFromDb } from "./integrations";
 import { requireStaffPermission } from "./rbac-admin";
 import { canonicalJson } from "./report-facts";
-import { initiateSecondaryStatementCheckout, invalidatePaymentLinksAndRemindersForStatement } from "./unified-receivables";
+import { hasUnresolvedSecondaryCheckout, initiateSecondaryStatementCheckout, invalidatePaymentLinksAndRemindersForStatement } from "./unified-receivables";
 
 export const PAYMENT_LINK_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,128}$/;
 
@@ -605,35 +605,49 @@ export async function getPublicPaymentLinkSummary(
 
   const globalStripe = await stripeSettingsFromDb(db);
 
-  const processingIntent = (
-    await db.query(
-      `SELECT 1 FROM billing_payment_intents WHERE statement_id = $1 AND state = 'processing' LIMIT 1`,
-      [ctx.stmt.id],
-    )
-  ).rowCount;
+  // Do not replace an expired, revoked or already settled link's public state
+  // with a review from a related statement. No provider or hold details escape.
+  const reviewing = ctx.effectiveStatus === "payable" && (
+    Boolean((await db.query(
+      `SELECT 1 FROM billing_payment_intents WHERE statement_id=$1 AND org_id=$2 AND state='processing' LIMIT 1`,
+      [ctx.stmt.id,ctx.stmt.org_id],
+    )).rowCount) || await hasUnresolvedSecondaryCheckout(db,ctx.stmt.org_id,ctx.stmt.id)
+  );
+  const status = reviewing ? "payment_review" : ctx.effectiveStatus;
 
-  const refundedCents =
-    (
-      await db.query<{ s: number }>(
-        `SELECT COALESCE(SUM(amount_cents), 0)::int AS s
-         FROM billing_refunds
-         WHERE statement_id = $1 AND state = 'succeeded'`,
-        [ctx.stmt.id],
-      )
-    ).rows[0]?.s ?? 0;
+  // Unallocated captures and their refunds are independent liabilities, not
+  // refunds of these items. Count only confirmed shares of the applied receipt.
+  const { refunded_cents: refundedCents } = await one<{refunded_cents:number}>(db,
+    `SELECT coalesce(sum(ra.allocated_cents),0)::int AS refunded_cents
+     FROM billing_statements s
+     JOIN billing_payment_intents p ON p.id=s.applied_payment_intent_id AND p.statement_id=s.id
+       AND p.org_id=s.org_id AND p.currency=s.currency AND p.confirmed_by_server
+       AND p.merchant_instance_id=s.merchant_instance_id AND p.legal_entity_id=s.legal_entity_id
+     JOIN billing_refunds r ON r.payment_intent_id=p.id AND r.statement_id=s.id AND r.state='succeeded'
+       AND r.org_id=s.org_id AND r.currency=s.currency AND r.provider=p.provider
+       AND r.merchant_instance_id=p.merchant_instance_id AND r.legal_entity_id=p.legal_entity_id
+     JOIN billing_refund_allocations ra ON ra.refund_id=r.id AND ra.org_id=s.org_id
+     JOIN billing_payment_allocations pa ON pa.payment_intent_id=p.id AND pa.statement_id=s.id
+       AND pa.org_id=s.org_id AND pa.obligation_id=ra.obligation_id AND pa.currency=s.currency
+       AND pa.merchant_instance_id=p.merchant_instance_id AND pa.legal_entity_id=p.legal_entity_id
+     JOIN receivable_obligations o ON o.id=pa.obligation_id AND o.applied_payment_intent_id=p.id
+       AND o.org_id=s.org_id AND o.currency=s.currency
+     WHERE s.id=$1 AND s.org_id=$2 AND ra.allocated_cents<=pa.allocated_cents AND ra.allocated_cents<=r.amount_cents
+       AND EXISTS (SELECT 1 FROM billing_statement_items i WHERE i.statement_id=s.id AND i.obligation_id=o.id)`,
+    [ctx.stmt.id,ctx.stmt.org_id]);
 
   await db.query(
     `INSERT INTO public_payment_link_access_log (token_hash_prefix, payment_link_id, client_key_hash, action, outcome)
      VALUES ($1, $2, $3, 'view', $4)`,
-    [ctx.link.token_prefix, ctx.link.id, clientKeyHash, ctx.effectiveStatus],
+    [ctx.link.token_prefix, ctx.link.id, clientKeyHash, status],
   );
 
   return {
     link_code: ctx.link.link_code,
     purpose: ctx.link.purpose,
-    status: ctx.effectiveStatus,
+    status,
     expires_at: ctx.link.expires_at,
-    processing_payment: (processingIntent ?? 0) > 0,
+    processing_payment: reviewing,
     destination_city: ctx.destinationCity,
     statement: {
       statement_no: ctx.stmt.statement_no,
@@ -653,7 +667,7 @@ export async function getPublicPaymentLinkSummary(
       currency: item.currency,
       order_public_no: item.order_public_no,
     })),
-    available_providers: globalStripe.enabled !== false ? ["stripe"] : [],
+    available_providers: status === "payable" && globalStripe.enabled !== false ? ["stripe"] : [],
     recovery_actions: {
       sign_in_url: `${appOrigin()}/login`,
       request_fresh_quote_url: `${appOrigin()}/account/billing`,
