@@ -3488,10 +3488,12 @@ export async function listStaffObligationsAndStatements(db: DB, actor: Actor, or
   await requireStaffPermission(db, actor, "finance.read_receivables");
   const obligations = (
     await db.query(
-      `SELECT o.*, m.instance_code, ord.public_no AS order_public_no
+      `SELECT o.*, m.instance_code, ord.public_no AS order_public_no, s.id AS active_statement_id
        FROM receivable_obligations o
        LEFT JOIN merchant_instances m ON m.id = o.merchant_instance_id
        LEFT JOIN orders ord ON ord.id = o.order_id
+       LEFT JOIN billing_statement_items bsi ON bsi.obligation_id = o.id AND bsi.is_active
+       LEFT JOIN billing_statements s ON s.id = bsi.statement_id AND s.org_id = o.org_id
        WHERE ($1::uuid IS NULL OR o.org_id = $1)
        ORDER BY o.created_at DESC LIMIT 200`,
       [orgId ?? null],

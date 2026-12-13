@@ -44,13 +44,17 @@ export function CustomerUnifiedBillingObligationsPanel({ demo = false }: { demo?
   const mayPay = (st: Row) => !refreshing && !error && !denied && !interrupted &&
     st.state === "open" && st.payment_review_required === false;
   const showIssuedPayUrl = Boolean(issuedPayUrl && statements.some(s => s.id === issuedStatementId && mayPay(s)));
+  const reviewingStatements = new Set(statements.filter(s => s.payment_review_required === true).map(s => s.id));
   const currencyTotals=(["USD","CNY"] as const).flatMap(currency=>{
     const rows=obligations.filter(ob=>ob.currency===currency);
     if(!rows.length)return [];
+    const openRows = rows.filter(ob => ["open", "partially_paid"].includes(ob.state) && !ob.free_authorization);
+    const balance = (ob: Row) => Math.max(0, Number(ob.amount_cents ?? 0) - Number(ob.paid_cents ?? 0) - Number(ob.waived_cents ?? 0));
     return [{
       currency,
-      open:rows.filter(ob=>["open","partially_paid"].includes(ob.state)&&!ob.free_authorization)
-        .reduce((sum,ob)=>sum+Math.max(0,Number(ob.amount_cents??0)-Number(ob.paid_cents??0)-Number(ob.waived_cents??0)),0),
+      open:openRows.reduce((sum, ob) => sum + balance(ob), 0),
+      reviewing:openRows.filter(ob => reviewingStatements.has(ob.active_statement_id))
+        .reduce((sum, ob) => sum + balance(ob), 0),
       netPaid:rows.reduce((sum,ob)=>sum+Math.max(0,Number(ob.paid_cents??0)-Number(ob.refunded_cents??0)),0),
       waived:rows.reduce((sum,ob)=>sum+Number(ob.waived_cents??0),0),
     }];
@@ -107,7 +111,8 @@ export function CustomerUnifiedBillingObligationsPanel({ demo = false }: { demo?
           <small className="muted">{l("当前列表汇总，按币种分别计算","Visible charges, totals shown separately by currency")}</small>
           {currencyTotals.map(t=><div key={t.currency} className="row flexwrap" style={{gap:8}}>
             <strong>{t.currency}</strong>
-            <Tag tone="yellow">{l("待付款","Open charges")} · {money(t.open,t.currency)}</Tag>
+            <Tag tone="yellow">{l("未结应收","Outstanding charges")} · {money(t.open,t.currency)}</Tag>
+            {t.reviewing > 0 && <Tag tone="yellow">{l("其中付款待核","Of which: payment under review")} · {money(t.reviewing,t.currency)}</Tag>}
             <Tag tone="green">{l("扣除退款后实收","Received after refunds")} · {money(t.netPaid,t.currency)}</Tag>
             <Tag tone="blue">{l("已免金额","Waived amount")} · {money(t.waived,t.currency)}</Tag>
           </div>)}
@@ -149,7 +154,10 @@ export function CustomerUnifiedBillingObligationsPanel({ demo = false }: { demo?
                   <strong key="amt">{money(ob.amount_cents,ob.currency)}</strong>,
                   <div key="st" className="cell-stack">
                     <Tag tone={isFree ? "blue" : ob.state === "paid" ? "green" : ob.state === "disputed" ? "red" : "yellow"}>
-                      {isFree ? l("不向您收费","No charge to you") : label(statuses,ob.state)}
+                      {isFree ? l("不向您收费","No charge to you") :
+                        ob.state === "open" && reviewingStatements.has(ob.active_statement_id)
+                          ? l("付款待核","Payment under review")
+                          : ob.state === "open" ? l("未结应收","Outstanding charge") : label(statuses,ob.state)}
                     </Tag>
                     {ob.instance_code&&<small>{ob.instance_code}</small>}
                   </div>,

@@ -89,6 +89,7 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
   const mayIssueLink = (st: Row) => !obLoad.refreshing && !obLoad.error &&
     st.state === "open" && st.payment_review_required === false;
   const showStaffPayUrl = staffPayUrl && statements.some(s => s.id === staffPayStatementId && mayIssueLink(s));
+  const reviewingStatements = new Set(statements.filter(s => s.payment_review_required === true).map(s => s.id));
   const byMerchant: Row[] = recLoad.data?.by_merchant ?? [];
   const agingByCur: Row[] = recLoad.data?.receivables_aging_by_currency ?? [];
   const aging = recLoad.data?.receivables_aging ?? {};
@@ -319,7 +320,11 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
                 <span key="m" className="code">{o.instance_code ?? "—"}</span>,
                 `${o.currency} ${(Number(o.amount_cents) / 100).toFixed(2)}`,
                 `${label("付", "Paid")} ${(Number(o.paid_cents ?? 0) / 100).toFixed(2)} · ${label("豁", "Waived")} ${(Number(o.waived_cents ?? 0) / 100).toFixed(2)}`,
-                <Tag key="st" tone={o.state === "paid" ? "green" : o.state === "disputed" ? "red" : "yellow"}>{display(billingStates, o.state)}</Tag>,
+                <Tag key="st" tone={o.state === "paid" ? "green" : o.state === "disputed" ? "red" : "yellow"}>
+                  {o.state === "open" && reviewingStatements.has(o.active_statement_id)
+                    ? label("付款待核", "Payment under review")
+                    : o.state === "open" ? label("未结应收", "Outstanding charge") : display(billingStates, o.state)}
+                </Tag>,
               ])}
             />
           )}
