@@ -1,37 +1,52 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Form, request, RequestError, text, type Row } from "./ui";
 
 type Copy = (english: string, chinese: string) => string;
 type Props = { row: Row; copy: Copy; refreshing: boolean; reload: () => void; notice: (message: string) => void };
 
-async function readLineDigest(fields: FormData, copy: Copy) {
+function readLineDigest(fields: FormData, copy: Copy) {
   const supplied = text(fields, "source_line_sha256").toLowerCase();
-  const file = fields.get("local_evidence_line");
-  const hasFile = file instanceof File && file.size > 0;
-  if (Number(Boolean(supplied)) + Number(hasFile) !== 1) {
+  const computed = text(fields, "local_source_digest");
+  if (Number(Boolean(supplied)) + Number(Boolean(computed)) !== 1) {
     throw new Error(copy("Enter one SHA-256 digest or select one redacted source file.", "请填写一份 SHA-256 摘要或选择一个已脱敏的来源文件，二选一。"));
   }
-  if (supplied) {
-    if (!/^[0-9a-f]{64}$/.test(supplied)) throw new Error(copy("Enter a valid 64-character SHA-256 digest.", "请输入有效的 64 位 SHA-256 摘要。"));
-    return supplied;
-  }
-  if (!(file instanceof File) || file.size > 2 * 1024 * 1024) {
-    throw new Error(copy("The redacted source file must be under 2 MB.", "脱敏来源文件不得超过 2 MB。"));
-  }
-  const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
-  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+  const digest = supplied || computed;
+  if (!/^[0-9a-f]{64}$/.test(digest)) throw new Error(copy("Enter a valid 64-character SHA-256 digest.", "请输入有效的 64 位 SHA-256 摘要。"));
+  return digest;
 }
 
 function SourceDigestFields({ copy }: { copy: Copy }) {
+  const [digest, setDigest] = useState("");
+  const [digestError, setDigestError] = useState("");
+  const revision = useRef(0);
   return <>
     <label>{copy("SHA-256 digest of the exact redacted evidence", "已脱敏原凭证的 SHA-256 摘要")}
       <input name="source_line_sha256" autoComplete="off" maxLength={64} pattern="[0-9A-Fa-f]{64}" />
     </label>
     <label>{copy("Or select the same redacted evidence file to compute its digest", "或选择同一份脱敏凭证文件，在本机计算摘要")}
-      <input name="local_evidence_line" type="file" />
+      <input type="file" onChange={async e => {
+        const current = ++revision.current;
+        const file = e.currentTarget.files?.[0];
+        setDigest("");
+        setDigestError("");
+        if (!file) return;
+        if (file.size === 0 || file.size > 2 * 1024 * 1024) {
+          setDigestError(copy("Choose a non-empty redacted file up to 2 MB.", "请选择不超过 2 MB 的非空脱敏文件。"));
+          return;
+        }
+        try {
+          const hash = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+          if (current === revision.current) setDigest(Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join(""));
+        } catch {
+          if (current === revision.current) setDigestError(copy("This file could not be hashed.", "无法计算该文件的摘要。"));
+        }
+      }} />
     </label>
+    <input type="hidden" name="local_source_digest" value={digest} />
+    {digest && <p className="small" role="status">{copy("Local digest ready", "本机摘要已生成")}: <code style={{ overflowWrap: "anywhere" }}>{digest}</code></p>}
+    {digestError && <p className="notice error" role="alert">{digestError}</p>}
     <p className="small muted">{copy(
       "The file stays on this device. Use one stable, redacted copy so both reviewers can reproduce the same digest; do not use credentials or customer records.",
       "文件不会上传。两位复核人员应使用同一份固定的脱敏文件，确保摘要可复算；不要使用密钥或客户资料。",
@@ -72,7 +87,7 @@ export function AiReservationEvidenceActions({ row, copy, refreshing, reload, no
           source_kind: text(f, "source_kind"),
           billing_period: text(f, "billing_period"),
           currency: "USD", outcome: selected, billed_cents: cents,
-          source_line_sha256: await readLineDigest(f, copy),
+          source_line_sha256: readLineDigest(f, copy),
         }, key, reload);
         notice(copy("Evidence submitted for another reviewer. The hold has not been released or reconciled.", "凭证已提交，等另一位人员复核。预占金额未释放或核销。"));
       }}>
@@ -113,7 +128,7 @@ export function AiReservationEvidenceActions({ row, copy, refreshing, reload, no
           if (action === "confirm") {
             if (f.get("exact") !== "on") throw Error(copy("Confirm the provider record identifies this exact attempt.", "请确认供应商原始记录可唯一对应这次尝试。"));
             review = { ...review, confirmed_exact_attempt: true, provider_attempt_ref: text(f, "provider_attempt_ref"),
-              source_line_sha256: await readLineDigest(f, copy) };
+              source_line_sha256: readLineDigest(f, copy) };
           } else if (action === "reject") {
             review = { ...review, reason_code: text(f, "reason_code") };
           } else throw new Error(copy("Choose a review outcome.", "请选择复核决定。"));
