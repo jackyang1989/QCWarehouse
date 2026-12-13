@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { EarlyExitReviewQueue } from "./pre-report-exits";
 import { useEffect, useRef, useState } from "react";
 import { ErrorBlock, Panel, Table, Tag, request, stamp, upload, useLoad, type Row } from "./ui";
 
@@ -124,6 +125,7 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
       {error && <ErrorBlock error={error} />}
       {actionError && <ErrorBlock error={actionError} />}
       {actionMsg && <Panel title={tr("操作结果","Result")}><p className="small">{actionMsg}</p></Panel>}
+      {canOperate&&<EarlyExitReviewQueue/>}
       <Panel title={tr("待拣货 / 打包任务队列","Pick and pack queue")}>
         <Table
           headers={[tr("任务编号","Job"), tr("出库渠道 / 报告前原因","Delivery / early exit reason"), tr("件数","Items"), tr("状态","Status"), tr("版本号","Version"), tr("创建时间","Created"), tr("操作","Action")]}

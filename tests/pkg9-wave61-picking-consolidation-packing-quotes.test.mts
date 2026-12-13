@@ -772,11 +772,37 @@ test("T61-3 (R07 / §62.1 Prepaid Label & Switches): Channel defaults/MFA toggle
     assert.equal((await readClock()).status,"waiting_free");
   }
 
+  const requestExit=`/orders/${uninspOrd.orderId}/send-items/exit-request`;
+  const earlyBody={item_ids:uninspOrd.itemIds,reason:"wrong_item",exit_action:"return_to_seller",
+    customer_note:"Return the wrong item to the seller."};
+  const earlyPlan={item_ids:uninspOrd.itemIds,exit_channel:"return_to_seller",pre_report_exit_reason:"wrong_item_received",
+    address_book_id:sellerBookId};
+  const deniedBefore=await custA.client.fetch("/me/dispatch/consolidate",earlyPlan,"POST",409);
+  assert.equal(deniedBefore.body.error.code,"PRE_REPORT_EXIT_INVALID");
+  const requested=(await custA.client.fetch(requestExit,{...earlyBody,address_book_id:sellerBookId},"POST",201)).body;
+  const reviewedPlan={...earlyPlan,exit_request_id:requested.id};
+  const matchingReview=`/staff/exit-requests/${requested.id}/review`;
+  const approval={decision:"approve",note:"Confirmed wrong physical item, recipient and return authority."};
+  const inbox=async (client:Client)=>(await client.fetch("/staff/exit-requests")).body.items.some((x:{id:string})=>x.id===requested.id);
+  assert.equal(await inbox(whAdmin1.client),true);
+  assert.equal(await inbox(whAdmin2.client),false);
+  await whAdmin2.client.fetch(matchingReview,approval,"POST",403);
+  await custA.client.fetch("/me/dispatch/consolidate",reviewedPlan,"POST",409);
+  await whAdmin1.client.fetch(matchingReview,approval);
+  assert.equal(await inbox(whAdmin1.client),false);
+  await custA.client.fetch("/me/dispatch/consolidate",{...reviewedPlan,address_book_id:undefined,
+    destination:{recipient:"Different seller",phone:"13800000061",address:"A different return destination"}},"POST",409);
+  await assert.rejects(()=>pool.query("UPDATE pre_report_exit_requests SET reason='cannot_inspect' WHERE id=$1",[requested.id]),
+    (e:{code:string})=>e.code==="55000");
+  await assert.rejects(()=>pool.query("UPDATE pre_report_exit_scopes SET item_ids=ARRAY[$2::uuid] WHERE request_id=$1",
+    [requested.id,randomUUID()]),(e:{code:string})=>e.code==="55000");
+
   // Customer submitting prepaid_label_info with verified:true is FORCED to verified:false until staff verifies!
   const prepaidPlan = await custA.client.fetch(
     "/me/dispatch/consolidate",
     {
       item_ids: uninspOrd.itemIds,
+      exit_request_id:requested.id,
       exit_channel: "return_to_seller",
       pre_report_exit_reason: "wrong_item_received",
       address_book_id: sellerBookId,
@@ -870,8 +896,15 @@ test("T61-3 (R07 / §62.1 Prepaid Label & Switches): Channel defaults/MFA toggle
   await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/verify-prepaid-label`,{
     verified:true,note:"Cannot bypass the outstanding handling obligation",
   },"POST",409);
+  const newReturn={recipient:"Seller",phone:"13800138061",address:"Confirmed new seller address"};
+  const unauthorized=await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/reopen-repack`,
+    {reason:"Not yet approved for this address",new_destination:newReturn},"POST",409);
+  assert.equal(unauthorized.body.error.code,"PRE_REPORT_EXIT_INVALID");
+  const second=(await custA.client.fetch(requestExit,{...earlyBody,destination:newReturn},"POST",201)).body;
+  await whAdmin1.client.fetch(`/staff/exit-requests/${second.id}/review`,approval);
   const reopened = await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/reopen-repack`,{
     reason:"New box and destination require a fresh seller label decision",
+    exit_request_id:second.id,
     new_destination:{recipient:"Seller",phone:"13800138061",address:"Confirmed new seller address"},
   });
   assert.equal(reopened.body.job.prepaid_label_info.verified,false);
@@ -1094,4 +1127,70 @@ test("T61-5: DB 55000 triggers, warehouse/tenant isolation, route & adminTabs pa
     pool.query(`DELETE FROM warehouse_dispatch_channel_audits WHERE id = $1`, [auditRow.id]),
     (e: { code?: string }) => e.code === "55000",
   );
+});
+
+test("T61-6: RUX07 reviewed cancellation binds two exact units, survives partial handover and completes only on the final carton",async()=>{
+  const order=await createOrderWithItems({orgId:custA.orgId,userId:custA.userId,count:3,orderState:"cancelled",
+    locationId:locA1Id,warehouseId:wh1Id,tag:"RUX07"});
+  const item_ids=order.itemIds.slice(0,2);
+  const submit=`/orders/${order.orderId}/send-items/exit-request`;
+  const planUrl="/me/dispatch/consolidate";
+  const selection={item_ids,address_book_id:sellerBookId,exit_channel:"return_to_seller"};
+  const plain=await custA.client.fetch(planUrl,selection,"POST",409);
+  assert.equal(plain.body.error.code,"PRE_REPORT_EXIT_INVALID");
+  const requested=(await custA.client.fetch(submit,{
+    item_ids,address_book_id:sellerBookId,reason:"cancelled_before_inspection",exit_action:"return_to_seller",
+    customer_note:"Return only these two cancelled units.",return_deadline_at:new Date(Date.now()+86_400_000).toISOString(),
+  },"POST",201)).body;
+  const review=`/staff/exit-requests/${requested.id}/review`;
+  const decision={decision:"approve",note:"Checked ownership, physical units and cancellation before inspection."};
+  const reviewKey=randomUUID();
+  const approved=(await whAdmin1.client.fetch(review,decision,"POST",200,reviewKey)).body;
+  assert.equal(approved.status,"approved_for_exit");
+  assert.deepEqual((await whAdmin1.client.fetch(review,decision,"POST",200,reviewKey)).body,approved);
+  const plan={...selection,pre_report_exit_reason:"cancelled_before_inspection",exit_request_id:requested.id};
+  await custA.client.fetch(planUrl,{...plan,item_ids:order.itemIds.slice(1)},"POST",409);
+  await custA.client.fetch(planUrl,{...plan,pre_report_exit_reason:"wrong_item_received"},"POST",409);
+  const key=randomUUID();
+  const packed=(await custA.client.fetch(planUrl,plan,"POST",201,key)).body;
+  assert.equal((await custA.client.fetch(planUrl,plan,"POST",201,key)).body.job.id,packed.job.id);
+  await custA.client.fetch(`/me/exit-requests/${requested.id}/withdraw`,{reason:"Too late for a withdrawal."},"POST",409);
+  const job=`/staff/packing/jobs/${packed.job.id}`;
+  for(const code of order.itemCodes.slice(0,2))await whAdmin1.client.fetch(job+"/pick-scan",{scanned_code:code});
+  const cartons=[];
+  for(const id of item_ids){
+    const {body:{carton}}=await whAdmin1.client.fetch(job+"/cartons",{
+      carton_template_id:cartonTemplateId,item_ids:[id],actual_weight_g:850,
+    },"POST",201);
+    await whAdmin1.client.fetch(job+"/cartons/"+carton.id+"/seal",{});
+    cartons.push(carton);
+  }
+  const quoted=(await whAdmin1.client.fetch(job+"/formal-quote",{template_id:freightTemplateId},"POST",201)).body;
+  assert(quoted.receivables.length>0);
+  assert.equal((await whAdmin1.client.fetch(job+"/release-eligibility")).body.eligible,false);
+  const progress=async()=> (await pool.query(`SELECT r.status,
+    (SELECT count(*)::int FROM shipment_items si WHERE si.batch_id=d.batch_id) AS shipped,
+    (SELECT count(*)::int FROM reports rp WHERE rp.order_id=r.order_id) AS fabricated,
+    (SELECT count(*)::int FROM audit_events a WHERE a.entity_id=r.id AND a.action='complete_pre_report_exit') AS completions
+    FROM pre_report_exit_requests r JOIN pre_report_exit_dispatches d ON d.request_id=r.id WHERE r.id=$1`,[requested.id])).rows[0];
+  for(const ob of quoted.receivables)await superAdmin.client.fetch(`/staff/billing/obligations/${ob.id}/free-authorization`,
+    {kind:"goodwill_waiver",reason:"Authorized exception for this shipment only."});
+  assert.equal((await whAdmin1.client.fetch(job+"/release-eligibility")).body.eligible,true);
+  assert.deepEqual(await progress(),{status:"approved_for_exit",shipped:0,fabricated:0,completions:0});
+  for(const [idx,carton] of cartons.entries()){
+    const mid=randomUUID();
+    await pool.query(`INSERT INTO media_assets(id,kind,object_key,mime,size_bytes,sha256,status,captured_at,uploaded_by)
+      VALUES($1,'dispatch',$2,'image/jpeg',2048,$3,'ready',now(),$4)`,[mid,`w61/dispatch/${mid}.jpg`,sha256(mid),whAdmin1.userId]);
+    const path=job+"/cartons/"+carton.id+"/handover",handoverKey=randomUUID();
+    const handover={scanned_carton_code:carton.internal_label_code,carrier_code:"zto",
+      tracking_no:"ZTO61RUX07"+idx+Date.now(),scanned_item_codes:[order.itemCodes[idx]],evidence_ids:[mid]};
+    const result=(await whAdmin1.client.fetch(path,handover,"POST",200,handoverKey)).body;
+    assert.ok(result.shipment_id);
+    assert.equal(result.partial_handover,idx===0);
+    assert.equal((await whAdmin1.client.fetch(path,handover,"POST",200,handoverKey)).body.shipment_id,result.shipment_id);
+    assert.deepEqual(await progress(),{status:idx===0?"approved_for_exit":"completed",shipped:idx+1,fabricated:0,completions:idx});
+  }
+  assert.equal((await pool.query("SELECT custody_state FROM warehouse_items WHERE id=$1",[order.itemIds[2]])).rows[0].custody_state,"stored");
+  assert.equal((await pool.query("SELECT count(*)::int n FROM receivable_obligations WHERE dispatch_batch_id=$1",[packed.dispatch_batch_id])).rows[0].n,
+    quoted.receivables.length);
 });

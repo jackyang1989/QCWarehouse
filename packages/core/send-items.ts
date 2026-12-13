@@ -6,6 +6,9 @@ import { audit, code, event, guard, isDemo, lock, one, organization, Problem, ro
 import { demoWarehouseAddressZh, usableWarehouseAddressSql } from "./demo-fixtures";
 import { advise, candidates, linkParcelToOrder, pendingIntakeClaimSql, savePhoto, validCarrier, waybill } from "./intake";
 import { readyOrder } from "./orders";
+import { resolveAddressForDispatch } from "./address-book";
+import { checkCurrentAddressSelection } from "./dispatch";
+import { authorizeExitReview, earlyExitUnits, exitFees, recordExitScope, validateExitApproval } from "./pre-report-exit";
 
 export const registerOrderParcelItemSchema = z
   .object({
@@ -156,6 +159,10 @@ export const parcelClaimJsonSchema = z
 
 export const preReportExitRequestSchema = z
   .object({
+    item_ids: z.array(z.string().uuid()).min(1).max(100).optional(),
+    address_book_id: z.string().uuid().optional(),
+    address_snapshot_id: z.string().uuid().optional(),
+    return_deadline_at: z.string().datetime({offset:true}).optional(),
     package_id: z.string().uuid().nullable().optional(),
     advice_id: z.string().uuid().nullable().optional(),
     service_group_ids: z.array(z.string().uuid()).max(20).optional().default([]),
@@ -165,6 +172,7 @@ export const preReportExitRequestSchema = z
       "uncommissioned_extra",
       "seller_return_deadline",
       "cannot_inspect",
+      "scope_change_declined",
     ]),
     exit_action: z.enum(["return_to_seller", "forward_domestic", "hold_uncommissioned"]),
     destination: z
@@ -904,11 +912,26 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
 
   const exitRequests = (
     await db.query<Record<string, any>>(
-      `SELECT * FROM pre_report_exit_requests WHERE order_id = $1 AND org_id = $2 ORDER BY created_at DESC`,
-      [order.id, orgId],
+      `SELECT r.id,r.reason,r.exit_action,r.customer_note,r.review_note,r.created_at,r.reviewed_at,
+          r.destination_snapshot,s.item_ids,s.return_deadline_at,s.fee_obligations,
+          r.created_by=$3 AS can_withdraw,
+          ARRAY(SELECT e->>'code' FROM jsonb_array_elements(s.unit_evidence) e) AS item_codes,
+          d.batch_id,CASE WHEN x.request_id IS NOT NULL THEN 'withdrawn'
+            WHEN EXISTS(SELECT FROM pre_report_exit_dispatches n WHERE n.batch_id=d.batch_id AND n.revision>d.revision) THEN 'superseded'
+            WHEN b.state='cancelled' THEN 'cancelled'
+            WHEN d.request_id IS NOT NULL AND r.status='approved_for_exit' THEN 'packing'
+            WHEN s.request_id IS NULL AND r.status='approved_for_exit' AND r.exit_action<>'hold_uncommissioned' THEN 'needs_review'
+            ELSE r.status END AS status
+        FROM pre_report_exit_requests r LEFT JOIN pre_report_exit_scopes s ON s.request_id=r.id
+        LEFT JOIN pre_report_exit_dispatches d ON d.request_id=r.id
+        LEFT JOIN dispatch_batches b ON b.id=d.batch_id
+        LEFT JOIN pre_report_exit_withdrawals x ON x.request_id=r.id
+        WHERE r.order_id=$1 AND r.org_id=$2 ORDER BY r.created_at DESC`,
+      [order.id, orgId, actor.id],
     )
   ).rows;
 
+  const exitUnits=(await earlyExitUnits(db,orgId,order.id)).filter(u=>u.reason_keys.length);
   const sendItemsStatus = await computeSendItemsStatus(db, order);
   const instructions = videoRouteUnavailable ? {
     zh: "请暂停寄样，联系客户支持核对已购买视频服务的收件仓。请勿改寄其他仓。",
@@ -979,6 +1002,10 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
     unlinked_parcels: unlinkedParcels,
     pending_attribution_requests: pendingAttributions,
     exit_requests: exitRequests,
+    exit_units: exitUnits.map(({item_id,code,package_code,declared_deadline,reason_keys})=>({
+      item_id,code,package_code,declared_deadline,reason_keys,
+    })),
+    exit_fees: await exitFees(db,orgId,order.id,exitUnits.map(u=>u.item_id)),
     preferences: {
       ...batchEvidence,
       allow_partial_batch_inspection: Boolean(config.allow_partial_batch_inspection),
@@ -1789,13 +1816,24 @@ async function createPreReportExitRequestInternal(
 
   if (input.package_id) {
     const ownedPkg = (
-      await db.query<{ id: string }>(`SELECT id FROM packages WHERE id = $1 AND org_id = $2`, [input.package_id, orgId])
+      await db.query<{ id: string }>(`SELECT p.id FROM packages p WHERE p.id=$1 AND p.org_id=$2
+         AND ($4::uuid IS NULL OR p.advice_id=$4)
+         AND (EXISTS(SELECT FROM advice_orders ao WHERE ao.advice_id=p.advice_id AND ao.order_id=$3 AND ao.org_id=$2)
+           OR EXISTS(SELECT FROM parcel_attribution_requests a CROSS JOIN LATERAL jsonb_array_elements(a.candidate_targets) c
+             WHERE a.package_id=p.id AND a.org_id=$2 AND c->>'order_id'=($3::uuid)::text)
+           OR EXISTS(SELECT FROM receiving_exceptions e WHERE e.package_id=p.id AND e.org_id=$2 AND e.order_id=$3)
+           OR EXISTS(SELECT FROM warehouse_items w JOIN order_line_item_links l ON l.item_id=w.id
+             JOIN order_lines ol ON ol.id=l.order_line_id
+             WHERE w.package_id=p.id AND w.org_id=$2 AND l.unlinked_at IS NULL AND ol.order_id=$3))`,
+        [input.package_id, orgId, orderId, input.advice_id??null])
     ).rows[0];
     guard(ownedPkg, "NOT_FOUND", "Referenced package not found in this organization.", 404);
   }
   if (input.advice_id) {
     const ownedAdv = (
-      await db.query<{ id: string }>(`SELECT id FROM package_advices WHERE id = $1 AND org_id = $2`, [input.advice_id, orgId])
+      await db.query<{ id: string }>(`SELECT a.id FROM package_advices a WHERE a.id=$1 AND a.org_id=$2
+        AND ($4::uuid IS NOT NULL OR EXISTS (SELECT FROM advice_orders ao WHERE ao.advice_id=a.id AND ao.order_id=$3 AND ao.org_id=$2))`,
+        [input.advice_id,orgId,orderId,input.package_id??null])
     ).rows[0];
     guard(ownedAdv, "NOT_FOUND", "Referenced parcel advice not found in this organization.", 404);
   }
@@ -1805,9 +1843,17 @@ async function createPreReportExitRequestInternal(
     purchase_material_ids: [],
   });
 
+  let destination:Record<string,unknown>|undefined=input.destination;
+  if(input.address_book_id || input.address_snapshot_id) {
+    guard(!input.destination && input.exit_action!=="hold_uncommissioned","INVALID_REQUEST","Choose one destination.",422);
+    await checkCurrentAddressSelection(db,orgId,input.address_book_id,input.address_snapshot_id);
+    destination=(await resolveAddressForDispatch(db,orgId,input.exit_action==="return_to_seller"?"return_to_seller":"to_domestic_address",{
+      address_book_id:input.address_book_id,address_snapshot_id:input.address_snapshot_id,
+    })).destination;
+  }
   if (input.exit_action !== "hold_uncommissioned") {
     guard(
-      input.destination,
+      destination,
       "DESTINATION_REQUIRED",
       "Provide a domestic forward or seller return destination address for pre-report exit.",
       422,
@@ -1858,19 +1904,24 @@ async function createPreReportExitRequestInternal(
       refs.groupIds,
       input.reason,
       input.exit_action,
-      input.destination ? JSON.stringify(input.destination) : null,
+      destination ? JSON.stringify(destination) : null,
       input.customer_note,
       ticketId,
       actor.id,
     ],
   );
+  if(input.item_ids)await recordExitScope(db,{
+    id:exitId,org_id:orgId,order_id:orderId,reason:input.reason,
+    package_id:input.package_id,advice_id:input.advice_id,service_group_ids:refs.groupIds,
+  },input.item_ids,input.return_deadline_at);
   await audit(db, actor, "send_items.pre_report_exit_requested", "pre_report_exit_requests", exitId, {
     order_id: orderId,
     reason: input.reason,
     exit_action: input.exit_action,
     ticket_id: ticketId,
   });
-  return { ...row, id: exitId, ticket_public_no: ticketNo };
+  return { ...row, id: exitId, ticket_public_no: ticketNo, item_ids:input.item_ids??[],
+    physical_review_required:!input.item_ids?.length && input.exit_action!=="hold_uncommissioned" };
 }
 
 export async function createPreReportExitRequest(db: DB, actor: Actor, orderId: string, rawInput: unknown) {
@@ -1886,15 +1937,7 @@ export async function reviewPreReportExitRequest(db: DB, actor: Actor, exitReque
   role(actor, "warehouse_admin", "super_admin");
   const input = reviewPreReportExitSchema.parse(rawInput);
 
-  const existing = (
-    await db.query<{ id: string; org_id: string; order_id: string; status: string; ticket_id: string | null }>(
-      `SELECT id, org_id, order_id, status, ticket_id FROM pre_report_exit_requests WHERE id = $1`,
-      [exitRequestId],
-    )
-  ).rows[0];
-  guard(existing, "NOT_FOUND", "Pre-report exit request not found.", 404);
-  await lock(db, `org:${existing.org_id}`);
-
+  const review=await authorizeExitReview(db,actor,exitRequestId);
   const lockedRow = await one<Record<string, any>>(
     db,
     `SELECT * FROM pre_report_exit_requests WHERE id = $1 FOR UPDATE`,
@@ -1907,6 +1950,9 @@ export async function reviewPreReportExitRequest(db: DB, actor: Actor, exitReque
     409,
   );
 
+  guard(!review.withdrawn && review.created_by!==actor.id,"PRE_REPORT_EXIT_INVALID","This request cannot be reviewed.",409);
+  if(input.decision==="approve")await validateExitApproval(db,actor,review);
+  const existing=lockedRow;
   const nextStatus = input.decision === "approve" ? "approved_for_exit" : "rejected";
   const updated = await one<Record<string, any>>(
     db,
@@ -1922,11 +1968,13 @@ export async function reviewPreReportExitRequest(db: DB, actor: Actor, exitReque
   );
 
   if (existing.ticket_id) {
-    await db.query(
-      `UPDATE tickets SET state = 'resolved', resolved_at = now(), next_action_at = null, revision = revision + 1
-       WHERE id = $1 AND org_id = $2`,
-      [existing.ticket_id, existing.org_id],
-    );
+    if (input.decision==="reject" || lockedRow.exit_action==="hold_uncommissioned") {
+      await db.query(`UPDATE tickets SET state='resolved',resolved_at=now(),next_action_at=NULL,revision=revision+1
+        WHERE id=$1 AND org_id=$2`,[existing.ticket_id,existing.org_id]);
+    } else {
+      await db.query(`UPDATE tickets SET state='waiting_customer',revision=revision+1
+        WHERE id=$1 AND org_id=$2`,[existing.ticket_id,existing.org_id]);
+    }
     await db.query(
       `INSERT INTO ticket_events (id, ticket_id, actor_type, actor_id, kind, body)
        VALUES ($1, $2, 'staff', $3, 'message', $4), ($5, $2, 'staff', $3, 'internal_note', $6)`,
@@ -1953,5 +2001,5 @@ export async function reviewPreReportExitRequest(db: DB, actor: Actor, exitReque
     status: nextStatus,
     order_id: existing.order_id,
   });
-  return updated;
+  return {id:updated.id,status:updated.status,reviewed_at:updated.reviewed_at};
 }

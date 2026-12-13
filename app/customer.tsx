@@ -224,6 +224,7 @@ function CustomerItemDrawer({
   const {locale:itemLocale}=useLocale();
   if(!item) return null;
   const disp=item.active_disposition??item.instruction;
+  const exitOrder=item.exit_order_no??item.order_no;
   const declared=[
     ["Product",item.declared_fields?.name],["SKU",item.declared_fields?.sku_code],["Item code",item.declared_fields?.sample_code],
     ["Supplier",item.declared_fields?.supplier_alias??item.declared_fields?.supplier_ref],
@@ -239,6 +240,9 @@ function CustomerItemDrawer({
       {item.code&&<ContactSupport kind="item" reference={item.code} order={item.order_no}/>}
       <Link className="button sm" href="/items" onClick={onClose}>Open Warehouse Items →</Link>
       {reportHref&&<Link className="button sm" href={reportHref} onClick={onClose}>{itemLocale==="zh-CN"?"本单已发布的报告":"Published reports for this order"} →</Link>}
+      {exitOrder&&item.code&&!disp&&["received","stored"].includes(item.custody_state)&&item.inspection_stage!=="inspected"&&
+        <Link className="button sm" href={`/orders/${encodeURIComponent(exitOrder)}/send-items?exitItem=${encodeURIComponent(item.code)}#early-exit`}
+          onClick={onClose}>{itemLocale==="zh-CN"?"申请报告前退寄":"Request an early return or forwarding"}</Link>}
       {item.order_no&&<Link className="button sm" href={`/orders/${item.order_no}/dispositions`} onClick={onClose}>Order item instructions →</Link>}
     </div>}
   >
@@ -579,6 +583,9 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
   return <><div className="page-head row"><div><Link href={links.list}>{copy("返回质检委托", "← Inspection orders")}</Link><h1 className="order-number">{number}</h1></div>
     <div className="actions">
       {o?.state==="draft"&&<Link className="button sm" href={"/orders/new?draft="+encodeURIComponent(number)}>{copy("带入购物车核对", "Review in cart →")}</Link>}
+      {o&&!section&&o.paid_at&&!o.report_published_at&&
+        <Link className="button sm" href={links.onOrder(base+"/send-items")+"#early-exit"}>
+          {copy("申请报告前退寄","Request an early return or forwarding")}</Link>}
       {o&&!section&&<ContactSupport kind="order" reference={number}/>}
       {o&&<Tag>{orderStateLabel(o.state)}</Tag>}
     </div>
@@ -590,7 +597,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
       <Tabs path={section?links.onOrder(base+"/"+section):links.detail} links={sectionLinks}/>
       {!section&&reportReview&&<OrderReportReview key={o.id} orderId={o.id}/>}
       {o.state==="on_hold"&&<div className="notice" role="status"><strong>{handlingSection?copy("本单已暂停","This order is currently on hold"):"This order is currently on hold"}</strong>{o.hold_reason?`: ${o.hold_reason}`:""}{handlingSection&&zh?"。":"."}{paymentState==="paid"?" Your payment is recorded and will be applied when the hold is lifted.":""}</div>}
-      {section==="send-items"&&id&&<CustomerSendItemsPanel orderId={id} orderPublicNo={number} onUpdated={()=>{detail.reload();desk.reload();}}/>}
+      {section==="send-items"&&id&&<CustomerSendItemsPanel orderId={id} orderPublicNo={number} focusCode={search.get("exitItem")??undefined} onUpdated={()=>{detail.reload();desk.reload();}}/>}
       {section==="parcels"&&parcelLinkStates.includes(o.state)&&<>
         {desk.error&&<><ErrorBlock error={desk.error}/><button type="button" onClick={desk.reload}>Retry registered parcels</button></>}
         {!desk.data&&!desk.error&&<p role="status">Loading registered parcels…</p>}
@@ -2213,7 +2220,11 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
         </div>,
         w.handling_hold?<Tag tone="yellow">{handlingHoldLabel[w.handling_hold]}</Tag>:
           w.instructions.length>0?w.instructions.map((i:string)=><label key={i} className="small"><input type="checkbox" checked={batchIds.includes(i)} onChange={e=>setBatchIds(xs=>e.target.checked?[...xs,i]:xs.filter(x=>x!==i))}/> Select for shipping</label>):
-          w.active_disposition?<Tag tone="outline">{label(w.active_disposition.action)}</Tag>:canChooseHandling(w)?<label className="small">
+          w.active_disposition?<Tag tone="outline">{label(w.active_disposition.action)}</Tag>:
+          w.needs_exit_review&&["stored","received"].includes(w.custody_state)?
+            (w.exit_order_no||w.order_no?<Link className="button sm" href={`/orders/${encodeURIComponent(w.exit_order_no??w.order_no)}/send-items?exitItem=${encodeURIComponent(w.code)}#early-exit`}>
+              {copy("Request an early return or forwarding","申请报告前退寄")}</Link>:<ContactSupport kind="item" reference={w.code}/>):
+          canChooseHandling(w)?<label className="small">
             <input type="checkbox" aria-label={`Select ${w.code} for handling`} checked={handlingItems.some(row=>row.item_id===w.item_id)}
               onChange={e=>setHandlingItems(rows=>e.target.checked?[...rows,w]:rows.filter(row=>row.item_id!==w.item_id))}/> Select for handling
           </label>:w.identity_state==="pending"&&w.order_no?<small className="muted">Pending intake verification</small>:"—",

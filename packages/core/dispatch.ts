@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { assertOrdinaryDispatch } from "./pre-report-exit";
 import { activeDispatchBlockSql } from "./report-corrections";
 import { pool, type DB } from "../db";
 import { currentTerms, requireCustomerActive } from "./auth";
@@ -24,6 +25,7 @@ export async function instruct(db:DB,actor:Actor,itemId:string,input:Instruction
   guard(!orderId || order?.id===orderId,"NOT_FOUND","Item is not in this order.",404);
   guard(!order || ["report_ready","action_pending","cancelled","closed"].includes(order.state),
     "ITEM_IN_INSPECTION","Resolve the active inspection before requesting shipment.");
+  if(["to_forwarder","to_domestic_address","return_to_seller"].includes(input.action))await assertOrdinaryDispatch(db,[itemId]);
   const activeLock=(await db.query<{id:string}>(`select r.id from reference_reservations rr join reference_samples r on r.id=rr.reference_id
     where r.item_id=$1 and rr.released_at is null`,[itemId])).rows[0];
   if(activeLock) {
@@ -150,6 +152,8 @@ export async function cancelDisposition(db:DB,actor:Actor,id:string,input:{revis
   )).rows[0];
   if(batchLink) {
     guard(batchLink.state==="draft","BATCH_LOCKED","This instruction is locked in an active dispatch batch; amend the batch instead.");
+    guard(!(await db.query("SELECT FROM pre_report_exit_dispatches WHERE batch_id=$1",[batchLink.batch_id])).rowCount,
+      "BATCH_LOCKED","Cancel the complete reviewed return in packing.",409);
     await db.query("update dispatch_batch_items set released_at=now() where batch_id=$1 and disposition_id=$2",[batchLink.batch_id,id]);
     if(!(await db.query("select 1 from dispatch_batch_items where batch_id=$1 and released_at is null",[batchLink.batch_id])).rowCount) {
       await db.query("update dispatch_batches set state='cancelled',revision=revision+1 where id=$1",[batchLink.batch_id]);
@@ -220,6 +224,7 @@ export async function planBatch(db:DB,actor:Actor,ids:string[]) {
     [ids,org]
   )).rows;
   guard(rows.length===ids.length,"DISPOSITION_UNAVAILABLE","Some instructions cannot be combined or are already in an active batch.");
+  await assertOrdinaryDispatch(db,rows.map(r=>r.item_id));
   const first=rows[0];
   const norm=(s:unknown)=>String(s??"").trim().replace(/\s+/g," ").toLowerCase();
   const dest=(d:Destination)=>[norm(d.recipient),norm(d.phone),norm(d.address),norm(d.member_code??"")].join("\n");
@@ -831,6 +836,7 @@ async function legacyReleaseObligations(db:DB,batchId:string,orgId:string,itemId
 }
 
 async function assertItemsNotBlockedByOrderOrDispute(db:DB,itemIds:string[]) {
+  await assertOrdinaryDispatch(db,itemIds,"release");
   await assertItemsOutsideQuarantine(db,itemIds,"SHIPMENT_BLOCKED");
   await assertItemNotFrozen(db,itemIds,"SHIPMENT_BLOCKED");
   const blocked=(await db.query(`select 1 from order_line_item_links a join order_lines l on l.id=a.order_line_id join orders o on o.id=l.order_id

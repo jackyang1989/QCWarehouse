@@ -975,10 +975,19 @@ test("T62-3 (T47/T48): Commerce-cart 3-to-2 exception conversion & independent R
     samples: [{ supplierAlias: "Sup-Bad", productName: "Wrong Item", skuCode: "WRONG", color: "Red", size: "S", expectedPosition: 1 }],
   });
   await pool.query(`UPDATE warehouse_items SET identity_state = 'mismatch', commission_state = 'wrong_item_hold' WHERE id = $1`, [wrongRecv.itemIds[0]]);
+  const destination={recipient:"Seller Return Desk",phone:"13800000000",address:"Guangzhou Return Hub 62"};
+  const exitReq=await custA.client.fetch(`/orders/${cmpWrong.orderId}/send-items/exit-request`,{
+    item_ids:[wrongRecv.itemIds[0]],reason:"wrong_item",exit_action:"return_to_seller",destination,
+    customer_note:"Return the mismatched comparison sample only.",
+  },"POST",201);
+  await superAdmin.client.fetch(`/staff/exit-requests/${exitReq.body.id}/review`,{
+    decision:"approve",note:"Checked physical mismatch and sender on this sample.",
+  });
   const exitRes = await custA.client.fetch(
     "/me/dispatch/consolidate",
     {
       item_ids: [wrongRecv.itemIds[0]],
+      exit_request_id:exitReq.body.id,
       exit_channel: "return_to_seller",
       pre_report_exit_reason: "wrong_item_received",
       destination: { recipient: "Seller Return Desk", phone: "13800000000", address: "Guangzhou Return Hub 62" },

@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { CustomerEarlyExit } from "./pre-report-exits";
 import { useLocale } from "./locale-context";
 import { useEffect, useRef, useState } from "react";
 import { Action, Empty, ErrorBlock, Panel, request, RequestError, Table, Tag, useLoad, useWorkspaceStamp, type Row } from "./ui";
@@ -85,10 +86,12 @@ function sendItemsStatusTone(status?: string): "green" | "yellow" | "blue" | "re
 export function CustomerSendItemsPanel({
   orderId,
   orderPublicNo,
+  focusCode,
   onUpdated,
 }: {
   orderId: string;
   orderPublicNo: string;
+  focusCode?: string;
   onUpdated?: () => void;
 }) {
   const { locale } = useLocale();
@@ -134,19 +137,6 @@ export function CustomerSendItemsPanel({
   const [claimMaterialId, setClaimMaterialId] = useState("");
   const [claimPhotoFile, setClaimPhotoFile] = useState<File | null>(null);
   const [claimNote, setClaimNote] = useState("");
-
-  // Controlled pre-report exit request state
-  const [exitReason, setExitReason] = useState<
-    "wrong_item" | "cancelled_before_inspection" | "uncommissioned_extra" | "seller_return_deadline" | "cannot_inspect"
-  >("wrong_item");
-  const [exitAction, setExitAction] = useState<"return_to_seller" | "forward_domestic" | "hold_uncommissioned">(
-    "forward_domestic",
-  );
-  const [exitAdviceId, setExitAdviceId] = useState("");
-  const [exitRecipient, setExitRecipient] = useState("");
-  const [exitPhone, setExitPhone] = useState("");
-  const [exitAddress, setExitAddress] = useState("");
-  const [exitCustomerNote, setExitCustomerNote] = useState("");
 
   const data = ctx.data;
   const serviceGroups: Row[] = Array.isArray(data?.service_groups) ? data.service_groups : [];
@@ -1112,130 +1102,8 @@ export function CustomerSendItemsPanel({
             </div>
           </div>
 
-          <div className="card" style={{ padding: 12 }}>
-            <h3 style={{ fontSize: 15, marginBottom: 6 }}>{copy("报告发布前处置申请", "Controlled Pre-Report Exit Request")}</h3>
-            <div className="form">
-              <label>
-                {copy("处置方式", "Exit action")}
-                <select
-                  value={exitAction}
-                  onChange={(e) =>
-                    setExitAction(e.target.value as "return_to_seller" | "forward_domestic" | "hold_uncommissioned")
-                  }
-                >
-                  <option value="forward_domestic">{copy("国内转寄", "Domestic forward without QC report")}</option>
-                  <option value="return_to_seller">{copy("退给卖家", "Return to seller before QC report")}</option>
-                  <option value="hold_uncommissioned">{copy("暂存为未委托库存", "Hold as uncommissioned inventory")}</option>
-                </select>
-              </label>
-              <label>
-                {copy("申请原因", "Exit reason")}
-                <select
-                  value={exitReason}
-                  onChange={(e) =>
-                    setExitReason(
-                      e.target.value as
-                        | "wrong_item"
-                        | "cancelled_before_inspection"
-                        | "uncommissioned_extra"
-                        | "seller_return_deadline"
-                        | "cannot_inspect",
-                    )
-                  }
-                >
-                  <option value="wrong_item">{copy("卖家发错商品", "Wrong item sent by seller")}</option>
-                  <option value="cancelled_before_inspection">{copy("检测开始前取消委托", "Order cancelled before inspection")}</option>
-                  <option value="uncommissioned_extra">{copy("超出委托的实物", "Uncommissioned extra items")}</option>
-                  <option value="seller_return_deadline">{copy("卖家退货期限临近", "Urgent seller return deadline")}</option>
-                  <option value="cannot_inspect">{copy("无法执行质检", "Cannot proceed with inspection")}</option>
-                </select>
-              </label>
-              {parcels.length > 0 && (
-                <label>
-                  {copy("关联包裹（选填）", "Related parcel (Optional)")}
-                  <select value={exitAdviceId} onChange={(e) => setExitAdviceId(e.target.value)}>
-                    <option value="">{copy("全部包裹", "All / Order level")}</option>
-                    {parcels.map((p: Row) => (
-                      <option key={p.advice_id} value={p.advice_id}>
-                        {p.tracking_norm}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
-              {exitAction !== "hold_uncommissioned" && (
-                <>
-                  <div className="fields">
-                    <label>
-                      {copy("收件人", "Destination recipient")}
-                      <input value={exitRecipient} onChange={(e) => setExitRecipient(e.target.value)} />
-                    </label>
-                    <label>
-                      {copy("联系电话", "Destination phone")}
-                      <input value={exitPhone} onChange={(e) => setExitPhone(e.target.value)} />
-                    </label>
-                  </div>
-                  <label>
-                    {copy("收件地址", "Destination address")}
-                    <input value={exitAddress} onChange={(e) => setExitAddress(e.target.value)} />
-                  </label>
-                </>
-              )}
-              <label>
-                {copy("补充说明", "Customer explanation note")}
-                <input
-                  value={exitCustomerNote}
-                  onChange={(e) => setExitCustomerNote(e.target.value)}
-                  placeholder={copy("例如，卖家发错颜色，需要改寄。", "e.g. Supplier shipped wrong color; forward to alternate bay…")}
-                />
-              </label>
-              <Action
-                sm
-                disabled={
-                  exitCustomerNote.trim().length < 2 ||
-                  (exitAction !== "hold_uncommissioned" &&
-                    (!exitRecipient.trim() || !exitPhone.trim() || !exitAddress.trim()))
-                }
-                run={async () => {
-                  const chosen = parcels.find((p: Row) => String(p.advice_id) === exitAdviceId);
-                  await request(`/orders/${encodeURIComponent(orderId)}/send-items/exit-request`, "POST", {
-                    reason: exitReason,
-                    exit_action: exitAction,
-                    customer_note: exitCustomerNote.trim(),
-                    ...(exitAdviceId ? { advice_id: exitAdviceId } : {}),
-                    ...(chosen?.package_id ? { package_id: String(chosen.package_id) } : {}),
-                    ...(exitAction !== "hold_uncommissioned"
-                      ? {
-                          destination: {
-                            recipient: exitRecipient.trim(),
-                            phone: exitPhone.trim(),
-                            address: exitAddress.trim(),
-                          },
-                        }
-                      : {}),
-                  });
-                  setExitCustomerNote("");
-                  setActionNotice(copy("已提交报告发布前处置申请。", "Submitted controlled pre-report exit request."));
-                  reloadAll();
-                }}
-              >
-                {copy("提交处置申请", "Request Pre-Report Exit")}
-              </Action>
-            </div>
-            {exitRequests.length > 0 && (
-              <div style={{ marginTop: 10 }}>
-                <strong className="small">{copy("已提交的处置申请", "Submitted Exit Requests")}</strong>
-                {exitRequests.map((er: Row) => (
-                  <div key={er.id} className="small muted" style={{ marginTop: 4 }}>
-                    <Tag tone={er.status === "approved_for_exit" || er.status === "completed" ? "green" : er.status === "rejected" ? "red" : "yellow"}>
-                      {String(er.status)}
-                    </Tag>{" "}
-                    {String(er.exit_action)} · {er.reason}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+          <CustomerEarlyExit key={orderId} orderId={orderId} units={data.exit_units??[]} fees={data.exit_fees??[]}
+            requests={exitRequests} busy={ctx.refreshing} focusCode={focusCode} refresh={reloadAll}/>
         </div>
       </Panel>
     </>

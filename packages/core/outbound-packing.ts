@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { assertOrdinaryDispatch, bindExitToBatch, retireExitTicket, validBoundExit } from "./pre-report-exit";
 import { activeDispatchBlockSql } from "./report-corrections";
 import { pool, transaction, type DB } from "../db";
 import { recordAddressUsage, resolveAddressForDispatch } from "./address-book";
@@ -134,6 +135,7 @@ export const consolidateDispatchSchema = z.object({
   item_ids: z.array(z.string().uuid()).min(1).max(100),
   exit_channel: z.enum(EXIT_CHANNELS),
   pre_report_exit_reason: z.enum(PRE_REPORT_EXIT_REASONS).optional(),
+  exit_request_id:z.string().uuid().optional(),
   address_book_id: z.string().uuid().optional(),
   address_snapshot_id: z.string().uuid().optional(),
   destination: destinationSchema.optional(),
@@ -187,6 +189,7 @@ export const reopenRepackSchema = z.object({
   new_address_book_id: z.string().uuid().optional(),
   new_address_snapshot_id: z.string().uuid().optional(),
   new_destination: destinationSchema.optional(),
+  exit_request_id:z.string().uuid().optional(),
 });
 
 export const listPickPackJobsSchema = z.object({
@@ -619,6 +622,7 @@ async function lockAndCheckItemsEligibility(
 
   // Report completion vs Pre-Report Legal Exit gate (R07)
   if (!opts.preReportExitReason) {
+    await assertOrdinaryDispatch(db,uniqueIds);
     for (const it of lockedItems) {
       if (!it.order_id) {
         throw new Problem(
@@ -627,19 +631,21 @@ async function lockAndCheckItemsEligibility(
           422,
         );
       }
-      const orderReady = ["report_ready", "action_pending", "cancelled", "closed"].includes(it.order_state ?? "");
+      const orderReady = ["report_ready", "action_pending", "closed"].includes(it.order_state ?? "");
       if (!orderReady) {
         const pubRel = (
           await db.query<{ id: string }>(
             `SELECT r.id
              FROM report_publish_releases r
              WHERE r.order_id = $1
+               AND (cardinality(r.free_storage_item_ids)=0 OR $2::uuid=ANY(r.free_storage_item_ids))
                AND NOT EXISTS (
                  SELECT 1 FROM report_release_status_overrides ov
                  WHERE ov.release_id = r.id AND ov.status = 'revoked'
                )
+             UNION ALL SELECT id FROM reports WHERE order_id=$1 AND published_version IS NOT NULL
              LIMIT 1`,
-            [it.order_id],
+            [it.order_id,it.id],
           )
         ).rows[0];
         if (!pubRel) {
@@ -651,101 +657,9 @@ async function lockAndCheckItemsEligibility(
         }
       }
     }
-  } else {
-    for (const it of lockedItems) {
-      if (opts.preReportExitReason === "uncommissioned_item") {
-        guard(
-          !it.order_id ||
-            ["uncommissioned", "extra_overage", "wrong_item_hold", "unmatched_isolated"].includes(
-              it.commission_state ?? "",
-            ),
-          "PRE_REPORT_EXIT_INVALID",
-          `Item '${it.code}' is commissioned under an active inspection order and cannot use 'uncommissioned_item' exit.`,
-          409,
-        );
-      } else if (opts.preReportExitReason === "wrong_item_received") {
-        const hasExc = it.order_id
-          ? (
-              await db.query<{ id: string }>(
-                `SELECT e.id FROM inspection_task_exceptions e
-                 JOIN inspection_tasks t ON t.id = e.task_id
-                 JOIN order_lines ol ON ol.id = t.order_line_id
-                 WHERE ol.order_id = $1 AND e.status = 'open'
-                 LIMIT 1`,
-                [it.order_id],
-              )
-            ).rows[0]
-          : undefined;
-        guard(
-          ["wrong_item_hold", "unmatched_isolated", "extra_overage"].includes(it.commission_state ?? "") ||
-            it.identity_state === "mismatch" ||
-            Boolean(hasExc),
-          "PRE_REPORT_EXIT_INVALID",
-          `Item '${it.code}' has no recorded wrong-item or identity-mismatch evidence for 'wrong_item_received' exit.`,
-          409,
-        );
-      } else if (opts.preReportExitReason === "over_received_surplus") {
-        guard(
-          ["extra_overage", "uncommissioned"].includes(it.commission_state ?? "") || it.order_state === "cancelled",
-          "PRE_REPORT_EXIT_INVALID",
-          `Item '${it.code}' is not surplus/over-received inventory.`,
-          409,
-        );
-      } else if (opts.preReportExitReason === "cancelled_before_inspection") {
-        const completedTasks = it.order_id
-          ? (
-              await db.query<{ id: string }>(
-                `SELECT t.id FROM inspection_tasks t
-                 JOIN order_lines ol ON ol.id = t.order_line_id
-                 WHERE ol.order_id = $1 AND t.state IN ('SUBMITTED', 'QA_APPROVED')
-                 LIMIT 1`,
-                [it.order_id],
-              )
-            ).rows[0]
-          : undefined;
-        guard(
-          it.order_state === "cancelled" && !completedTasks,
-          "PRE_REPORT_EXIT_INVALID",
-          `Item '${it.code}' requires pre-inspection cancelled order status for 'cancelled_before_inspection'.`,
-          409,
-        );
-      } else if (opts.preReportExitReason === "uninspectable_item") {
-        const openUninsp = it.order_id
-          ? (
-              await db.query<{ id: string }>(
-                `SELECT id FROM inspection_task_exceptions
-                 WHERE order_id = $1
-                   AND status IN ('open', 'escalated')
-                   AND exception_type IN ('uninspectable', 'sample_damage_discovered', 'destructive_test_blocked')
-                 LIMIT 1`,
-                [it.order_id],
-              )
-            ).rows[0]
-          : undefined;
-        guard(
-          ["damaged", "unusable"].includes(it.condition_state) || Boolean(openUninsp),
-          "PRE_REPORT_EXIT_INVALID",
-          `Item '${it.code}' does not qualify for 'uninspectable_item' pre-report exit.`,
-          409,
-        );
-      } else if (opts.preReportExitReason === "scope_change_declined") {
-        const declinedRev = it.order_id
-          ? (
-              await db.query<{ id: string }>(
-                `SELECT id FROM scope_revisions WHERE order_id = $1 AND accepted_at IS NULL LIMIT 1`,
-                [it.order_id],
-              )
-            ).rows[0]
-          : undefined;
-        guard(
-          it.order_state === "on_hold" || it.order_state === "cancelled" || Boolean(declinedRev),
-          "PRE_REPORT_EXIT_INVALID",
-          `Item '${it.code}' does not have an order hold, cancellation, or scope revision supporting 'scope_change_declined'.`,
-          409,
-        );
-      }
-    }
   }
+  // Early exit is checked by bindExitToBatch after resolving the actual
+  // destination. An order-wide incident is not authority for another unit.
 
   guard(
     lockedItems.every((i) => Boolean(i.warehouse_id)),
@@ -766,6 +680,7 @@ async function lockAndCheckItemsEligibility(
 
 export async function createCrossOrderConsolidationPlan(db: DB, actor: Actor, rawInput: unknown) {
   const input = consolidateDispatchSchema.parse(rawInput ?? {});
+  guard(!input.exit_request_id || input.pre_report_exit_reason,"PRE_REPORT_EXIT_INVALID","Specify the reviewed reason.",409);
   let orgId: string;
   if (actor.kind === "customer") {
     await requireCustomerActive(db, actor);
@@ -889,6 +804,12 @@ export async function createCrossOrderConsolidationPlan(db: DB, actor: Actor, ra
     [orgId, canonicalJson(destinationSnapshot), addressSnapshotId, legacyAction],
   );
 
+  if(input.pre_report_exit_reason) {
+    await bindExitToBatch(db,actor,input.exit_request_id,{
+      orgId,warehouseId,itemIds:input.item_ids,reason:input.pre_report_exit_reason,
+      channel:input.exit_channel,destination:destinationSnapshot,batchId:batchRow.id,
+    });
+  }
   for (const it of lockedItems) {
     const disp = await one<{ id: string }>(
       db,
@@ -907,6 +828,7 @@ export async function createCrossOrderConsolidationPlan(db: DB, actor: Actor, ra
           authorized_at: new Date().toISOString(),
           exit_channel: input.exit_channel,
           pre_report_exit_reason: input.pre_report_exit_reason ?? null,
+          ...(input.exit_request_id?{exit_request_id:input.exit_request_id}:{}),
           prepaid_label: sanitizedPrepaidLabelInfo?.verified === true,
           customer_note: input.customer_note ?? null,
         }),
@@ -2370,6 +2292,9 @@ export async function amendCustomerPacking(
   change: {remove: string[]; destination: Record<string, unknown> | null; snapshotId: string | null;
     reason: string; cancelled: boolean},
 ) {
+  const early=await db.query("SELECT request_id FROM pre_report_exit_dispatches WHERE batch_id=$1 ORDER BY revision DESC LIMIT 1",[job.dispatch_batch_id]);
+  guard(!early.rowCount || change.cancelled,"PRE_REPORT_EXIT_INVALID",
+    "Cancel this request or have a new address and item selection reviewed.",409);
   const liveBooking = await db.query(
     "SELECT 1 FROM outbound_carton_dispatches WHERE job_id=$1 AND dispatch_state<>'booking_cancelled' LIMIT 1",
     [job.id]);
@@ -2395,6 +2320,7 @@ export async function amendCustomerPacking(
        WHERE id=$1`,
     [job.id,change.cancelled ? "cancelled" : "repack_required",
      change.destination ? canonicalJson(change.destination) : null,change.snapshotId]);
+  if(early.rows[0] && change.cancelled)await retireExitTicket(db,actor,early.rows[0].request_id,job.org_id,"cancelled");
   await audit(db,actor,"amend_customer_packing","outbound_pick_pack_job",job.id,{
     batch_id:job.dispatch_batch_id,removed_item_ids:change.remove,cancelled:change.cancelled,
     destination_changed:Boolean(change.destination),reason:change.reason,
@@ -2425,6 +2351,7 @@ export async function reopenPackForRepackOrAddressChange(
       warehouse_id: string;
       dispatch_batch_id: string;
       exit_channel: ExitChannel;
+      pre_report_exit_reason:string|null;
       address_snapshot_id: string | null;
       destination_snapshot: Record<string, unknown>;
       active_quote_version_id: string | null;
@@ -2506,6 +2433,15 @@ export async function reopenPackForRepackOrAddressChange(
     );
   }
 
+  if(job.pre_report_exit_reason && (input.new_address_book_id || input.new_address_snapshot_id || input.new_destination)) {
+    const {rows}=await db.query<{item_id:string}>(
+      "SELECT item_id FROM dispatch_batch_items WHERE batch_id=$1 AND released_at IS NULL ORDER BY item_id",
+      [job.dispatch_batch_id]);
+    await bindExitToBatch(db,actor,input.exit_request_id,{
+      orgId:job.org_id,warehouseId:job.warehouse_id,itemIds:rows.map(r=>r.item_id),
+      reason:job.pre_report_exit_reason,channel:job.exit_channel,destination:nextDestination,batchId:job.dispatch_batch_id,
+    });
+  }
   await db.query(
     `UPDATE outbound_pick_pack_cartons
      SET status = 'voided', updated_at = now()
@@ -2601,6 +2537,7 @@ export async function evaluateOutboundJobReleaseEligibility(
     await db.query<{
       id: string;
       job_code: string;
+      pre_report_exit_reason:string|null;
       org_id: string;
       warehouse_id: string;
       dispatch_batch_id: string;
@@ -2659,6 +2596,9 @@ export async function evaluateOutboundJobReleaseEligibility(
   const sealedItemSet = new Set(sealedCartons.flatMap((c) => c.item_ids ?? []));
 
   const blockers: OutboundReleaseBlocker[] = [];
+  if(job.pre_report_exit_reason && remainingItemIds.length && !(await validBoundExit(db,jobId,remainingItemIds))) {
+    blockers.push({code:"PRE_REPORT_EXIT_INVALID",message:"Confirm the reviewed items, destination and exit authority."});
+  }
   const unpaidObligationIds: string[] = [];
   const disputedObligationIds: string[] = [];
   const refundedObligationIds: string[] = [];
@@ -3075,7 +3015,7 @@ export async function syncOutboundJobRelease(
     // A warehouse freeze isn't an unpaid customer balance. Keep paid time
     // stopped while operations resolves it, but do relock physical release.
     const financial = verdict.blockers.filter(b =>
-      !["ITEM_FROZEN_OR_BLOCKED","PACKING_INCOMPLETE","PREPAID_LABEL_REVIEW_REQUIRED","STORAGE_LEDGER_REVIEW_REQUIRED"].includes(b.code));
+      !["ITEM_FROZEN_OR_BLOCKED","PACKING_INCOMPLETE","PREPAID_LABEL_REVIEW_REQUIRED","STORAGE_LEDGER_REVIEW_REQUIRED","PRE_REPORT_EXIT_INVALID"].includes(b.code));
     // Only clocks individually restored from that paid history retain the
     // existing hold while finance resolves the missing pre-payment cycles.
     const storageOnly = financial.length>0 && financial.every(b=>b.code==="OVERDUE_STORAGE_UNPAID_BLOCKS_DISPATCH" ||

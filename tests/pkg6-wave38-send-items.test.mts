@@ -1043,12 +1043,57 @@ test("T38-5: Unclaimed parcel self-claim anti-duplicate/anti-conflict + R07 cont
     "POST",
     201,
   );
-  const exitId = exitReq.body.id as string;
+  const manualId = exitReq.body.id as string;
   assert.equal(exitReq.body.status, "pending_warehouse_review");
-
-  // Customer cannot self-approve staff exit review (403)
+  assert.equal(exitReq.body.physical_review_required,true);
+  await clientA.fetch(`/staff/exit-requests/${manualId}/review`, { decision: "approve", note: "self approve" }, "POST", 403);
+  // A pre-arrival cancellation request or an unclaimed parcel is not permission to ship.
+  const insufficient=await adminClient.fetch(`/staff/exit-requests/${manualId}/review`, {
+    decision:"approve",note:"No confirmed physical unit yet.",
+  },"POST",409);
+  assert.equal(insufficient.body.error.code,"PRE_REPORT_EXIT_INVALID");
+  const rejected=await adminClient.fetch(`/staff/exit-requests/${manualId}/review`,{
+    decision:"reject",note:"Please confirm the actual goods after the warehouse receives them.",
+  });
+  assert.equal(rejected.body.status,"rejected");
+  // A real receiving batch for two unassigned units on the paid order. The unclaimed parcel stays untouched.
+  const wh=randomUUID(),parcel=randomUUID(),unit=randomUUID(),peer=randomUUID();
+  await pool.query(`INSERT INTO warehouses(id,warehouse_code,name_zh,name_en,status)
+    VALUES($1,$2,'退寄仓','Early return warehouse','active')`,[wh,'WR38-'+wh.slice(0,6)]);
+  await pool.query(`INSERT INTO packages(id,code,org_id,warehouse_id,received_by,received_at,received_quantity,state,unpack_status)
+    VALUES ($1,$2,$3,$4,$5,now(),2,'stored','contents_mapped')`,[parcel,'P38-'+parcel.slice(0,6),customerA.orgId,wh,receivingId]);
+  for(const id of [unit,peer])await pool.query(`INSERT INTO warehouse_items
+    (id,code,org_id,package_id,service_group_id,commission_state,intake_batch_id,identity_state,condition_state,custody_state,received_at)
+    VALUES($1,$2,$3,$4,$5,'uncommissioned',$6,'pending','good','stored',now())`,
+    [id,'S38-'+id.slice(0,6),customerA.orgId,parcel,ordA.groupId,randomUUID()]);
+  const found=(await receivingClient.fetch(`/staff/packages/${parcel}/identify`,{
+    revision:1,mode:"wrong_item_exception",item_ids:[unit,peer],order_id:ordA.orderId,service_group_id:ordA.groupId,
+    note:"Two confirmed mismatched units for this order.",
+  })).body;
+  assert.equal(found.exception.item_id,null);
+  const options=(await clientA.fetch(`/orders/${ordA.orderId}/send-items`)).body.exit_units;
+  assert.deepEqual(options.map((r:{item_id:string})=>r.item_id).sort(),[unit,peer].sort());
+  const itemCode=options.find((r:{item_id:string})=>r.item_id===unit).code;
+  const detail=(await clientA.fetch("/me/inventory?code="+itemCode)).body.rows[0];
+  assert.equal(detail.order_no,null,"An exception is not an inspection assignment.");
+  assert.equal(detail.exit_order_no,ordA.orderPublicNo);
+  assert.equal(detail.needs_exit_review,true);
+  await clientB.fetch("/me/inventory?code="+itemCode,undefined,"GET",404);
+  const legacy=await clientA.fetch(`/me/items/${unit}/dispositions`,{
+    action:"to_domestic_address",destination:{recipient:"Owner",phone:"13800001234",address:"Shenzhen sorting hub"},
+    terms_version_id:randomUUID(),
+  },"POST",409);
+  assert.equal(legacy.body.error.code,"PRE_REPORT_EXIT_INVALID");
+  const scoped={item_ids:[unit],reason:"wrong_item",exit_action:"forward_domestic",customer_note:"Forward the confirmed wrong item",
+    destination:{recipient:"Forwarder Hub A",phone:"13800001234",address:"Shenzhen Baoan District Forwarder Bay 9"}};
+  const create=`/orders/${ordA.orderId}/send-items/exit-request`;
+  const withdrawn=(await clientA.fetch(create,scoped,"POST",201)).body;
+  await clientB.fetch(`/me/exit-requests/${withdrawn.id}/withdraw`,{reason:"Wrong customer."},"POST",404);
+  await clientA.fetch(`/me/exit-requests/${withdrawn.id}/withdraw`,{reason:"Need to correct address."});
+  await adminClient.fetch(`/staff/exit-requests/${withdrawn.id}/review`,{decision:"approve",note:"Not active."},"POST",409);
+  const exitId=(await clientA.fetch(create,scoped,"POST",201)).body.id;
   await clientA.fetch(`/staff/exit-requests/${exitId}/review`, { decision: "approve", note: "self approve" }, "POST", 403);
-
+  assert.equal((await pool.query("SELECT org_id FROM packages WHERE id=$1",[unPkgId])).rows[0].org_id,null);
   // Warehouse admin approves pre-report exit request
   const approved = await adminClient.fetch(`/staff/exit-requests/${exitId}/review`, {
     decision: "approve",

@@ -1,3 +1,4 @@
+import { auditedReceiptOrderSql } from "./pre-report-exit";
 import { projectInstructionHolds } from "./instruction-delta";
 import type { DB } from "../db";
 import { z } from "zod";
@@ -51,6 +52,20 @@ export async function items(db:DB,actor:Actor,options?:{page:number;filter:keyof
     (select t.tracking_norm from tracking_records t where t.package_id=p.id and t.direction='inbound' and t.closed_at is null order by t.generation desc limit 1) inbound_tracking_norm,
     (select max(sp.ends_at) from storage_periods sp where sp.item_id=w.id) paid_storage_until,
     a.order_line_id,e.declared_fields,o.id order_id,o.public_no order_no,o.state order_state,sl.code location_code,
+    CASE WHEN a.id IS NULL AND w.commission_state IN ('wrong_item_hold','extra_overage') AND w.custody_state IN ('stored','received')
+      THEN (SELECT c.public_no FROM LATERAL (${auditedReceiptOrderSql}) verified
+            JOIN orders c ON c.id=verified.order_id AND c.org_id=w.org_id
+            WHERE c.paid_at IS NOT NULL AND c.state NOT IN ('draft','awaiting_payment')
+              AND NOT EXISTS (SELECT FROM reports r WHERE r.order_id=c.id AND r.published_version IS NOT NULL)
+              AND NOT EXISTS (SELECT FROM report_publish_releases r WHERE r.order_id=c.id AND r.org_id=c.org_id
+                 AND (cardinality(r.free_storage_item_ids)=0 OR w.id=ANY(r.free_storage_item_ids))))
+      END AS exit_order_no,
+    (w.commission_state IN ('wrong_item_hold','extra_overage') OR (o.state='cancelled' AND o.paid_at IS NOT NULL
+      AND NOT EXISTS(SELECT FROM reports r WHERE r.order_id=o.id AND r.published_version IS NOT NULL)
+      AND NOT EXISTS(SELECT FROM report_publish_releases r WHERE r.order_id=o.id
+        AND (cardinality(r.free_storage_item_ids)=0 OR w.id=ANY(r.free_storage_item_ids))
+        AND NOT EXISTS(SELECT FROM report_release_status_overrides ov WHERE ov.release_id=r.id AND ov.status='revoked'))))
+      IS TRUE AS needs_exit_review,
     coalesce(
       case when exists(select 1 from reports r where r.order_id=o.id and r.published_version is not null)
         then (select m.id from media_assets m where m.item_id=w.id and m.kind='shot' and m.status='ready' and (m.result_id is not null or m.shot_code is not null or m.point_code is not null) order by m.captured_at asc nulls last,m.id asc limit 1) end,

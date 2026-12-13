@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { completeBoundExit } from "./pre-report-exit";
 import { transaction, type DB } from "../db";
 import { encryptSecret, requireStaffMfa } from "./auth";
 import {
@@ -1333,6 +1334,7 @@ async function executeHandoverCartonByScan(
     warehouse_id: string;
     dispatch_batch_id: string;
     exit_channel: string;
+    pre_report_exit_reason:string|null;
     prepaid_label_info: Record<string, unknown> | null;
     status: string;
   }>(db, `SELECT * FROM outbound_pick_pack_jobs WHERE id = $1 FOR UPDATE`, [jobId]);
@@ -1891,6 +1893,7 @@ async function executeHandoverCartonByScan(
     pickup_authorization_code: parsed.pickup_authorization_code ?? null,
     pickup_person_name: parsed.pickup_person_name ?? null,
   });
+  if(allBatchItemsHandedOver && job.pre_report_exit_reason)await completeBoundExit(db,actor,batch.id);
   const { noteSecondaryRefundHandover } = await import("./unified-receivables");
   await noteSecondaryRefundHandover(db, actor, job.org_id, shipment.id);
   await event(db, "shipment.handed_over", {

@@ -63,6 +63,7 @@ import { archiveTemplateVersion, bridgeAckSchema, cancelPrintJob, cloneLabelTemp
 import { addCartServiceGroup, addCartServiceGroupSchema, b2bProfileUpdateSchema, createCommerceCart, createCommerceCartSchema, freezeCartQuoteReceivableLinkSchema, freezeCommerceQuoteReceivableLink, getAdminCustomerB2bProfile, getCommerceCart, getCustomerB2bProfile, listCustomerProductHistory, precipitateCustomerProductHistory, precipitateHistoryProductSchema, resolveReceivingCodeAttribution, rotateCustomerReceivingCode, rotateReceivingCodeSchema, splitCustomerProductHistory, splitHistoryProductSchema, staffCustomerRestrictionSchema, updateAdminCustomerRestriction, updateCustomerB2bProfile, updateCustomerProductHistory, updateHistoryProductSchema } from "./commerce-domain";
 import { addCartFromHistorySchema, addCartFromProductHistory, applyCartModulesBatch, applyModulesBatchSchema, cartCheckoutSchema, deleteCartServiceGroup, duplicateCartServiceGroup, getActiveCustomerCart, getCustomerCommerceCatalog, listCustomerCallableGoldenSamples, listCustomerCommerceCarts, prepareCartCheckout, repriceCartSchema, repriceCommerceCart, updateCartServiceGroup, updateCartServiceGroupSchema, updateCommerceCart, updateCommerceCartSchema } from "./commerce-cart";
 import { cartPayInputSchema, executeCartPayment, executeRenewCartOrderQuote, getOrderPaymentContext, releaseExpiredCartCheckout, renewCartOrderQuoteSchema } from "./commerce-checkout";
+import { authorizeExitReview, listExitReviews, withdrawExitRequest, withdrawExitSchema } from "./pre-report-exit";
 import { createAttributionRequestSchema, createParcelAttributionRequest, createPreReportExitRequest, getOrderSendItemsContext, linkExistingParcelToOrderGroups, linkOrderParcelInputSchema, listCustomerAttributionRequests, parcelClaimJsonSchema, preReportExitRequestSchema, registerOrderParcels, registerOrderParcelsInputSchema, resolveAttributionRequestSchema, resolveParcelAttributionRequest, reviewPreReportExitRequest, reviewPreReportExitSchema, submitParcelClaim, updateOrderParcelBinding, updateOrderSendItemsPreferences, updateParcelBindingSchema, updateSendItemsPreferencesSchema } from "./send-items";
 import { initializeCapacitySlaDefaults } from "./capacity-sla-seed";
 import { calculateWorkloadAndSla, extendOrderSlaCommitment, getCapacityPolicyDetail, getOrderSlaCommitments, getWarehouseCapacityDashboard, listCapacitySlaPolicies, pauseOrderSlaCommitment, publishCapacityPolicy, resumeOrderSlaCommitment, retireCapacityPolicy, rollbackCapacityPolicy, saveCapacityPolicyDraft, startOrderSlaCommitment, submitCapacityPolicy } from "./capacity-sla-engine";
@@ -4594,14 +4595,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(method==="POST" && orderSendItemsPrefMatch) {
     return extraWrite(req,path,actor,updateSendItemsPreferencesSchema,(db,a,b)=>updateOrderSendItemsPreferences(db,a,idSchema.parse(orderSendItemsPrefMatch[1]),b));
   }
-  const orderExitReqMatch=path.match(/^\/orders\/([a-f0-9-]{36})\/send-items\/exit-request$/i);
-  if(method==="POST" && orderExitReqMatch) {
-    return extraWrite(req,path,actor,preReportExitRequestSchema,(db,a,b)=>createPreReportExitRequest(db,a,idSchema.parse(orderExitReqMatch[1]),b),201);
-  }
-  const staffExitReviewMatch=path.match(/^\/staff\/exit-requests\/([a-f0-9-]{36})\/review$/i);
-  if(method==="POST" && staffExitReviewMatch) {
-    return extraWrite(req,path,actor,reviewPreReportExitSchema,(db,a,b)=>reviewPreReportExitRequest(db,a,idSchema.parse(staffExitReviewMatch[1]),b));
-  }
+  if(path.includes("/exit-request"))return earlyExitRoutes(req,path,actor);
   const staffPkgAttrMatch=path.match(/^\/staff\/parcels\/([a-f0-9-]{36})\/attribution-requests$/i);
   if(method==="POST" && staffPkgAttrMatch) {
     return extraWrite(req,path,actor,createAttributionRequestSchema,(db,a,b)=>createParcelAttributionRequest(db,a,idSchema.parse(staffPkgAttrMatch[1]),b),201);
@@ -5763,7 +5757,9 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createCrossOrderConsolidationPlan(db,a,b),201);
   }
   if(path==="/staff/dispatch/pre-report-exit" && method==="POST") {
-    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createCrossOrderConsolidationPlan(db,a,b),201);
+    guard(actorRequired(actor).kind==="staff","FORBIDDEN","Staff access required.",403);
+    return extraWrite(req,path,actor,z.object({pre_report_exit_reason:z.string(),exit_request_id:z.string().uuid()}).passthrough(),
+      (db,a,b)=>createCrossOrderConsolidationPlan(db,a,b),201);
   }
   if(path==="/me/outbound-shipments" && method==="GET") {
     return json(await transaction(db=>listCustomerOutboundShipments(db,actorRequired(actor))));
@@ -6905,4 +6901,31 @@ export async function handle(req:Request,path:string) {
     const serverErr=json({error:{code:"SERVER_ERROR",message:"The operation failed. Retry or contact support."}},500);
     return isPrivatePublicRoute(path)?privateShareResponse(serverErr):serverErr;
   }
+}
+
+async function earlyExitRoutes(req:Request,path:string,actor:Actor|null):Promise<Response|null> {
+  const method=req.method;
+  const orderExitReqMatch=path.match(/^\/orders\/([a-f0-9-]{36})\/send-items\/exit-request$/i);
+  if(method==="POST" && orderExitReqMatch) {
+    return extraWrite(req,path,actor,preReportExitRequestSchema,(db,a,b)=>createPreReportExitRequest(db,a,idSchema.parse(orderExitReqMatch[1]),b),201);
+  }
+  if(method==="GET" && path==="/staff/exit-requests") {
+    return privateJson(await transaction(db=>listExitReviews(db,actorRequired(actor))));
+  }
+  const withdrawExitMatch=path.match(/^\/me\/exit-requests\/([a-f0-9-]{36})\/withdraw$/i);
+  if(method==="POST" && withdrawExitMatch) {
+    return extraWrite(req,path,actor,withdrawExitSchema,(db,a,b)=>withdrawExitRequest(db,a,idSchema.parse(withdrawExitMatch[1]),b));
+  }
+  const staffExitReviewMatch=path.match(/^\/staff\/exit-requests\/([a-f0-9-]{36})\/review$/i);
+  if(method==="POST" && staffExitReviewMatch) {
+    csrf(req);
+    const a=actorRequired(actor),id=idSchema.parse(staffExitReviewMatch[1]);
+    const key=idSchema.parse(req.headers.get("idempotency-key")),body=reviewPreReportExitSchema.parse(await input(req));
+    return privateJson(await transaction(async db=>{
+      // Never replay a former supervisor's receipt after a warehouse transfer.
+      await authorizeExitReview(db,a,id);
+      return idempotent(db,a.id+":"+path,key,body,()=>reviewPreReportExitRequest(db,a,id,body));
+    }));
+  }
+  return null;
 }
