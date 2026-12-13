@@ -17,5 +17,9 @@ test("unverified, unsafe and malformed monetary inputs do not display as a real 
   for (const input of [null, undefined, "", "0.2", " ", NaN, Infinity, false, [], {}, -1, Number.MAX_SAFE_INTEGER + 1]) {
     assert.equal(formatAiBillingMinor(input, "USD", en), "—");
   }
-  for (const currency of [null, "", "usd", "US", "BAD CODE"]) assert.equal(formatAiBillingMinor(0, currency, zh), "—");
+  for (const currency of [null, "", "usd", "US", "ZZZ", "BAD CODE"]) assert.equal(formatAiBillingMinor(0, currency, zh), "—");
+});
+
+test("large safe integers are formatted to the exact cent", () => {
+  assert.match(spaced(formatAiBillingMinor(Number.MAX_SAFE_INTEGER, "USD", en)), /^USD 90,071,992,547,409\.91 /);
 });
