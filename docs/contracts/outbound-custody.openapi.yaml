@@ -138,6 +138,50 @@ paths:
           $ref: '#/components/responses/JobDetail'
         default:
           $ref: '#/components/responses/Error'
+  /shipments/{id}:
+    get:
+      operationId: getCustomerShipmentReceipt
+      summary: Read the handed-over shipment from a customer notification
+      description: Only shipments handed over in the authenticated customer's organization are visible.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Warehouse handover, not a carrier tracking query
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomerShipmentReceipt'
+        default:
+          $ref: '#/components/responses/Error'
+  /orders/{order_id}/shipments/{id}:
+    get:
+      operationId: getCustomerOrderShipmentReceipt
+      summary: Read a handed-over shipment linked to a customer order
+      description: |
+        Both records must belong to the customer's organization. At least one
+        shipped item must have belonged to this order at the time of handover.
+      parameters:
+        - in: path
+          name: order_id
+          required: true
+          schema: {type: string, format: uuid}
+        - in: path
+          name: id
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: The same shipment receipt as the direct customer link
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomerShipmentReceipt'
+        default:
+          $ref: '#/components/responses/Error'
 components:
   securitySchemes:
     cookieSession:
@@ -283,3 +327,52 @@ components:
         checked_at:
           type: string
           format: date-time
+    CustomerShipmentReceipt:
+      type: object
+      additionalProperties: false
+      required: [id, batch_id, carrier_code, state, tracking_norm, shipped_at, weight_g, action, destination_snapshot, pickup_receipt, tracking_available, items]
+      properties:
+        id: {type: string, format: uuid}
+        batch_id: {type: string, format: uuid}
+        carrier_code: {type: [string, 'null']}
+        state: {type: string}
+        tracking_norm: {type: [string, 'null']}
+        shipped_at: {type: string, format: date-time}
+        weight_g: {type: integer, minimum: 1}
+        action:
+          type: string
+          description: Original dispatch batch action, not proof of the pickup method.
+        destination_snapshot:
+          type: [object, 'null']
+          description: Original delivery destination for ordinary shipments. Null for an authorized pickup.
+        pickup_receipt:
+          description: |
+            Only the verified, signed handoff for this shipment, batch and organization
+            supplies a receipt. Never infer pickup from a missing waybill or a booking.
+            No credential, contact, identity document or evidence identifiers are returned.
+          anyOf:
+            - type: 'null'
+            - type: object
+              additionalProperties: false
+              required: [channel, signed_at, item_count]
+              properties:
+                channel:
+                  type: string
+                  enum: [customer_self_pickup, forwarder_pickup, customer_courier_pickup]
+                signed_at: {type: string, format: date-time}
+                item_count: {type: integer, minimum: 1}
+        tracking_available:
+          type: boolean
+          description: |
+            True only with a real waybill and an open tracking record for this
+            shipment and organization. Self and consolidator pickup do not have
+            carrier tracking. A customer-arranged courier can have it.
+        items:
+          type: [array, 'null']
+          items:
+            type: object
+            additionalProperties: false
+            required: [code, returned_at]
+            properties:
+              code: {type: string}
+              returned_at: {type: [string, 'null'], format: date-time}
