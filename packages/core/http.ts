@@ -21,7 +21,7 @@ import { openingSetup } from "./opening-setup";
 import { activateLegalEntity, createLegalEntityDraft, createMerchantInstance, evaluateOpeningReadinessMatrix, legalEntityCreateSchema, listLegalEntities, listMerchantInstances, merchantInstanceCreateSchema, merchantInstanceStatusSchema, retireLegalEntity, transitionMerchantInstanceStatus } from "./legal-merchants";
 import { changeStaffPassword, lockStaffControlSession, staffPasswordChangeSchema } from "./staff-password";
 import { acceptStaffInvitation, createAndInviteStaff, getStaffDetail, listStaffDirectory, offboardStaffAccount, previewStaffInvitation, resendStaffInvitation, revokeAllStaffSessions, revokeStaffInvitation, staffAcceptInviteSchema, staffInviteSchema, staffOffboardSchema, startStaffInvitationMfa } from "./staff-lifecycle";
-import { archiveRbacRole, assignCustomRoleToStaff, computeEffectiveStaffPermissions, createCustomRbacRoleDraft, listRbacRoles, previewRbacRoleImpact, publishRbacRole, rbacAssignmentSchema, rbacRoleDraftSchema, removeCustomRoleFromStaff } from "./rbac-admin";
+import { rbacRevisionSchema, rbacRevisionDecisionSchema, writeRoleRevision, archiveRbacRole, assignCustomRoleToStaff, computeEffectiveStaffPermissions, createCustomRbacRoleDraft, listRbacRoles, previewRbacRoleImpact, publishRbacRole, rbacAssignmentSchema, rbacRoleDraftSchema, removeCustomRoleFromStaff } from "./rbac-admin";
 import { createAddressSnapshot, createAddressSnapshotSchema, createRegionAlias, getActiveRegionOverview, getAddressSnapshot, getRegionDetail, importRegionDatasetDraft, listRegionChildren, listRegionDatasetVersions, parseChineseAddress, parseChineseAddressSchema, publishRegionDatasetVersion, regionAliasCreateSchema, regionChildrenQuerySchema, admitRegionImport, readRegionImport, regionPathValidateSchema, regionSearchQuerySchema, revokeRegionAlias, rollbackRegionDatasetVersion, searchRegions, validateRegionPath } from "./regions";
 import { adjustConsumableStock, archiveWarehouse, batchCreateWarehouseBins, binGovernanceSchema, consumableAdjustSchema, consumableCreateSchema, containerCreateSchema, containerMoveSchema, createAndDispatchTransfer, createPackagingConsumable, createWarehouse, createWarehouseContainer, createWarehouseZone, getWarehouseDetail, listPackagingConsumables, listWarehouses, locationReserveSchema, moveOrNestContainer, previewWarehouseDeactivationImpact, receiveWarehouseTransfer, recommendEmptyLocations, recommendLocationsQuerySchema, releaseLocationReservation, reserveLocationSpace, transferDispatchSchema, transferReceiveSchema, updateBinGovernance, updateWarehouseControls, warehouseBinBatchSchema, warehouseControlsSchema, warehouseCreateSchema, warehouseZoneCreateSchema } from "./warehouses";
 import { claimDeviceLease, createWorkstation, decideDeviceAuthorization, deviceAccessPolicySchema, deviceCalibrationOrFaultSchema, deviceDecisionSchema, deviceHeartbeat, deviceHeartbeatSchema, deviceLeaseClaimSchema, devicePreregisterSchema, deviceRequestSchema, deviceRevokeSchema, evaluateServiceSellability, getDeviceAccessPolicy, grantOrUpdateSkill, listDeviceAuthRequests, listDevices, listInspectorSkills, listStaffOwnNotifications, listWorkstations, markStaffNotificationRead, preregisterDevice, recordDeviceCalibrationOrFault, releaseDeviceLease, requestDeviceAuthorization, revokeDevice, revokeSkillGrant, sellabilityQuerySchema, setDeviceAccessPolicy, skillGrantSchema, skillRevokeSchema, updateWorkstationStatus, workstationCreateSchema, workstationStatusSchema } from "./workstations-devices";
@@ -2856,6 +2856,17 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const rbacImpact=path.match(/^\/staff\/admin\/rbac\/roles\/([a-f0-9-]{36})\/impact$/i);
   if(method==="GET" && rbacImpact) {
     return json(await transaction(db=>previewRbacRoleImpact(db,actorRequired(actor),idSchema.parse(rbacImpact[1]))));
+  }
+  const rbacRevisionRoute = path.match(/^\/staff\/admin\/rbac\/roles\/([a-f0-9-]{36})\/revisions(?:\/([a-f0-9-]{36})\/decision)?$/i);
+  if (method==="POST" && rbacRevisionRoute) {
+    csrf(req);
+    const a=actorRequired(actor), roleId=idSchema.parse(rbacRevisionRoute[1]);
+    const key=idSchema.parse(req.headers.get("idempotency-key")), raw=await input(req);
+    const command=rbacRevisionRoute[2]
+      ? {...rbacRevisionDecisionSchema.parse(raw),revision_id:idSchema.parse(rbacRevisionRoute[2]).toLowerCase()}
+      : rbacRevisionSchema.parse(raw);
+    return json(await transaction(db=>writeRoleRevision(db,a,roleId,command,key,hash(getCookie(req,"session")))),
+      rbacRevisionRoute[2] ? 200 : 201);
   }
   const rbacPublish=path.match(/^\/staff\/admin\/rbac\/roles\/([a-f0-9-]{36})\/publish$/i);
   if(method==="POST" && rbacPublish) {

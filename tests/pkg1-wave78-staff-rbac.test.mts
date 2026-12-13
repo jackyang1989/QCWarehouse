@@ -1388,3 +1388,159 @@ test("T78-7: employee password rotation requires both current credentials and at
     assert(!retained.includes(secret));
   assert.equal((await pool.query("select 1 from idempotency_keys where scope like '%/staff/me/password%'")).rowCount,0);
 });
+
+test("TASK-180 · revision impact, independent review, concurrent replay and live control revocation",async()=>{
+  const {client:author,userId:authorId}=await createSuperAdmin("rev-author");
+  const {client:reviewer,userId:reviewerId}=await createSuperAdmin("rev-review");
+  const {client:responder}=await createSuperAdmin("rev-response");
+  const site=randomUUID(), nextSite=randomUUID();
+  await pool.query(`insert into warehouses(id,warehouse_code,name_zh,name_en,status,allow_fulfillment,allow_dispatch)
+    values ($1,'W78-R1','一号仓','Site One','active',true,true),($2,'W78-R2','二号仓','Site Two','active',true,true)`,[site,nextSite]);
+  const email="rev-employee-"+randomUUID()+"@qcw.test",password="Verify-78!"+randomUUID();
+  const invited=await author.fetch("/staff/admin/employees",{
+    display_name:"Revision inspector",work_email:email,roles:["inspector"],allowed_warehouse_ids:[site,nextSite],
+  },"POST",201);
+  const id=invited.user_id, token=invited.activation_token, first=new Client();
+  const mfa=await first.fetch("/staff/invitations/start-mfa",{token});
+  const {recovery_codes_once:codes}=await first.fetch("/staff/invitations/accept",{
+    token,password,totp_code:generateTotp(mfa.totp_secret_hex,-30),
+  });
+  const me="/staff/me/effective-permissions", roles="/staff/admin/rbac/roles", assign="/staff/admin/rbac/assignments";
+  const login=(client:Client,index:number)=>client.fetch("/staff/auth/login",{email,password,recovery_code:codes[index]});
+  const preset=(await author.fetch(roles)).roles.find((r:{role_code:string})=>r.role_code==="receiver");
+  assert(preset.is_system_preset && preset.permissions.includes("warehouse.intake"));
+  const draft=await author.fetch(roles,{
+    role_code:"w78_rev_packing",display_name_zh:"包装协作",display_name_en:"Packing support",
+    permissions:["logistics.pick_pack","notifications.read_own"],
+  },"POST",201);
+  const base=roles+"/"+draft.id, revisions=base+"/revisions", impact=base+"/impact";
+  const proposal={
+    base_version:1,display_name_zh:"收货协作",display_name_en:"Receiving support",
+    permissions:["warehouse.intake","notifications.read_own"],reason:"Replace packing with intake duties",
+  };
+  const approve=(view:{impact_hash:string})=>({
+    decision:"approve",reason:"Checked staff, duties and site scope",impact_hash:view.impact_hash,
+  });
+  const url=(revision:{id:string})=>revisions+"/"+revision.id+"/decision";
+  await author.fetch(roles+"/"+preset.id+"/revisions",proposal,"POST",409);
+  await author.fetch(revisions,proposal,"POST",409);
+  await reviewer.fetch(base+"/publish",{reason:"Independent review of the initial version"});
+  await author.fetch(assign,{role_id:draft.id,user_id:id,warehouse_scope:[site]});
+  await login(first,0);
+  const before=await first.fetch(me);
+  assert(before.permissions.includes("logistics.pick_pack") && !before.permissions.includes("warehouse.intake"));
+  assert.deepEqual(before.allowed_warehouse_ids,[site]);
+  await first.fetch(revisions,proposal,"POST",403);
+  await first.fetch(impact,undefined,"GET",403);
+  await author.fetch(revisions,{...proposal,permissions:["not_in_the_catalog"]},"POST",422);
+  await author.fetch(revisions,{...proposal,base_version:2},"POST",409);
+  await author.fetch(revisions,{...proposal,permissions:[...draft.permissions].reverse(),
+    display_name_zh:draft.display_name_zh,display_name_en:draft.display_name_en},"POST",422);
+  const proposalKey=randomUUID();
+  const pending=await author.fetch(revisions,proposal,"POST",201,proposalKey);
+  assert.equal(pending.status,"pending");
+  assert.deepEqual(await author.fetch(revisions,proposal,"POST",201,proposalKey),pending);
+  await author.fetch(revisions,{...proposal,reason:"Different payload with same key"},"POST",409,proposalKey);
+  await author.fetch(revisions,proposal,"POST",409);
+  await reviewer.fetch(base+"/publish",{reason:"Cannot bypass a pending proposal"},"POST",409);
+  await reviewer.fetch(base+"/archive",{},"POST",409);
+  assert.deepEqual(await first.fetch(me),before);
+  const preview=await reviewer.fetch(impact), ownView=await author.fetch(impact);
+  assert.equal(preview.version,1);
+  assert.equal(preview.pending.id,pending.id);
+  assert.deepEqual(preview.pending.added,["warehouse.intake"]);
+  assert.deepEqual(preview.pending.removed,["logistics.pick_pack"]);
+  assert.equal(preview.affected_staff_count,1);
+  assert.deepEqual(preview.assignments[0].effective_warehouses,[site]);
+  assert.deepEqual(preview.assignments[0].added,["warehouse.intake"]);
+  assert.deepEqual(preview.assignments[0].removed,["logistics.pick_pack"]);
+  assert(!JSON.stringify(preview).includes(email));
+  assert.doesNotMatch(JSON.stringify(preview),/password_hash|mfa_secret|recovery_code|token_hash/);
+  assert.notEqual(preview.impact_hash,ownView.impact_hash);
+  await author.fetch(url(pending),approve(ownView),"POST",403);
+  await reviewer.fetch(url(pending),approve(ownView),"POST",409);
+  await reviewer.fetch(url(pending),{...approve(preview),decision:"withdraw"},"POST",403);
+  await reviewer.fetch(url(pending),{...approve(preview),reason:" "},"POST",422);
+
+  // Same headcount and role version; a site change still invalidates the review.
+  await author.fetch(assign,{role_id:draft.id,user_id:id,warehouse_scope:[nextSite]});
+  await first.fetch(me,undefined,"GET",401);
+  const stale=await reviewer.fetch(url(pending),approve(preview),"POST",409);
+  assert.equal(stale.error.code,"ROLE_REVISION_STALE");
+  const second=new Client();
+  await login(second,1);
+  const active=(await second.fetch("/staff/mobile/mode-switch",{mode:"handheld_mobile",warehouse_id:nextSite})).session;
+  const readState=async()=>(await pool.query(`select u.auth_version,
+      (select count(*)::int from sessions where user_id=u.id and revoked_at is null) sessions,
+      (select status from mobile_terminal_sessions where id=$2) mobile,
+      (select count(*)::int from audit_events where entity_id=$1 and action='apply_rbac_role_revision') changes
+    from users u where u.id=$1`,[id,active.id])).rows[0];
+  const old=await readState();
+  assert.equal(old.mobile,"active");
+  assert.equal(old.sessions,1);
+  const fresh=await reviewer.fetch(impact);
+  assert.deepEqual(fresh.assignments[0].effective_warehouses,[nextSite]);
+  assert.notEqual(fresh.impact_hash,preview.impact_hash);
+  const key=randomUUID(), decision=approve(fresh);
+  const results=await Promise.all([0,1].map(()=>reviewer.fetch(url(pending),decision,"POST",200,key)));
+  assert.deepEqual(results[0],results[1]);
+  assert.equal(results[0].status,"approved");
+  assert.equal(results[0].version,2);
+  assert.equal(results[0].affected_users,1);
+  assert.equal(results[0].revoked_sessions,1);
+  await reviewer.fetch(url(pending),decision,"POST",409);
+  assert.deepEqual(await readState(),{auth_version:old.auth_version+1,sessions:0,mobile:"revoked",changes:1});
+  await second.fetch(me,undefined,"GET",401);
+  const third=new Client();
+  await login(third,2);
+  const after=await third.fetch(me);
+  assert(after.permissions.includes("warehouse.intake") && !after.permissions.includes("logistics.pick_pack"));
+  assert(after.permissions.includes("qc.execute"));
+  assert(after.mobile_modules.includes("mobile_intake_scan") && !after.mobile_modules.includes("mobile_pack_handover"));
+  assert.deepEqual(after.allowed_warehouse_ids,[nextSite]);
+  const latest=await reviewer.fetch(impact);
+  assert.equal(latest.pending,undefined);
+  assert.deepEqual(latest.versions.map((v:{version:number})=>v.version),[2,1]);
+  assert.deepEqual(latest.versions[1].permissions,draft.permissions);
+  assert.deepEqual(latest.versions[0].permissions,[...proposal.permissions].sort());
+  const history=(await pool.query(`select changed_by,approved_by from rbac_role_versions where role_id=$1 and version=2`,[draft.id])).rows;
+  assert.deepEqual(history,[{changed_by:authorId,approved_by:reviewerId}]);
+  await assert.rejects(pool.query("update rbac_role_versions set change_reason='edit' where role_id=$1 and version=1",[draft.id]),{code:"55000"});
+  await assert.rejects(pool.query("delete from rbac_role_revisions where id=$1",[pending.id]),{code:"55000"});
+
+  // An affected live assignment is never auto-transferred or silently dropped.
+  const dispatch="/staff/dispatch/work-items";
+  const task=(await author.fetch(dispatch,{warehouse_id:nextSite,task_domain:"receiving",source_entity_id:"W78-REV-ITEM",
+    required_role:"inspector"},"POST",201)).work_item;
+  await author.fetch(dispatch+"/"+task.id+"/assign",{assignee_id:id,reason:"Inspection at receiving"});
+  const removal={...proposal,base_version:2,permissions:["notifications.read_own"],reason:"Review intake after handover"};
+  const risky=await author.fetch(revisions,removal,"POST",201);
+  const held=await reviewer.fetch(impact);
+  assert.equal(held.assignments[0].handover_required,true);
+  const blocked=await reviewer.fetch(url(risky),approve(held),"POST",409);
+  assert.equal(blocked.error.code,"ROLE_REVISION_HANDOVER_REQUIRED");
+  assert.equal((await pool.query("select current_assignee_id from dispatch_work_items where id=$1",[task.id])).rows[0].current_assignee_id,id);
+  await reviewer.fetch(url(risky),{...approve(held),decision:"reject",reason:"Hand over the receiving task first"});
+  const another=await author.fetch(revisions,removal,"POST",201);
+  const withdrawal=await author.fetch(url(another),{...approve(await author.fetch(impact)),decision:"withdraw",reason:"Wait for handover"});
+  assert.equal(withdrawal.status,"withdrawn");
+  assert.deepEqual((await author.fetch(impact)).decisions.map((d:{status:string})=>d.status),["withdrawn","rejected","approved"]);
+  assert.deepEqual(await third.fetch(me),after);
+
+  // A cached create or decision cannot stand in for fresh MFA and a live owner session.
+  const delayedMfa=await reviewer.pendingControl(url(pending),decision,key);
+  await pool.query("update sessions set mfa_at=now()-interval '16 minutes' where user_id=$1 and revoked_at is null",[reviewerId]);
+  const expired=await delayedMfa();
+  assert.equal(expired.status,403);
+  assert.equal((await expired.json()).error.code,"STAFF_REAUTH_REQUIRED");
+  const delayedProposal=await author.pendingControl(revisions,proposal,proposalKey);
+  const delayedDecision=await reviewer.pendingControl(url(pending),decision,key);
+  for(const user of [authorId,reviewerId]) {
+    await responder.fetch("/staff/admin/employees/"+user+"/revoke-sessions",{reason:"Emergency staff session revocation"});
+  }
+  for(const response of await Promise.all([delayedProposal(),delayedDecision()])) {
+    assert.equal(response.status,401);
+    assert.equal((await response.json()).error.code,"SIGN_IN_REQUIRED");
+  }
+  assert.equal((await readState()).changes,1);
+});
