@@ -17,6 +17,17 @@
 }
 .columns > * { grid-template-columns: minmax(0, 1fr); }
 
+.summaryActions, .summaryActions > :global(.tag) {
+  min-width: 0;
+  max-width: 100%;
+}
+.summaryActions > :global(.tag) {
+  display: block;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .jumps { display: none; }
 /* A frozen diagram may carry pixel dimensions. Its rendered viewport and
    the interactive overlay must use exactly the same scale and aspect. */

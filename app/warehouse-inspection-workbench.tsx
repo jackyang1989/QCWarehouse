@@ -836,7 +836,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
               : say("本件无按变体分配的加项", "No variant-specific add-ons for this item")}
           </div>}
         </div>
-        <div className="actions" style={{ alignItems: "center" }}>
+        <div className={`actions ${layout.summaryActions}`}>
           <Tag tone={data.state === "IN_PROGRESS" ? "blue" : data.state === "SUBMITTED" ? "green" : "yellow"}>
             {formatStateLabel(String(data.state))}
           </Tag>
