@@ -102,9 +102,9 @@ export function AiReservationEvidenceActions({ row, copy, refreshing, reload, no
           <option value="provider_confirmation">{copy("Provider confirmation", "供应商书面确认")}</option>
         </select>
       </label>
-      <label>{copy("Statement or confirmation reference", "账单或确认单编号")}<input name="provider_invoice_ref" required maxLength={120} /></label>
-      <label>{copy("Evidence line reference", "凭证明细行编号")}<input name="provider_line_ref" required maxLength={120} /></label>
-      <label>{copy("Provider attempt reference", "供应商本次尝试编号")}<input name="provider_attempt_ref" required maxLength={120} /></label>
+      <label>{copy("Statement or confirmation reference", "账单或确认单编号")}<input name="provider_invoice_ref" required pattern="[A-Za-z0-9][A-Za-z0-9._:\-]{0,127}" maxLength={128} /></label>
+      <label>{copy("Evidence line reference", "凭证明细行编号")}<input name="provider_line_ref" required pattern="[A-Za-z0-9][A-Za-z0-9._:\-]{0,127}" maxLength={128} /></label>
+      <label>{copy("Provider attempt reference", "供应商本次尝试编号")}<input name="provider_attempt_ref" required pattern="[A-Za-z0-9][A-Za-z0-9._:\-]{0,127}" maxLength={128} /></label>
       <label>{copy("Billing period (YYYY-MM)", "账期（YYYY-MM）")}<input name="billing_period" required placeholder="YYYY-MM" pattern="[0-9]{4}-(0[1-9]|1[0-2])" maxLength={7} /></label>
       <label>{copy("Documented outcome", "凭证确认的结果")}
         <select name="outcome" required value={outcome} onChange={e => setOutcome(e.target.value as typeof outcome)}>
@@ -119,7 +119,7 @@ export function AiReservationEvidenceActions({ row, copy, refreshing, reload, no
     {pending && <>
       <p className="small">{copy("Awaiting independent review", "等待独立复核")}{" · "}
         <code>{String(pending.provider_invoice_ref)} / {String(pending.provider_line_ref)}</code>
-        {" · "}{String(pending.billed_cents)} USD cents</p>
+        {" · "}{String(pending.billed_cents)} {copy("US cents", "美分")}</p>
       {pending.can_review === true ? <Form idempotent disabled={refreshing}
         label={copy("Record independent review", "记录独立复核决定")}
         run={async (f, key) => {
@@ -145,7 +145,7 @@ export function AiReservationEvidenceActions({ row, copy, refreshing, reload, no
         </label>
         {decision === "confirm" && <>
           <label>{copy("Independently enter the attempt reference from the provider", "从供应商原始记录独立填写本次尝试编号")}
-            <input name="provider_attempt_ref" required maxLength={120} />
+            <input name="provider_attempt_ref" required pattern="[A-Za-z0-9][A-Za-z0-9._:\-]{0,127}" maxLength={128} />
           </label>
           <SourceDigestFields copy={copy} />
           <label><input name="exact" type="checkbox" required />{" "}{copy("I verified this source, exact attempt and amount.", "我已核对供应商原始凭证、本次唯一尝试和金额。")}</label>

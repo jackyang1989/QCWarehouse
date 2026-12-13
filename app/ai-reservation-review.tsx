@@ -61,6 +61,7 @@ export function AiReservationReview({ ledger, returnTo }: {
                 {row.billed_cents != null ? ` · ${row.billed_cents} ${row.currency ?? ""}` : ""}</dd>
             </>}
           </dl>
+                  {row.evidence_source === "manual_verified" && <p className="small">{copy("Verified independently by staff, not automatically by the provider.", "此凭证由员工独立人工复核，不是供应商自动验真。")}</p>}
           <AiReservationEvidenceActions key={String(row.pending_submission?.submission_id ?? row.reservation_id)} row={row} copy={copy} refreshing={ledger.refreshing} reload={ledger.reload} notice={setBillingNotice} />
           {ready && (noCharge || charged) && <Form
             key={String(row.evidence_id)} idempotent disabled={ledger.refreshing}
