@@ -11,7 +11,7 @@ import { Problem, audit, event, guard, idempotent, lock, one, revision, role, ty
 import { validCarrier, waybill } from "./intake";
 import { correctStaffTracking } from "./logistics";
 import { approvedReturnRate, lockReturnStorageTerms, openReviewedReturnSegment } from "./ordinary-storage";
-import { evaluateOutboundJobReleaseEligibility, syncOutboundJobRelease } from "./outbound-packing";
+import { evaluateOutboundJobReleaseEligibility, settlementTimes, syncOutboundJobRelease } from "./outbound-packing";
 import { recordPostClosureEventInternal } from "./post-closure-events";
 import { assertZonePurpose, requireSpace } from "./storage";
 
@@ -1226,22 +1226,7 @@ export async function assertHandoverFacts(db: DB, params: {
        FROM audit_events WHERE actor_type='staff' AND entity_id IN ($1,$2)`, [p.shipmentId,params.batchId,p.quoteId]);
     times.push(t.packed,t.quoted,p.paidAt,p.acceptedAt);
   }
-  if (params.obligationIds.length) {
-    const receipts = (await db.query<{ settled: Date | null }>(
-      `SELECT CASE WHEN o.applied_payment_intent_id IS NOT NULL THEN (
-           SELECT s.paid_at FROM billing_payment_allocations a
-             JOIN billing_statements s ON s.id=a.statement_id AND s.applied_payment_intent_id=a.payment_intent_id
-            WHERE a.payment_intent_id=o.applied_payment_intent_id AND a.obligation_id=o.id AND a.org_id=o.org_id
-              AND a.currency=o.currency AND a.allocated_cents=o.amount_cents
-         ) WHEN pg_input_is_valid(o.free_authorization->>'authorized_at','timestamptz')
-           THEN (o.free_authorization->>'authorized_at')::timestamptz END AS settled
-       FROM receivable_obligations o WHERE o.org_id=$1 AND o.id=ANY($2::uuid[])
-         AND o.state='paid' AND o.voided_at IS NULL`,
-      [params.orgId,params.obligationIds],
-    )).rows;
-    if (receipts.length !== params.obligationIds.length) times.push(null);
-    times.push(...receipts.map(r=>r.settled));
-  }
+  times.push(...await settlementTimes(db,params));
   guard(times.every(t=>t && Number.isFinite(t.getTime())),"HANDOVER_EVIDENCE_REQUIRED",
     "Verify the receipt, authorization, packing, quote and settlement times before physical handover.",409);
   const at = params.handed.getTime();

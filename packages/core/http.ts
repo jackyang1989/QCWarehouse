@@ -190,7 +190,7 @@ import {
   retryNotificationChannelDelivery,
   sendCorrectionNotification,
 } from "./notifications-center";
-import { acceptQuote, amendDispatchBatch, calculateShippingPreview, cancelDisposition, checkStorageReminders, closeCompletedOrder, confirmBatch, handover, instruct, packShipment, planBatch, publishShippingRate, quoteBatch, readDispatchBatch, receiveReturn, releaseReferenceSample, storageQuote } from "./dispatch";
+import { acceptQuote, amendDispatchBatch, calculateShippingPreview, cancelDisposition, checkStorageReminders, closeCompletedOrder, confirmBatch, handover, instruct, LegacyCustodyHold, packShipment, planBatch, publishShippingRate, quoteBatch, readDispatchBatch, receiveReturn, releaseReferenceSample, storageQuote } from "./dispatch";
 import { archiveCustomerAddress, archiveCustomerAddressSchema, createCustomerAddress, getCustomerAddressDetail, listCustomerAddresses, listStaffOrgAddressSnapshots, parseCustomerAddress, setDefaultForwarderAddress, setDefaultForwarderSchema, staffCopyAddressSchema, staffCopyAddressSnapshot, updateCustomerAddress } from "./address-book";
 import { chargeReceipt, checkout, demoPay, orderPayment, orderRefundPayments, refundApprove, refundReject, refundRequest, resolvePaymentDispute, stripeEvent, verifyStripeWithContext } from "./payments";
 import { getMerchantInstanceImpact, listMerchantInstanceObligations, listPaymentMerchantInstances, purgeExpiredRawWebhookPayloads, reconcileByMerchant, reconcileByMerchantCsv, reconcileByMerchantFilterSchema, revokeMerchantInstanceSecret, revokeMerchantSecretSchema, saveMerchantInstanceSecret, saveMerchantSecretSchema, switchPrimaryMerchantInstance, switchPrimaryMerchantSchema, testMerchantInstanceConnection, transitionPaymentMerchantSchema, transitionPaymentMerchantStatus } from "./payment-merchants";
@@ -6656,15 +6656,27 @@ export async function handle(req:Request,path:string) {
       await transaction(db=>assertStripeCheckoutAllowed(db));
       return json(await checkout(a,args[0],data.quote_revision,{scope:a.id+":"+req.method+":"+path,key}),status);
     }
-    return json(await transaction(async db=>{
+    const result=await transaction(async db=>{
       // Current operation roles were checked above. A cached finance result
       // still requires a fresh second factor on this session.
       if(op.operationId==="reconcileStripeStatus") await requireStaffMfa(db,a,hash(getCookie(req,"session")),15);
       const run=()=>dispatch(db,a,args[0]??"",op.operationId,data,req);
       const scope=op.operationId==="confirmOcrCandidates"||op.operationId==="reconcileStripeStatus"
         ?a.id+":"+path:a.id+":"+req.method+":"+path;
+      if (op.operationId==="handover") {
+        // Commit verified storage entries and refusal audit, but never cache
+        // a blocked scan as success. All other errors retain normal rollback.
+        try {
+          return await (key?idempotent(db,scope,key,data,run):run());
+        } catch (error) {
+          if (error instanceof LegacyCustodyHold) return error;
+          throw error;
+        }
+      }
       return key?idempotent(db,scope,key,data,run):run();
-    }),status);
+    });
+    if (result instanceof LegacyCustodyHold) throw result;
+    return json(result,status);
   } catch(e) {
     if(e instanceof Problem) {
       if(e.status===403 || ["INCOMPATIBLE_SAMPLES","SELF_REVIEW_FORBIDDEN","CATEGORY_ADMISSION_INCOMPLETE","REFERENCE_UNAVAILABLE","REFERENCE_RELEASE_REQUIRED","SIGNATURE_INVALID","PAYMENT_MODE_MISMATCH","PAYMENT_AMOUNT_MISMATCH","LAST_LOGIN_METHOD","IDENTITY_ALREADY_LINKED","EMAIL_CHANGE_CONFLICT","ACCOUNT_HAS_ACTIVE_OBLIGATIONS","RECOVERY_COOLDOWN_ACTIVE","LAUNCH_GATES_INCOMPLETE"].includes(e.code)) {

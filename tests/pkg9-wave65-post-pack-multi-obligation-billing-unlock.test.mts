@@ -839,8 +839,18 @@ test("T65-3: Overdue storage accrual/obligation arising after pack settlement re
   );
   assert.equal((await pool.query("SELECT 1 FROM storage_fee_accruals WHERE clock_id=$1",[clockId])).rowCount,0);
 
+  const future=await transaction(db=>runStorageAccrualAndReminderCycle(db,{clockIds:[clockId],asOf:new Date(Date.now()+60*86400000)}));
+  assert.equal(future.accrued_entries_created,0,"A worker cannot charge an unmarked historical paid shipment to today");
   const errAccrual = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`, {}, "POST", 409);
   assert.equal(errAccrual.body.error.code, "OVERDUE_STORAGE_UNPAID_BLOCKS_DISPATCH");
+  const historic=(await pool.query(`SELECT c.status,c.accrued_cycles,c.paused_started_at,
+    greatest(s.paid_at,e.at) AS original_cutoff
+    FROM storage_custody_clocks c CROSS JOIN billing_statements s CROSS JOIN audit_events e
+    WHERE c.id=$1 AND s.id=$2 AND e.entity_id=$3 AND e.action='issue_actual_pack_formal_quote'`,
+    [clockId,stmt.body.statement.id,packed.jobId])).rows[0];
+  assert.equal(historic.status,"paused_platform");
+  assert.equal(historic.accrued_cycles,5);
+  assert.equal(historic.paused_started_at.getTime(),historic.original_cutoff.getTime());
 
   // Finding 2 regression: re-lock and audit MUST commit permanently even when verify-release throws 409!
   const relockedAfter409 = (await pool.query<{ state: string }>(`SELECT state FROM dispatch_batches WHERE id = $1`, [packed.dispatchBatchId])).rows[0]!;
@@ -877,6 +887,13 @@ test("T65-3: Overdue storage accrual/obligation arising after pack settlement re
   const okRelease = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`, {}, "POST", 200);
   assert.equal(okRelease.body.eligible, true);
 
+  for (const state of ["pending","mismatch"]) {
+    await pool.query("UPDATE warehouse_items SET identity_state=$2 WHERE id=$1",[o3.itemIds[0],state]);
+    const denied = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`,{},"POST",409);
+    assert.equal(denied.body.error.code,"ITEM_FROZEN_OR_BLOCKED");
+    await pool.query("UPDATE warehouse_items SET identity_state='identified' WHERE id=$1",[o3.itemIds[0]]);
+    assert.equal((await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`,{})).body.eligible,true);
+  }
   // Finding 3 regression: post-quote item quarantine MUST fail verify-release with ITEM_FROZEN_OR_BLOCKED & re-lock batch
   await pool.query(`UPDATE warehouse_items SET identity_state = 'quarantined' WHERE id = $1`, [o3.itemIds[0]]);
   const errQuar = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`, {}, "POST", 409);
@@ -1225,6 +1242,10 @@ test("T65-8: legacy quote and payment freeze at verified receipt; unpaid storage
   const beforeWaiver = await whAdmin1.client.fetch(path,scan,"POST",422);
   assert.equal(beforeWaiver.body.error.code,"HANDOVER_TIME_INVALID");
   assert.deepEqual(await read(),paid);
+  await pool.query("UPDATE warehouse_items SET identity_state='mismatch' WHERE id=$1",[item]);
+  const changed = await whAdmin1.client.fetch(path,{...scan,handed_at:new Date().toISOString()},"POST",409);
+  assert.equal(changed.body.error.code,"ITEM_FROZEN_OR_BLOCKED");
+  await pool.query("UPDATE warehouse_items SET identity_state='identified' WHERE id=$1",[item]);
   const actual = new Date().toISOString();
   const key = randomUUID();
   await whAdmin1.client.fetch(path,{...scan,handed_at:actual},"POST",200,key);
@@ -1236,4 +1257,182 @@ test("T65-8: legacy quote and payment freeze at verified receipt; unpaid storage
   assert.equal((await pool.query("SELECT 1 FROM storage_clock_events WHERE clock_id=$1 AND event_type='stop_dispatched'",[clock.id])).rowCount,1);
   assert.equal((await pool.query("SELECT 1 FROM storage_billing_segments WHERE clock_id=$1 AND effective_to IS NULL",[clock.id])).rowCount,0);
   assert.equal((await pool.query("SELECT 1 FROM warehouse_items WHERE id=$1 AND storage_until IS NULL AND custody_state='outbound'",[item])).rowCount,1);
+});
+
+// Create a synthetic LEGACY checkout using the real request and five-mode
+// quote chain. Import the missing historical clock only at the boundary under
+// test: no fabricated fee, no deletion of immutable events, no provider call.
+async function legacyCheckoutFixture(amended:boolean) {
+  const o=await createOrderWithItems({orgId:custA.orgId,userId:custA.userId,count:1,orderState:"report_ready",tag:amended?"T9A":"T9B"});
+  const [item]=o.itemIds;
+  const terms=(await pool.query("SELECT id FROM terms_versions WHERE kind='terms' AND effective_at<=now() ORDER BY effective_at DESC,id LIMIT 1")).rows[0];
+  const disp=(await custA.client.fetch("/me/dispositions",{
+    item_id:item,order_id:o.orderId,action:"to_forwarder",address_book_id:forwarderBookId,terms_version_id:terms.id,
+  },"POST",201)).body;
+  const batch=(await custA.client.fetch("/dispatch-batches",{disposition_ids:[disp.id]},"POST",201)).body;
+  const id=batch.batch_id;
+  const confirmed=(await custA.client.fetch(`/dispatch-batches/${id}/confirm`,{revision:batch.revision})).body;
+  let rev=confirmed.revision;
+  if (amended) {
+    rev=(await custA.client.fetch(`/dispatch-batches/${id}/amend`,{
+      revision:rev,address_book_id:forwarderBookId,reason:"Customer changed the historical shipping instructions",
+    })).body.revision;
+  }
+  const quote=(await whAdmin1.client.fetch(`/staff/freight/batches/${id}/quote`,{
+    revision:rev,template_id:freightTemplateId,parcels:[{item_ids:[item],weight_kg:"1.51"}],
+    address_snapshot_id:(await pool.query("SELECT address_snapshot_id FROM dispatch_batches WHERE id=$1",[id])).rows[0].address_snapshot_id,
+  },"POST",201)).body;
+  const charge=(await custA.client.fetch(`/quotes/${quote.quote_id}/accept`,{revision:quote.revision})).body;
+  const pay=(await custA.client.fetch(`/charges/${charge.charge_item_id}/checkout`,{quote_revision:quote.revision})).body;
+  const [photo,evidence]=[randomUUID(),randomUUID()];
+  for (const mid of [photo,evidence]) await pool.query(
+    `INSERT INTO media_assets (id,org_id,uploaded_by,kind,status,object_key,mime,size_bytes,sha256)
+     VALUES ($1,$2,$3,'dispatch','ready',$4,'image/jpeg',1024,$5)`,
+    [mid,custA.orgId,whAdmin1.userId,"dispatch/"+mid+".jpg",sha256(mid)]);
+  const pack=(expected=201)=>whAdmin1.client.fetch(`/staff/dispatch-batches/${id}/parcels`,{
+    revision:quote.revision+1,quote_id:quote.quote_id,item_ids:[item],weight_g:1510,packed_media_ids:[photo],
+  },"POST",expected);
+  const importClock=async ()=>(await whAdmin1.client.fetch(`/staff/warehouse/items/${item}/waiting-clock`,{
+    order_id:o.orderId,order_line_id:o.lineId,free_days_override:15,
+    reason:"Historical waiting period with an original service date",started_at:new Date(Date.now()-15.5*86400000).toISOString(),
+  },"POST",201)).body;
+  return {id,item,attempt:pay.attempt_id,chargeId:charge.charge_item_id,evidence,pack,importClock};
+}
+
+async function legacyStripeReceiptTwice(attempt:string) {
+  const {stripeEvent}=await import("../packages/core/payments");
+  const p=(await pool.query("SELECT * FROM payments WHERE id=$1",[attempt])).rows[0];
+  assert.equal(p.environment,"sandbox");
+  const e={
+    id:"evt_w65_"+randomUUID(),type:"checkout.session.completed",created:Math.floor(Date.now()/1000),livemode:false,
+    data:{object:{
+      id:"cs_test_w65_"+randomUUID(),payment_status:"paid",amount_total:p.amount_cents,currency:"usd",
+      payment_intent:"pi_w65_"+randomUUID(),
+      metadata:{payment_id:attempt,charge_item_id:p.charge_item_id,org_id:custA.orgId,merchant_instance_id:p.merchant_instance_id},
+    }},
+  } as unknown as Parameters<typeof stripeEvent>[1];
+  // Start after transport verification, exercising the actual merchant event
+  // journal and application transaction, not a live provider or a fake HTTP ACK.
+  for (let n=0;n<2;n++) {
+    assert.deepEqual(await transaction(db=>stripeEvent(db,e,{merchantInstanceId:p.merchant_instance_id,environment:"sandbox"})),{received:true});
+  }
+  assert.equal((await pool.query("SELECT 1 FROM payment_events WHERE event_id=$1 AND processed_at IS NOT NULL AND merchant_instance_id=$2",
+    [e.id,p.merchant_instance_id])).rowCount,1);
+  assert.equal((await pool.query("SELECT 1 FROM payments WHERE charge_item_id=$1 AND state='succeeded' AND funds_received_at IS NOT NULL",
+    [p.charge_item_id])).rowCount,1);
+}
+
+test("T65-9: ambiguous pre-upgrade intervals hold custody, never lose a verified receipt or charge the post-payment wait",async()=>{
+  const f=await legacyCheckoutFixture(true);
+  const c=await f.importClock();
+  await legacyStripeReceiptTwice(f.attempt);
+  assert.equal((await pool.query("SELECT applied_payment_id FROM charge_items WHERE id=$1",[f.chargeId])).rows[0].applied_payment_id,f.attempt);
+  assert.equal((await pool.query("SELECT state FROM dispatch_batches WHERE id=$1",[f.id])).rows[0].state,"paid");
+  assert.equal((await pool.query("SELECT 1 FROM audit_events WHERE entity_id=$1 AND action='dispatch_storage_review_required' AND after->>'payment_id'=$2",
+    [f.id,f.attempt])).rowCount,1);
+  assert.equal((await pool.query("SELECT 1 FROM outbox_events WHERE type='payment.confirmed' AND payload->>'charge_id'=$1",[f.chargeId])).rowCount,1);
+  assert.equal((await f.pack(409)).body.error.code,"HANDOVER_EVIDENCE_REQUIRED");
+  const worker=await transaction(db=>runStorageAccrualAndReminderCycle(db,{clockIds:[c.id],asOf:new Date(Date.now()+45*86400000)}));
+  assert.equal(worker.accrued_entries_created,0);
+  assert.equal((await pool.query("SELECT 1 FROM storage_fee_accruals WHERE clock_id=$1",[c.id])).rowCount,0);
+  assert.equal((await pool.query("SELECT 1 FROM storage_clock_events WHERE clock_id=$1 AND metadata->>'source'='outbound_dispatch'",[c.id])).rowCount,0);
+  assert.equal((await pool.query("SELECT 1 FROM shipments WHERE batch_id=$1",[f.id])).rowCount,0);
+  assert.equal((await pool.query("SELECT custody_state FROM warehouse_items WHERE id=$1",[f.item])).rows[0].custody_state,"stored");
+});
+
+test("T65-10: legacy already-packed shipment, no markers: preserve historic accrual on 409, authorize then release once",async()=>{
+  const f=await legacyCheckoutFixture(false);
+  await custA.client.fetch(`/checkout/demo/${f.attempt}`,{});
+  const sh=(await f.pack()).body;
+  const c=await f.importClock();
+  const read=async ()=>(await pool.query("SELECT * FROM storage_custody_clocks WHERE id=$1",[c.id])).rows[0];
+  const receipt=(await pool.query("SELECT funds_received_at FROM payments WHERE id=$1",[f.attempt])).rows[0].funds_received_at;
+  const path=`/staff/shipments/${sh.shipment_id}/handover`;
+  const key=randomUUID();
+  const scan={revision:sh.revision,item_ids:[f.item],carrier_code:"yto",tracking_no:"YTO650000123499",
+    evidence_ids:[f.evidence],handed_at:new Date().toISOString()};
+  assert.equal((await pool.query("SELECT 1 FROM storage_clock_events WHERE clock_id=$1 AND metadata->>'source'='outbound_dispatch'",[c.id])).rowCount,0);
+  const denied=await whAdmin2.client.fetch(path,scan,"POST",403);
+  assert.equal(denied.body.error.code,"WAREHOUSE_SCOPE_DENIED");
+  assert.equal((await read()).accrued_cycles,0);
+  for (let n=0;n<2;n++) {
+    const raw=await whAdmin1.client.fetch(path,scan,"POST",409,key);
+    assert.equal(raw.body.error.code,"OVERDUE_STORAGE_UNPAID_BLOCKS_DISPATCH");
+    const clock=await read();
+    assert.equal(clock.status,"paused_platform");
+    assert.equal(clock.paused_started_at.getTime(),receipt.getTime());
+    assert.equal(clock.accrued_gross_cents,25);
+    assert.equal(clock.accrued_cycles,1);
+    assert.equal((await pool.query("SELECT 1 FROM storage_fee_accruals WHERE clock_id=$1",[c.id])).rowCount,1);
+    assert.equal((await pool.query("SELECT 1 FROM idempotency_keys WHERE key=$1",[key])).rowCount,0);
+    assert.equal((await pool.query("SELECT state FROM shipments WHERE id=$1",[sh.shipment_id])).rows[0].state,"packed");
+    assert.equal((await pool.query("SELECT 1 FROM tracking_records WHERE shipment_id=$1",[sh.shipment_id])).rowCount,0);
+    assert.equal((await pool.query("SELECT shipment_id FROM media_assets WHERE id=$1",[f.evidence])).rows[0].shipment_id,null);
+  }
+  const events=(await pool.query("SELECT metadata->>'phase' AS phase FROM storage_clock_events WHERE clock_id=$1 AND metadata->>'source'='outbound_dispatch' ORDER BY id",[c.id])).rows;
+  assert.deepEqual(events.map(r=>r.phase),["packing","customer","handover"]);
+  const mat=await superAdmin.client.fetch(`/staff/billing/clocks/${c.id}/materialize-storage`,{},"POST",201);
+  assert.equal(mat.body.net_cents,25);
+  assert.equal(mat.body.accrual_count,1);
+  assert.equal((await whAdmin1.client.fetch(path,scan,"POST",409,key)).body.error.code,"UNPAID_NEW_OBLIGATIONS_BLOCK_DISPATCH");
+  await financeStaff.client.fetch(`/staff/billing/obligations/${mat.body.obligation.id}/free-authorization`,
+    {kind:"goodwill_waiver",reason:"Original cycle approved for exemption"});
+  const ready={...scan,handed_at:new Date().toISOString()};
+  await whAdmin1.client.fetch(path,ready,"POST",200,key);
+  await whAdmin1.client.fetch(path,ready,"POST",200,key);
+  assert.equal((await read()).status,"dispatched_stopped");
+  assert.equal((await pool.query("SELECT 1 FROM tracking_records WHERE shipment_id=$1",[sh.shipment_id])).rowCount,1);
+  assert.equal((await pool.query("SELECT 1 FROM storage_fee_accruals WHERE clock_id=$1",[c.id])).rowCount,1);
+});
+
+test("T65-11: packed jobs have one billing source; historic overlapping payment is reconciled, never applied twice",async()=>{
+  const o=await createOrderWithItems({orgId:custA.orgId,userId:custA.userId,count:1,orderState:"report_ready",tag:"T11"});
+  const packed=await consolidateAndPackCartons({customer:custA,itemGroups:[o.itemIds],itemCodes:o.itemCodes});
+  const quoteId=packed.quoteRes.quote.quote_id;
+  const q=(await pool.query("SELECT * FROM dispatch_quote_versions WHERE id=$1",[quoteId])).rows[0];
+  const {pendingDispatchQuote}=await import("../packages/core/dispatch");
+  assert.equal((await pool.query(`SELECT 1 FROM dispatch_quote_versions q JOIN dispatch_batches b ON b.id=q.batch_id
+    WHERE q.id=$1 AND ${pendingDispatchQuote}`,[quoteId])).rowCount,0);
+  const accept=await custA.client.fetch(`/quotes/${quoteId}/accept`,{revision:q.revision},"POST",409);
+  assert.equal(accept.body.error.code,"DISPATCH_UNIFIED_BILLING_REQUIRED");
+  assert.equal((await pool.query("SELECT accepted_at FROM dispatch_quote_versions WHERE id=$1",[quoteId])).rows[0].accepted_at,null);
+  assert.equal((await pool.query("SELECT 1 FROM charge_items WHERE dispatch_quote_id=$1",[quoteId])).rowCount,0);
+  // Recreate a pre-upgrade duplicate obligation and later an already-issued
+  // attempt solely as historical input. No checkout attempt may be created.
+  const duplicate=(await pool.query(`INSERT INTO charge_items(org_id,purpose,dispatch_quote_id,amount_cents,currency,snapshot)
+    VALUES ($1,'dispatch',$2,$3,'USD',$4) RETURNING id`,[custA.orgId,quoteId,q.amount_cents,q.snapshot])).rows[0].id;
+  const checkout=await custA.client.fetch(`/charges/${duplicate}/checkout`,{quote_revision:q.revision},"POST",409);
+  assert.equal(checkout.body.error.code,"DISPATCH_UNIFIED_BILLING_REQUIRED");
+  assert.equal((await pool.query("SELECT 1 FROM payments WHERE charge_item_id=$1",[duplicate])).rowCount,0);
+  const attempt=randomUUID();
+  await pool.query(`INSERT INTO payments(id,charge_item_id,provider,environment,merchant_instance_id,legal_entity_id,amount_cents,state,idempotency_key)
+    VALUES ($1,$2,'stripe','sandbox',$3,$4,$5,'requires_payment',$6)`,[attempt,duplicate,primaryMerchantId,legalEntityId,q.amount_cents,randomUUID()]);
+  await legacyStripeReceiptTwice(attempt);
+  assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM tickets WHERE details->>'payment_id'=$1 AND details->>'reason'='DISPATCH_UNIFIED_BILLING_REQUIRED'",[attempt])).rows[0].n,1);
+  assert.equal((await pool.query("SELECT applied_payment_id FROM charge_items WHERE id=$1",[duplicate])).rows[0].applied_payment_id,null);
+  assert.equal((await pool.query("SELECT state FROM dispatch_batches WHERE id=$1",[packed.dispatchBatchId])).rows[0].state,"quoted");
+  assert.equal((await pool.query("SELECT 1 FROM receivable_obligations WHERE id=ANY($1::uuid[]) AND state='open' AND applied_payment_intent_id IS NULL",
+    [packed.receivableIds])).rowCount,packed.receivableIds.length);
+});
+
+test("T65-12: a clock starting after an already paid packing request cannot invent historical customer liability",async()=>{
+  const o=await createOrderWithItems({orgId:custA.orgId,userId:custA.userId,count:1,orderState:"report_ready",tag:"T12"});
+  const packed=await consolidateAndPackCartons({customer:custA,itemGroups:[o.itemIds],itemCodes:o.itemCodes});
+  const st=(await custA.client.fetch("/me/billing/statements",{obligation_ids:packed.receivableIds},"POST",201)).body.statement;
+  const ck=(await custA.client.fetch(`/me/billing/statements/${st.id}/checkout`,{provider:"stripe"})).body;
+  await deliverStripeBillingWebhook(ck.intent.id,Number(st.total_cents));
+  const c=(await whAdmin1.client.fetch(`/staff/warehouse/items/${o.itemIds[0]}/waiting-clock`,{
+    order_id:o.orderId,order_line_id:o.lineId,free_days_override:15,reason:"Late import missing the original custody interval",
+  },"POST",201)).body;
+  const base=`/staff/packing/jobs/${packed.jobId}`;
+  for (let n=0;n<2;n++) {
+    const r=await whAdmin1.client.fetch(base+"/verify-release",{},"POST",409);
+    assert.equal(r.body.error.code,"HANDOVER_EVIDENCE_REQUIRED");
+    const worker=await transaction(db=>runStorageAccrualAndReminderCycle(db,{clockIds:[c.id],asOf:new Date(Date.now()+60*86400000)}));
+    assert.equal(worker.accrued_entries_created,0);
+  }
+  assert.equal((await whAdmin1.client.fetch(base+"/release-eligibility")).body.eligible,false);
+  assert.equal((await pool.query("SELECT state FROM billing_statements WHERE id=$1",[st.id])).rows[0].state,"paid");
+  assert.equal((await pool.query("SELECT 1 FROM storage_clock_events WHERE clock_id=$1 AND metadata->>'source'='outbound_dispatch'",[c.id])).rowCount,0);
+  assert.equal((await pool.query("SELECT 1 FROM storage_fee_accruals WHERE clock_id=$1",[c.id])).rowCount,0);
 });

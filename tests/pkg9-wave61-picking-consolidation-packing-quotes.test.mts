@@ -530,6 +530,15 @@ test("T61-1 (SHP-01 / T79): Cross-order 17-item consolidation, 18th seller retur
     201,
   );
   assert.equal(consolidated.body.pick_list.length, 17);
+  const staffDetail = (await whAdmin1.client.fetch(`/staff/packing/jobs/${consolidated.body.job.id}`)).body;
+  assert.deepEqual(staffDetail.customer_dispatch_notes,["17件跨订单合箱"]);
+  assert.equal(JSON.stringify(staffDetail).includes("authorization_snapshot"),false);
+  const customerList = (await custA.client.fetch("/me/outbound-shipments")).body;
+  assert.equal(JSON.stringify(customerList).includes("customer_dispatch_notes"),false);
+  const amend = await custA.client.fetch(`/dispatch-batches/${consolidated.body.dispatch_batch_id}/amend`,{
+    revision:1,address_book_id:forwarderBookId,address_snapshot_id:sellerSnapshot.latest_snapshot_id,
+  },"POST",409);
+  assert.equal(amend.body.error.code,"ADDRESS_SNAPSHOT_MISMATCH");
   // Pick list must be sorted by location_code (A-01-01 items before B-02-01 items)
   assert.equal(consolidated.body.pick_list[0].location_code, "A-01-01");
   assert.equal(consolidated.body.pick_list[16].location_code, "B-02-01");
@@ -552,6 +561,7 @@ test("T61-1 (SHP-01 / T79): Cross-order 17-item consolidation, 18th seller retur
   );
   assert.equal(ret18.body.pick_list.length, 1);
   assert.notEqual(ret18.body.job.id, consolidated.body.job.id);
+  assert.deepEqual((await whAdmin1.client.fetch(`/staff/packing/jobs/${ret18.body.job.id}`)).body.customer_dispatch_notes,[]);
 });
 
 test("T61-2 (UX-W09 / §61.3): Mis-pick rejection, disjoint 2-carton weigh/seal, formal freight+material receivables, cost redaction & custody preservation", async () => {
@@ -927,6 +937,13 @@ test("T61-4 (T50 / §61.3 Repack & Address Change): Supersedes prior unpaid obli
   const chk1 = await custA.client.fetch(`/me/billing/statements/${stmt1Id}/checkout`, { provider: "stripe" }, "POST", 200);
   const intent1Id = String(chk1.body.intent.id);
 
+  const other = (await pool.query("SELECT latest_snapshot_id FROM customer_address_book WHERE id=$1",[forwarderBookId])).rows[0];
+  const stale = await whAdmin1.client.fetch(`/staff/packing/jobs/${jobId}/reopen-repack`,{
+    reason:"Cannot mix a different address book and frozen snapshot",
+    new_address_book_id:sellerBookId,new_address_snapshot_id:other.latest_snapshot_id,
+  },"POST",409);
+  assert.equal(stale.body.error.code,"ADDRESS_SNAPSHOT_MISMATCH");
+  assert.equal((await pool.query("SELECT state FROM receivable_obligations WHERE id=$1",[oldRecId])).rows[0].state,"open");
   // Reopen for address change -> supersedes old unpaid obligations, clears is_active on superseded statement items, cancels requires_payment intent, voids old carton
   const reopened = await whAdmin1.client.fetch(
     `/staff/packing/jobs/${jobId}/reopen-repack`,

@@ -1053,12 +1053,30 @@ async function lockClockOwner(db: DB, clockId: string) {
 }
 
 type OutboundPhase = "packing" | "customer" | "handover";
-type OutboundMarker = { batch_id: string; phase: OutboundPhase; owns_pause: boolean };
+type OutboundMarker = { batch_id: string; phase: OutboundPhase; owns_pause: boolean; historical_paid?: boolean };
 const lastOutboundMarker = `SELECT e.metadata FROM storage_clock_events e
   WHERE e.clock_id=sc.id AND e.metadata->>'source'='outbound_dispatch' ORDER BY e.id DESC LIMIT 1`;
 const correctionOwnsPause = `EXISTS (SELECT 1 FROM report_correction_cases c
   WHERE c.org_id=sc.org_id AND c.status NOT IN ('superseded','closed_with_limitations')
     AND sc.id=ANY(c.paused_clock_ids))`;
+
+// A clock imported for a shipment already in flight must never be priced
+// at today's worker time before its original responsibility is reconstructed.
+export async function unmarkedOutboundClocks(db:DB,orgId:string,batchId:string,lockRows=true) {
+  if (lockRows) {
+    await lock(db,"org:"+orgId);
+    await db.query(`SELECT w.id FROM warehouse_items w JOIN dispatch_batch_items bi ON bi.item_id=w.id
+      WHERE bi.batch_id=$1 AND bi.org_id=$2 AND bi.released_at IS NULL ORDER BY w.id FOR UPDATE OF w`,[batchId,orgId]);
+  }
+  return (await db.query<{id:string;free_started_at:Date}>(
+    `SELECT c.warehouse_item_id AS id,c.free_started_at FROM storage_custody_clocks c
+       JOIN dispatch_batch_items bi ON bi.item_id=c.warehouse_item_id AND bi.org_id=c.org_id
+      WHERE bi.batch_id=$1 AND bi.org_id=$2 AND bi.released_at IS NULL
+        AND c.status IN ('free_active','waiting_free','overdue_accruing')
+        AND NOT EXISTS (SELECT 1 FROM storage_clock_events e WHERE e.clock_id=c.id
+          AND e.metadata->>'source'='outbound_dispatch' AND e.metadata->>'batch_id'=bi.batch_id::text)
+      ORDER BY c.id ${lockRows?"FOR UPDATE OF c":""}`,[batchId,orgId])).rows;
+}
 
 /**
  * One authoritative instant per batch boundary. Catch up customer time before
@@ -1091,6 +1109,7 @@ export async function prepareOutboundStorage(
  * unrelated manual hold; otherwise the final owner credits the interval once. */
 export async function setOutboundStoragePhase(
   db: DB, boundary: Awaited<ReturnType<typeof prepareOutboundStorage>>, phase: OutboundPhase, actorId: string | null,
+  history?: "restore_paid" | "keep_paid",
 ) {
   const { at, batchId, orgId, clockIds } = boundary;
   if (!clockIds.length) return;
@@ -1106,6 +1125,7 @@ export async function setOutboundStoragePhase(
   )).rows;
   for (const c of clocks) {
     const previous = c.marker?.batch_id === batchId ? c.marker : null;
+    if (history==="keep_paid" && previous?.historical_paid && previous.phase==="handover" && c.status==="paused_platform") continue;
     const held = previous && previous.phase !== "customer" && previous.owns_pause;
     const paused = c.status === "paused_platform" || c.status === "paused_manual_quote";
     const owns = phase !== "customer" && (!paused || (c.status === "paused_platform" && Boolean(held || c.correction)));
@@ -1145,7 +1165,8 @@ export async function setOutboundStoragePhase(
         leave ? "customer_cancel_or_awaiting_payment" : "outbound_phase_changed",
        c.status,next,next.startsWith("paused_") ? "platform" : "customer",
        at,c.free_until_at,deadline,actorId,"Outbound dispatch: " + phase,
-       canonicalJson({ source:"outbound_dispatch", batch_id:batchId, phase, owns_pause:owns })],
+       canonicalJson({ source:"outbound_dispatch", batch_id:batchId, phase, owns_pause:owns,
+         ...(history==="restore_paid" ? {historical_paid:true} : {}) })],
     );
   }
 }
@@ -1713,12 +1734,16 @@ async function runStorageCycle(db: DB, opts: { asOf?: Date; clockIds?: string[] 
        FROM storage_custody_clocks
        WHERE id=ANY($1::uuid[]) AND warehouse_item_id=ANY($2::uuid[])
          AND status NOT IN ('dispatched_stopped', 'cancelled_stopped')
-         -- A pre-upgrade paid shipment without a custody marker must be
-         -- reconciled at the verified payment instant, not at worker time.
+         -- Only a verified boundary can settle legacy paid batches or
+         -- historical clocks that never received a dispatch marker.
          AND (NOT $3::boolean OR NOT EXISTS (
            SELECT 1 FROM dispatch_batch_items bi JOIN dispatch_batches b ON b.id=bi.batch_id
-           WHERE bi.item_id=storage_custody_clocks.warehouse_item_id AND bi.released_at IS NULL AND b.state='paid'
-             AND NOT EXISTS (SELECT 1 FROM outbound_pick_pack_jobs j WHERE j.dispatch_batch_id=b.id)
+           WHERE bi.item_id=storage_custody_clocks.warehouse_item_id AND bi.released_at IS NULL
+             AND ((b.state='paid' AND NOT EXISTS (SELECT 1 FROM outbound_pick_pack_jobs j WHERE j.dispatch_batch_id=b.id))
+               OR (b.state IN ('confirmed','quoted','paid') AND NOT EXISTS (
+               SELECT 1 FROM storage_clock_events e WHERE e.clock_id=storage_custody_clocks.id
+                 AND e.metadata->>'source'='outbound_dispatch' AND e.metadata->>'batch_id'=b.id::text
+             )))
          ))
        ORDER BY id FOR UPDATE ${opts?.clockIds ? "" : "SKIP LOCKED"}`,
     [targets.map(c => c.id), available.map(w => w.id),syncJobs],

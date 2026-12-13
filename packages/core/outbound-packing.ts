@@ -14,7 +14,7 @@ import {
   uuid,
   type Actor,
 } from "./common";
-import { sameItems } from "./dispatch";
+import { checkCurrentAddressSelection, sameItems } from "./dispatch";
 import {
   convertCnyCentsToUsdCents,
   issueFormalDispatchFreightQuote,
@@ -34,7 +34,7 @@ import {
   materializeStorageObligationsForClock,
   invalidatePaymentLinksAndRemindersForStatement,
 } from "./unified-receivables";
-import { prepareOutboundStorage, setOutboundStoragePhase } from "./ordinary-storage";
+import { prepareOutboundStorage, setOutboundStoragePhase, unmarkedOutboundClocks } from "./ordinary-storage";
 
 export const EXIT_CHANNELS = [
   "to_forwarder",
@@ -791,14 +791,7 @@ export async function createCrossOrderConsolidationPlan(db: DB, actor: Actor, ra
       guard(lockedItems.every(it=>it.identity_state === "identified"),"ITEM_FROZEN_OR_BLOCKED",
         "Confirm item identity before requesting ordinary dispatch.",409);
     }
-    if (input.address_book_id && input.address_snapshot_id) {
-      const entry = (await db.query<{ current: boolean }>(
-        `SELECT latest_snapshot_id=$3 AS current FROM customer_address_book
-          WHERE id=$1 AND org_id=$2 AND status='active' FOR SHARE`,
-        [input.address_book_id,orgId,input.address_snapshot_id],
-      )).rows[0];
-      guard(entry?.current,"ADDRESS_SNAPSHOT_MISMATCH","Select the latest snapshot of the current address.",409);
-    }
+    await checkCurrentAddressSelection(db,orgId,input.address_book_id,input.address_snapshot_id);
   }
   const channelPolicy = await readWarehouseChannelPolicyInternal(db, warehouseId);
   const channelEnabled = Boolean(channelPolicy[input.exit_channel]);
@@ -1192,6 +1185,19 @@ async function loadJobFullDetail(db: DB, jobRow: Record<string, unknown>, includ
     )
   ).rows;
 
+  // Never pass the authorization snapshot itself through the staff or
+  // customer projection. A note describes packing intent, not an approval.
+  const customerNotes = customer ? [] : (await db.query<{note:string}>(
+    `SELECT DISTINCT d.authorization_snapshot->>'customer_note' AS note
+       FROM outbound_pick_pack_jobs j
+       JOIN dispatch_batch_items bi ON bi.batch_id=j.dispatch_batch_id AND bi.org_id=j.org_id
+       JOIN disposition_requests d ON d.id=bi.disposition_id AND d.org_id=j.org_id AND d.item_id=bi.item_id
+      WHERE j.id=$1 AND j.org_id=$2 AND j.dispatch_batch_id=$3 AND d.state IN ('requested','completed')
+        AND d.created_by=j.created_by AND d.authorization_snapshot->>'authorized_by'=d.created_by::text
+        AND jsonb_typeof(d.authorization_snapshot->'customer_note')='string'
+        AND d.authorization_snapshot->>'customer_note' ~ '[^[:space:]]'
+      ORDER BY note`,[jobId,jobRow.org_id,batchId],
+  )).rows.map(row=>row.note);
   if (!customer && quote?.snapshot && typeof quote.snapshot === "object") {
     const snapshot = { ...quote.snapshot } as Record<string, unknown>;
     delete snapshot.destination;
@@ -1200,7 +1206,7 @@ async function loadJobFullDetail(db: DB, jobRow: Record<string, unknown>, includ
   }
   return {
     job: customer ? jobRow : packingSummary(jobRow),
-    ...(customer ? {} : { prepaid_label_review: await prepaidLabelReview(db,jobRow) }),
+    ...(customer ? {} : { prepaid_label_review: await prepaidLabelReview(db,jobRow), customer_dispatch_notes: customerNotes }),
     pick_list: items.map((it, idx) => ({
       ...it,
       pick_sequence: idx + 1,
@@ -2468,6 +2474,7 @@ export async function reopenPackForRepackOrAddressChange(
   let nextDestination = job.destination_snapshot;
   const legacyAction = mapExitChannelToLegacyAction(job.exit_channel);
   if (input.new_address_book_id || input.new_address_snapshot_id) {
+    await checkCurrentAddressSelection(db,job.org_id,input.new_address_book_id,input.new_address_snapshot_id);
     const resolved = await resolveAddressForDispatch(db, job.org_id, legacyAction, {
       address_book_id: input.new_address_book_id,
       address_snapshot_id: input.new_address_snapshot_id,
@@ -2613,14 +2620,28 @@ export async function evaluateOutboundJobReleaseEligibility(
   );
 
   const batchItems = (
-    await db.query<{ item_id: string; released_at: string | null; custody_state: string }>(
-      `SELECT bi.item_id, bi.released_at::text, w.custody_state
+    await db.query<{ item_id: string; released_at: string | null; custody_state: string; identity_ok: boolean }>(
+      `SELECT bi.item_id, bi.released_at::text, w.custody_state,
+              (bi.org_id=j.org_id AND w.org_id=j.org_id AND d.org_id=j.org_id AND d.item_id=w.id
+               AND d.state='requested' AND (w.identity_state='identified' OR (
+                 w.identity_state<>'quarantined' AND j.pre_report_exit_reason=d.authorization_snapshot->>'pre_report_exit_reason'
+                 AND j.exit_channel=d.authorization_snapshot->>'exit_channel'
+                 AND d.created_by=j.created_by AND d.authorization_snapshot->>'authorized_by'=j.created_by::text
+                 AND pg_input_is_valid(d.authorization_snapshot->>'authorized_at','timestamptz')
+                 AND ((j.pre_report_exit_reason='wrong_item_received' AND
+                        (w.identity_state='mismatch' OR w.commission_state IN ('wrong_item_hold','unmatched_isolated','extra_overage')))
+                   OR (j.pre_report_exit_reason='uncommissioned_item' AND
+                        (w.commission_state IN ('uncommissioned','extra_overage','wrong_item_hold','unmatched_isolated') OR
+                          NOT EXISTS (SELECT 1 FROM order_line_item_links l WHERE l.item_id=w.id AND l.unlinked_at IS NULL)))
+                   OR (j.pre_report_exit_reason='over_received_surplus' AND w.commission_state IN ('extra_overage','uncommissioned')))
+               ))) AS identity_ok
        FROM dispatch_batch_items bi
-       JOIN warehouse_items w ON w.id = bi.item_id
-       WHERE bi.batch_id = $1 AND NOT EXISTS (
-         SELECT 1 FROM disposition_requests d WHERE d.id=bi.disposition_id AND d.state='cancelled' AND bi.released_at IS NOT NULL)
-       ORDER BY bi.item_id ASC${opts?.lockRows ? " FOR UPDATE OF w" : ""}`,
-      [job.dispatch_batch_id],
+       JOIN outbound_pick_pack_jobs j ON j.dispatch_batch_id=bi.batch_id AND j.id=$2
+       JOIN warehouse_items w ON w.id=bi.item_id
+       JOIN disposition_requests d ON d.id=bi.disposition_id
+       WHERE bi.batch_id = $1 AND NOT (d.state='cancelled' AND bi.released_at IS NOT NULL)
+       ORDER BY bi.item_id ASC${opts?.lockRows ? " FOR UPDATE OF w,d" : ""}`,
+      [job.dispatch_batch_id,job.id],
     )
   ).rows;
 
@@ -2654,6 +2675,10 @@ export async function evaluateOutboundJobReleaseEligibility(
     });
   }
 
+  if (job.active_quote_version_id && remainingItemIds.length &&
+      (await unmarkedOutboundClocks(db,job.org_id,job.dispatch_batch_id,false)).length) {
+    blockers.push({code:"HANDOVER_EVIDENCE_REQUIRED",message:"Verify the original custody, quote and settlement intervals before release."});
+  }
   let validZeroPrepaid = false;
   if (job.active_quote_version_id && remainingItemIds.length) {
     const q = (await db.query<{ amount_cents: number; mode: string; current_label: boolean; valid: boolean }>(
@@ -2867,6 +2892,9 @@ export async function evaluateOutboundJobReleaseEligibility(
       });
     }
 
+    if (batchItems.some(r=>!r.released_at && !r.identity_ok)) {
+      blockers.push({code:"ITEM_FROZEN_OR_BLOCKED",message:"Recheck item identity and the authorized exit before release."});
+    }
     const badCustody = batchItems.filter((r) => !r.released_at && !["received", "stored"].includes(r.custody_state));
     const missingFromSealedCartons = remainingItemIds.filter((id) => !sealedItemSet.has(id));
     if (badCustody.length > 0 || sealedCartons.length === 0 || missingFromSealedCartons.length > 0) {
@@ -2951,6 +2979,72 @@ export async function evaluateOutboundJobReleaseEligibility(
   };
 }
 
+export async function settlementTimes(db:DB,params:{orgId:string;obligationIds:string[]}) {
+  const times:(Date|null)[]=[];
+  if (params.obligationIds.length) {
+    const receipts = (await db.query<{ settled: Date | null }>(
+      `SELECT CASE WHEN o.applied_payment_intent_id IS NOT NULL THEN (
+           SELECT s.paid_at FROM billing_payment_allocations a
+             JOIN billing_statements s ON s.id=a.statement_id AND s.applied_payment_intent_id=a.payment_intent_id
+            WHERE a.payment_intent_id=o.applied_payment_intent_id AND a.obligation_id=o.id AND a.org_id=o.org_id
+              AND a.currency=o.currency AND a.allocated_cents=o.amount_cents
+         ) WHEN pg_input_is_valid(o.free_authorization->>'authorized_at','timestamptz')
+           THEN (o.free_authorization->>'authorized_at')::timestamptz END AS settled
+       FROM receivable_obligations o WHERE o.org_id=$1 AND o.id=ANY($2::uuid[])
+         AND o.state='paid' AND o.voided_at IS NULL`,
+      [params.orgId,params.obligationIds],
+    )).rows;
+    if (receipts.length !== params.obligationIds.length) times.push(null);
+    times.push(...receipts.map(r=>r.settled));
+  }
+  return times;
+}
+
+// Replay only an unambiguous, one-quote paid history. A payment already
+// recorded by finance must not be rolled back if old custody evidence is
+// missing. The release evaluator will surface the remaining unmarked clock.
+async function restorePaidPackingClocks(db:DB,orgId:string,jobId:string,batchId:string) {
+  const older=await unmarkedOutboundClocks(db,orgId,batchId);
+  if (!older.length) return true;
+  const proof=(await db.query<{
+    requested:Date;quoted:Date;unlocked:Date;obligations:string[];required:string[];zero_prepaid:boolean;
+  }>(
+    `SELECT req.at AS requested,quote.at AS quoted,unlock.at AS unlocked,
+            unlock.after->'obligation_ids' AS obligations,j.active_receivable_ids AS required,
+            q.amount_cents=0 AND q.snapshot->>'billing_mode'='prepaid_seller_label'
+              AND (q.snapshot->'prepaid_label_info')=j.prepaid_label_info AS zero_prepaid
+       FROM outbound_pick_pack_jobs j JOIN dispatch_quote_versions q
+         ON q.id=j.active_quote_version_id AND q.batch_id=j.dispatch_batch_id
+       JOIN audit_events req ON req.entity_id=j.id AND req.entity_type='outbound_pick_pack_job'
+         AND req.action='create_cross_order_consolidation_plan' AND req.after->>'batch_id'=j.dispatch_batch_id::text
+       JOIN audit_events quote ON quote.entity_id=j.id AND quote.entity_type='outbound_pick_pack_job'
+         AND quote.action='issue_actual_pack_formal_quote' AND quote.actor_type='staff'
+         AND quote.after->>'quote_id'=q.id::text AND quote.after->'receivable_ids'=to_jsonb(j.active_receivable_ids)
+       JOIN audit_events unlock ON unlock.entity_id=j.dispatch_batch_id AND unlock.entity_type='dispatch_batches'
+         AND unlock.action='outbound_dispatch_financially_unlocked' AND unlock.after->>'job_id'=j.id::text
+      WHERE j.id=$1 AND j.org_id=$2 AND j.dispatch_batch_id=$3
+        AND NOT EXISTS (SELECT 1 FROM dispatch_quote_versions other WHERE other.batch_id=q.batch_id AND other.id<>q.id)
+        AND NOT EXISTS (SELECT 1 FROM audit_events e WHERE e.entity_id IN (j.id,j.dispatch_batch_id)
+          AND e.action IN ('amend_dispatch_batch','reopen_pack_for_repack_or_address_change','outbound_dispatch_relocked'))`,
+    [jobId,orgId,batchId])).rows;
+  const p=proof[0];
+  if (proof.length!==1 || !p || p.requested>p.quoted || p.quoted>p.unlocked ||
+      !Array.isArray(p.obligations) || !p.obligations.every(id=>typeof id==="string" && z.string().uuid().safeParse(id).success) ||
+      !p.required.every(id=>p.obligations.includes(id)) || (!p.required.length && !p.zero_prepaid) ||
+      older.some(c=>c.free_started_at>p.requested)) return false;
+  const receipts=await settlementTimes(db,{orgId,obligationIds:p.obligations});
+  if (receipts.some(t=>!t || !Number.isFinite(t.getTime()) || t.getTime()>Date.now())) return false;
+  // Processor time can have whole-second precision. Never start this hold
+  // before the quote, or at the later time that a worker happens to run.
+  const paidAt=new Date(Math.max(p.quoted.getTime(),...receipts.map(t=>t!.getTime())));
+  const ids=older.map(c=>c.id);
+  for (const [at,phase] of [[p.requested,"packing"],[p.quoted,"customer"],[paidAt,"handover"]] as const) {
+    await setOutboundStoragePhase(db,await prepareOutboundStorage(db,orgId,batchId,ids,at),phase,null,
+      phase==="handover" ? "restore_paid" : undefined);
+  }
+  return true;
+}
+
 export async function syncOutboundJobRelease(
   db: DB, row: { job_id: string; org_id: string }, actor: Actor | null = null,
 ): Promise<OutboundReleaseEligibilityResult> {
@@ -2961,7 +3055,8 @@ export async function syncOutboundJobRelease(
     [jobId,row.org_id]);
   const batch = await one<{state:string}>(db,
     "SELECT state FROM dispatch_batches WHERE id=$1 AND org_id=$2 FOR UPDATE", [job.dispatch_batch_id,row.org_id]);
-  const boundary = job.status === "quoted_pending_payment" && ["quoted","paid"].includes(batch.state)
+  const boundary = job.status === "quoted_pending_payment" && ["quoted","paid"].includes(batch.state) &&
+    await restorePaidPackingClocks(db,row.org_id,jobId,job.dispatch_batch_id)
     ? await prepareOutboundStorage(db, row.org_id, job.dispatch_batch_id) : null;
   const verdict = await evaluateOutboundJobReleaseEligibility(db, jobId, { lockRows: true });
   if (verdict.eligible && verdict.dispatch_batch_state === "quoted") {
@@ -2988,9 +3083,14 @@ export async function syncOutboundJobRelease(
   if (boundary && verdict.remaining_item_count > 0) {
     // A warehouse freeze isn't an unpaid customer balance. Keep paid time
     // stopped while operations resolves it, but do relock physical release.
-    const settled = verdict.blockers.every(b =>
-      ["ITEM_FROZEN_OR_BLOCKED","PACKING_INCOMPLETE","PREPAID_LABEL_REVIEW_REQUIRED"].includes(b.code));
-    await setOutboundStoragePhase(db,boundary,settled ? "handover" : "customer",actor?.id ?? null);
+    const financial = verdict.blockers.filter(b =>
+      !["ITEM_FROZEN_OR_BLOCKED","PACKING_INCOMPLETE","PREPAID_LABEL_REVIEW_REQUIRED"].includes(b.code));
+    // Only clocks individually restored from that paid history retain the
+    // existing hold while finance resolves the missing pre-payment cycles.
+    const storageOnly = financial.length>0 && financial.every(b=>b.code==="OVERDUE_STORAGE_UNPAID_BLOCKS_DISPATCH" ||
+      (b.code==="UNPAID_NEW_OBLIGATIONS_BLOCK_DISPATCH" && b.detail?.purpose==="overdue_storage"));
+    await setOutboundStoragePhase(db,boundary,financial.length ? "customer" : "handover",actor?.id ?? null,
+      storageOnly ? "keep_paid" : undefined);
   }
   return verdict;
 }

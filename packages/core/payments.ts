@@ -317,6 +317,13 @@ async function prepareCheckout(db:DB,fee:Record<string,any>,org:string):Promise<
   if(fee.applied_payment_id || fee.free_authorization) return {state:"paid",charge_item_id:id};
   if((await db.query(`select 1 from payments p where p.charge_item_id=$1 and ${paymentAwaitingResolution} limit 1`,[id])).rowCount)
     return {state:"processing",charge_item_id:id};
+  if (fee.dispatch_quote_id) {
+    const {hasPackingJob}=await import("./dispatch");
+    const {batch_id}=await one<{batch_id:string}>(db,
+      "SELECT batch_id FROM dispatch_quote_versions WHERE id=$1",[fee.dispatch_quote_id]);
+    guard(!await hasPackingJob(db,batch_id),"DISPATCH_UNIFIED_BILLING_REQUIRED",
+      "Use the shipment's billing statement instead of a separate freight checkout.",409);
+  }
   let initialBinding:{merchantInstanceId:string|null;legalEntityId:string|null;credentialVersion:number|null;environment:"sandbox"|"live"|null}|undefined;
   let newCreds:Awaited<ReturnType<typeof resolveMerchantStripeCredentials>>|null=null;
   let globalCfg:Awaited<ReturnType<typeof stripeSettingsFromDb>>|null=null;
@@ -574,9 +581,14 @@ export async function applyPayment(db:DB,pid:string,providerRef:string,details:o
        where q.id=$1 for update of q,b`,
       [charge.dispatch_quote_id]
     );
-    if(dq.batch_state!=="quoted" || dq.id!==dq.latest_quote_id) {
+    const {hasPackingJob}=await import("./dispatch");
+    const unified=await hasPackingJob(db,dq.batch_id);
+    if(unified || dq.batch_state!=="quoted" || dq.id!==dq.latest_quote_id) {
+      const details={payment_id:pid,batch_id:dq.batch_id,dispatch_quote_id:dq.id,
+        ...(unified?{reason:"DISPATCH_UNIFIED_BILLING_REQUIRED"}:{})};
       await db.query("insert into tickets(id,public_no,org_id,order_id,category,subject,details) values($1,$2,$3,null,'payment_refund',$4,$5)",
-        [uuid(),code("PAY-"),charge.org_id,"Reconcile late payment for superseded dispatch quote",{payment_id:pid,batch_id:dq.batch_id,dispatch_quote_id:dq.id}]);
+        [uuid(),code("PAY-"),charge.org_id,unified?"Reconcile separate payment for a unified dispatch bill":"Reconcile late payment for superseded dispatch quote",details]);
+      if (unified) await audit(db,null,"payment_reconciliation_required","payments",pid,details);
       return;
     }
     await db.query("update dispatch_batches set state='paid',revision=revision+1 where id=$1",[dq.batch_id]);
@@ -613,7 +625,19 @@ export async function applyPayment(db:DB,pid:string,providerRef:string,details:o
     const {continueLegacyStorage}=await import("./dispatch");
     const {batch_id}=await one<{batch_id:string}>(db,
       "SELECT batch_id FROM dispatch_quote_versions WHERE id=$1",[charge.dispatch_quote_id]);
-    await continueLegacyStorage(db,batch_id,"handover",null);
+    // A verified receipt and its webhook journal must survive incomplete
+    // pre-upgrade custody evidence. Never suppress storage or database errors.
+    await db.query("SAVEPOINT dispatch_custody");
+    try {
+      await continueLegacyStorage(db,batch_id,"handover",null);
+    } catch (error) {
+      if (!(error instanceof Problem && error.code==="HANDOVER_EVIDENCE_REQUIRED" && error.status===409)) throw error;
+      await db.query("ROLLBACK TO SAVEPOINT dispatch_custody");
+      await audit(db,null,"dispatch_storage_review_required","dispatch_batches",batch_id,{
+        reason:error.code,charge_id:charge.id,payment_id:pid,quote_id:charge.dispatch_quote_id,
+      });
+    }
+    await db.query("RELEASE SAVEPOINT dispatch_custody");
   }
   await event(db,"payment.confirmed",{charge_id:charge.id,...(confirmedOrderId?{order_id:confirmedOrderId}:{})});
 }
