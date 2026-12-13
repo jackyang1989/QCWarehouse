@@ -253,6 +253,13 @@ class Client {
     assert.equal(res.status, 201, `POST /staff/media -> ${res.status}: ${JSON.stringify(data)}`);
     return data.id as string;
   }
+  async custodyHolds(userId: string) {
+    const { actorForSession } = await import("../packages/core/auth");
+    const { getStaffCustodyHolds } = await import("../packages/core/staff-custody-holds");
+    const actor = await actorForSession(this.jar.get("session"));
+    assert.ok(actor);
+    return transaction(db => getStaffCustodyHolds(db, actor, userId));
+  }
   async login(email: string) {
     const otp = await this.fetch("/auth/otp/request", { email }, "POST", 202);
     return this.fetch("/auth/otp/verify", { challenge_id: otp.challenge_id, code: otp.demo_code });
@@ -941,10 +948,18 @@ test("PKG-2 Wave 15 (TASK-187): Capture Commands, Truthful Time/Author, Async De
       session_id:session.id,command_id:cmd.command.id,capture_key:"cap-w15-supervised-original",local_storage_backend:"indexeddb",
       capture_source_kind:"sensor_still_image_capture",file_kind:"photo",mime_type:"image/jpeg",file_size_bytes:photoBytes.length,expected_sha256:photoSha,
     },"POST",201);
+    // TASK-179: the HR projection has only device/warehouse codes and categories.
+    // A supervisor's later transport must not move responsibility to that operator.
+    const codes={warehouse_code:"WH-W15",device_code:"CAM-W15-A"};
+    const pending=(kind:string)=>({...codes,kind,count:1});
+    const holds=()=>admin.custodyHolds(inspUser.id);
+    await assert.rejects(inspector.custodyHolds(inspUser.id),{code:"FORBIDDEN",status:403});
+    assert.deepEqual(await holds(),{active_devices:[{...codes,kind:"paired_session"}],open_uploads:[pending("pending_upload")]});
     const url="/staff/dispatch/shift-handover/uploads/"+queued.item.id+"/recover";
     const body={reason:"Isolated warehouse shift recovery",size_bytes:photoBytes.length,sha256:photoSha};
     await admin.fetch(url,body,"POST",409);
     await admin.fetch("/staff/devices/"+deviceId+"/revoke",{reason:"H24 isolated device retired"});
+    assert.deepEqual(await holds(),{active_devices:[],open_uploads:[pending("pending_upload")]});
     await inspector.fetch(url,body,"POST",403);
     await admin.fetch(url,{...body,sha256:"0".repeat(64)},"POST",409);
     const recovered=await admin.fetch(url,body,"POST",201);
@@ -958,6 +973,7 @@ test("PKG-2 Wave 15 (TASK-187): Capture Commands, Truthful Time/Author, Async De
     assert.notEqual(record.evidence.uploader_user_id,inspUser.id);
     const verify="/staff/capture/local-queue/"+queued.item.id+"/verify-evidence";
     assert.equal((await admin.fetch(verify,{evidence_id:recovered.evidence_id})).queue_state,"quarantined");
+    assert.deepEqual(await holds(),{active_devices:[],open_uploads:[pending("quarantined")]});
     const q=(await pool.query("select id from late_evidence_quarantine where payload->>'evidence_id'=$1",[recovered.evidence_id])).rows[0];
     await admin.fetch("/staff/dispatch/quarantined-evidence/"+q.id+"/resolve",
       {resolution:"accepted_preserving_author",note:"Must use original evidence review"},"POST",409);
@@ -993,6 +1009,7 @@ test("PKG-2 Wave 15 (TASK-187): Capture Commands, Truthful Time/Author, Async De
     await reviewer.fetch(review,decision,"POST",403);
     const approved=await admin.fetch(review,decision);
     assert.equal(approved.evidence.capture_responsible_user_id,inspUser.id);
+    assert.deepEqual(await holds(),{active_devices:[],open_uploads:[pending("pending_verification")]});
     const disposition = async (id:string) => (await pool.query(
       "select resolution_status from late_evidence_quarantine where id=$1",[id])).rows[0].resolution_status;
     assert.equal(await disposition(q.id),"accepted_preserving_author");
@@ -1004,6 +1021,7 @@ test("PKG-2 Wave 15 (TASK-187): Capture Commands, Truthful Time/Author, Async De
     await admin.fetch(review,decision,"POST",409);
     while(await workOnce()) {}
     assert.equal((await admin.fetch(verify,{evidence_id:recovered.evidence_id})).queue_state,"ready_verified");
+    assert.deepEqual(await holds(),{active_devices:[],open_uploads:[]});
     const dashboard=await admin.fetch("/staff/dispatch/shift-handover?warehouse_id="+warehouseId);
     assert.equal(dashboard.uploads.rows.some((r:{id:string})=>r.id===queued.item.id),false);
     assert.equal(dashboard.recovery.rows.some((r:{id:string})=>r.id===recovered.evidence_id),false);
