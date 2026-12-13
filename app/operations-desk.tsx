@@ -35,6 +35,8 @@ const jobSafetyNotes:Record<string,string>={
 export function OperationsDesk() {
   const zh = useLocale().locale === "zh-CN";
   const {data,error,reload}=useLoad("/staff/admin/jobs");
+  const workerOverview = useLoad("/staff/admin/jobs/overview");
+  const reloadQueues = () => { reload(); workerOverview.reload(); };
   const [emailState,setEmailState]=useState("");
   const email=useLoad("/staff/admin/email-deliveries"+(emailState?"?state="+encodeURIComponent(emailState):""));
   const [reauth,setReauth]=useState(false);
@@ -48,16 +50,18 @@ export function OperationsDesk() {
     {email.error&&<ErrorBlock error={email.error}/>}
     {email.data?.channel_alert?.message&&<div className="notice" role="alert"><strong>邮件通道独立告警：</strong>{email.data.channel_alert.message}</div>}
     {!data&&!error&&<p role="status">正在读取失败队列…</p>}
-    {data&&!error&&<Panel title="失败待处理作业队列" subtitle="所有受控重试均携带原乐观锁尝试次数 (attempts) 校验，避免并发重复重排。" badge={<button type="button" className="button sm" onClick={reload}>刷新作业状态</button>}>
+    {data&&!error&&<Panel title="失败待处理作业队列" subtitle="所有受控重试均携带原乐观锁尝试次数 (attempts) 校验，避免并发重复重排。" badge={<button type="button" className="button sm" onClick={reloadQueues}>刷新作业状态</button>}>
       {!data.rows.length&&<Empty>当前没有可重排的失败作业。</Empty>}
       {data.rows.map((job:Row)=>{
         const maxAtt=job.max_attempts??data.max_attempts;
         const categoryTranslation = job.translation_entity_type === "category_label_draft";
         const categoryRetryBlocked = categoryTranslation && (job.outcome_state === "unknown_outcome" ||
           job.translation_status === "running" || job.translation_status === "unknown_outcome");
+        const queueRetryBlocked = job.lease_active === true || categoryRetryBlocked;
         return <details className="card" key={job.id+"-"+job.attempts}>
         <summary><span className="code">#{job.id}</span> · {jobNames[job.type]??job.type} · <Tag>
           {categoryRetryBlocked ? (zh ? "类目翻译：待核对" : "Category translation: needs review")
+            : job.lease_active === true ? (zh ? "正在执行" : "In progress")
             : job.attempts>=maxAtt?"自动重试已耗尽":"等待自动重试"}
         </Tag></summary>
         <p className="small muted" style={{margin:"8px 0"}}>{categoryTranslation
@@ -69,16 +73,18 @@ export function OperationsDesk() {
             ? (zh ? "不安排重发" : "No resend scheduled") : job.attempts>=maxAtt?"等待人工恢复":stamp(job.next_attempt_at),
           job.order_number?<Link href={"/admin/orders/"+job.order_number}>{job.order_number}</Link>:"—",
         ]]}/>
-        {!categoryRetryBlocked && <Form label="重新安排原作业" run={async fields=>{
-          if(!window.confirm("确认已核对失败原因，并重新安排这个原作业？"))return;
+        {categoryRetryBlocked && <p className="small"><a href="#worker-pool-outcomes">{zh
+          ? "查看运行池与外部结果核对" : "Review worker queues and provider outcomes"}</a></p>}
+        {!queueRetryBlocked && <Form label={categoryTranslation && !zh ? "Reschedule the original job" : "重新安排原作业"} run={async fields=>{
+          if(!window.confirm(categoryTranslation && !zh ? "Have you reviewed the failure and confirmed rescheduling the original job?" : "确认已核对失败原因，并重新安排这个原作业？"))return;
           try {
             await request("/staff/admin/jobs/"+job.id+"/retry","POST",{attempts:job.attempts,reason:text(fields,"reason")});
-            setScheduled(job.id);reload();
+            setScheduled(job.id);reloadQueues();
           } catch(e) {
             if(e instanceof RequestError&&e.code==="STAFF_REAUTH_REQUIRED")setReauth(true);
             throw e;
           }
-        }}><label>修复内容与重排依据<textarea name="reason" required minLength={4} maxLength={1000}/></label></Form>}
+        }}><label>{categoryTranslation && !zh ? "What was fixed and why reschedule?" : "修复内容与重排依据"}<textarea name="reason" required minLength={4} maxLength={1000}/></label></Form>}
       </details>;
       })}
     </Panel>}
@@ -126,7 +132,7 @@ export function OperationsDesk() {
     {scheduled&&<p className="notice" role="status">作业 #{scheduled} 已重新排队，处理结果请刷新核对。</p>}
     {retriedEmail&&<p className="notice" role="status">邮件记录 {retriedEmail} 已创建新投递尝试并加入队列。</p>}
     {reauth&&<p className="notice"><Link href="/staff/login?next=%2Fadmin%2Foperations">重新验证员工身份后继续</Link></p>}
-    <WorkerPoolRuntimePanel/>
+    <div id="worker-pool-outcomes"><WorkerPoolRuntimePanel overview={workerOverview} reloadQueues={reloadQueues}/></div>
     <SystemHealthAndRecoveryPanel/>
     <LaunchReadinessAndRehearsalPanel/>
   </>;
@@ -369,9 +375,8 @@ function LaunchReadinessAndRehearsalPanel() {
   </>;
 }
 
-function WorkerPoolRuntimePanel() {
+function WorkerPoolRuntimePanel({overview, reloadQueues}: {overview: ReturnType<typeof useLoad>; reloadQueues: () => void}) {
   const zh = useLocale().locale === "zh-CN";
-  const overview = useLoad("/staff/admin/jobs/overview");
   const d = overview.data;
   const [opMsg, setOpMsg] = useState<string>();
   const [opErr, setOpErr] = useState<string>();
@@ -480,28 +485,34 @@ function WorkerPoolRuntimePanel() {
               (j.translation_status === "running" || j.translation_status === "unknown_outcome");
             return <details className="card" key={"op-" + j.id}>
               <summary>
-                <span className="code">#{j.id}</span> · {j.type} · 池 <span className="code">{j.pool}</span> · 结果态 <Tag>{j.outcome_state}</Tag> · 尝试 {j.attempts}
+                <span className="code">#{j.id}</span> · {categoryTranslation ? (zh ? "类目翻译" : "Category translation") : j.type}
+                {" · "}{categoryTranslation && !zh ? "Pool" : "池"} <span className="code">{j.pool}</span>
+                {" · "}{categoryTranslation && !zh ? "Outcome" : "结果态"} <Tag>{j.outcome_state}</Tag>
+                {" · "}{categoryTranslation && !zh ? "Attempts" : "尝试"} {j.attempts}
               </summary>
-              <p className="small muted">脱敏摘要：<span className="code">{JSON.stringify(j.payload_summary ?? {})}</span>{j.business_link ? <> · <Link href={j.business_link}>跳转关联业务模块 →</Link></> : null}</p>
+              <p className="small muted">{categoryTranslation && !zh ? "Redacted details: " : "脱敏摘要："}<span className="code">{JSON.stringify(j.payload_summary ?? {})}</span>{j.business_link ? <> · <Link href={j.business_link}>跳转关联业务模块 →</Link></> : null}</p>
               {categoryTranslation && (
                 <p className="small"><Link href="/admin/translations">{zh ? "查看翻译与审核" : "View translations and reviews"}</Link>
                   {" · "}<Link href="/admin/integrations/ai">{zh ? "查看 AI 调用与费用汇总" : "View AI calls and cost summary"}</Link></p>
               )}
               {categoryTranslation && j.outcome_state === "unknown_outcome" && (
                 <p className="small muted">{zh
-                  ? "核对供应商凭据后，只记录这条技术队列的外部结果。此操作不重发翻译、不补写译文，也不确认费用。供应商结果未明时，请勿提交，保留待核对状态。"
-                  : "Check provider evidence before recording the outcome of this queue entry. This does not resend the translation, create translated text, or reconcile charges. Do not submit if the provider outcome is still unknown."}</p>
+                  ? "核对供应商回执或查询记录后，只记录这条技术队列的外部结果。此操作不重发翻译、不补写译文，也不确认费用。供应商结果未明时，请勿提交，保留待核对状态。只填写脱敏引用，不填 API 密钥或客户信息。"
+                  : "Check provider evidence before recording the outcome of this queue entry. This does not resend the translation, create translated text, or reconcile charges. Do not submit if the provider outcome is still unknown. Provide only a redacted reference, not API keys or customer data."}</p>
               )}
               {j.outcome_state === "unknown_outcome" ? (
                 <Form label={categoryTranslation
                   ? (zh ? "记录类目翻译外部状态（不重发）" : "Record category translation outcome (no resend)")
-                  : "外部状态对账与授权（禁止盲目重放）"} run={async (f) => {
+                  : "外部状态对账与授权（禁止盲目重放）"} idempotent={categoryTranslation} run={async (f, key) => {
                   await request(`/staff/admin/jobs/${j.id}/reconcile-unknown`, "POST", {
                     external_status: text(f, "external_status"),
                     operator_approved_replay: !categoryTranslation && f.get("operator_approved_replay") === "on",
                     evidence_note: text(f, "evidence_note"),
-                  });
-                  overview.reload();
+                  }, key);
+                  if (categoryTranslation) setOpMsg(zh
+                    ? `已记录队列项 #${j.id} 的外部结果，未重发翻译或核销费用。`
+                    : `Recorded the provider outcome for queue entry #${j.id}. Translation was not resent and charges were not reconciled.`);
+                  reloadQueues();
                 }}>
                   <label>{!categoryTranslation || zh ? "外部实际状态" : "Actual provider outcome"}
                     <select name="external_status" defaultValue={categoryTranslation ? "" : "confirmed_applied"} required>
@@ -512,20 +523,20 @@ function WorkerPoolRuntimePanel() {
                     </select>
                   </label>
                   {!categoryTranslation && <label><input type="checkbox" name="operator_approved_replay" /> 人工已复核并显式批准安全重放</label>}
-                  <label>{!categoryTranslation || zh ? "对账凭据说明" : "Provider evidence note"}<input name="evidence_note" required minLength={4} /></label>
+                  <label>{!categoryTranslation || zh ? "对账凭据说明" : "Provider evidence note"}<input name="evidence_note" required minLength={4} maxLength={1000} /></label>
                 </Form>
               ) : categoryCancellationBlocked ? (
                 <p className="small muted">{zh ? "翻译仍在处理中或外部结果尚未确认，不能取消此队列项。"
                   : "This queue entry cannot be cancelled while translation is active or the provider outcome is unknown."}</p>
               ) : (
-                <Form label="受控取消该滞留/死信作业" run={async (f) => {
+                <Form label={categoryTranslation && !zh ? "Cancel this stalled queue entry" : "受控取消该滞留/死信作业"} run={async (f) => {
                   await request(`/staff/admin/jobs/${j.id}/cancel`, "POST", {
                     reason: text(f, "reason"),
                     expected_attempts: j.attempts,
                   });
-                  overview.reload();
+                  reloadQueues();
                 }}>
-                  <label>取消原因与审计说明<input name="reason" required minLength={4} /></label>
+                  <label>{categoryTranslation && !zh ? "Reason and audit note" : "取消原因与审计说明"}<input name="reason" required minLength={4} /></label>
                 </Form>
               )}
             </details>;
