@@ -4,7 +4,9 @@ import {
   confirmedInspectionDraft, inspectionBindings, inspectionDraftReading, inspectionFocusTarget, sameInspectionTarget,
 } from "../app/warehouse-inspection-focus";
 import {
-  advanceInspectionQueue, readOfflineQueue, saveInspectionItem, verifiedInspectionReplay, writeOfflineQueue,
+  advanceInspectionQueue, correctedInspectionHead, inspectionReadbackReady, readOfflineQueue,
+  reviewableInspectionHead, saveInspectionItem,
+  validInspectionReason, verifiedInspectionReplay, writeOfflineQueue,
   type OfflineQueueItem, type OfflineQueueStore,
 } from "../app/warehouse-inspection-queue";
 import { evaluateBenchmarkMeasurement, parseMeasurementSelection } from "../packages/core/measurement-execution";
@@ -206,4 +208,66 @@ test("H09: a sequence replay alone cannot consume another actor's, round's or sa
   }
   assert.equal(await saveInspectionItem({ next_seq: 1, pending: [] }, entry, async () => "conflict",
     () => assert.fail("unverified receipt must not be treated as saved")), "conflict");
+});
+
+test("H09: a second edit waits until both the accepted sequence and revision are visible", () => {
+  const accepted = { seq: 12, revision: 7 };
+  assert.equal(inspectionReadbackReady(null, 0, 1), true);
+  for (const [seq, rev] of [[11, 6], [11, 7], [12, 6], [undefined, 7], [12, undefined]]) {
+    assert.equal(inspectionReadbackReady(accepted, seq, rev), false);
+  }
+  assert.equal(inspectionReadbackReady(accepted, "12", 7), true);
+  assert.equal(inspectionReadbackReady(accepted, 13, 8), true);
+});
+
+test("H09: non-measurement exceptions require a reason and never a reading before enqueue", () => {
+  for (const status of ["NOT_TESTED", "NOT_APPLICABLE", "BLOCKED"]) {
+    for (const reason of ["", "  ", undefined, null, "a".repeat(1001)]) assert.equal(validInspectionReason(status, reason), false);
+    assert.equal(validInspectionReason(status, "missing fixture", 0), false);
+    assert.equal(validInspectionReason(status, "missing fixture"), true);
+  }
+  assert.equal(validInspectionReason("RECORDED", undefined, 12.5), true);
+});
+
+test("H09: a rejected draft can resume only at its current assigned sample, check and original attempt", () => {
+  const entry = queueItem(5, "chest");
+  const current = { sameTask: true, sameSample: true, writable: true, component: "measurement", checkKey: "chest",
+    seq: "4", revision: 7, method: "Flat tape", unit: "cm", attempts: [{ attempt: 1 }] };
+  assert.equal(reviewableInspectionHead(entry, current), true);
+  for (const change of [
+    { sameTask: false }, { sameSample: false }, { writable: false }, { component: "sibling" }, { checkKey: "sleeve" },
+    { seq: 5 }, { seq: null }, { revision: 3 }, { method: "Stretch" }, { unit: "mm" }, { attempts: [] },
+    { attempts: [{ attempt: 1 }, { attempt: 2 }] }, { attempts: [{ attempt: 2 }] },
+  ]) assert.equal(reviewableInspectionHead(entry, { ...current, ...change }), false);
+  assert.equal(reviewableInspectionHead({ ...entry, results: [...entry.results, ...entry.results] }, current), false);
+});
+
+test("H09: explicit correction retains the original queue, sequence, media and unsubmitted tail", () => {
+  const original = queueItem(1, "chest"), next = queueItem(2, "sleeve");
+  const queue = { next_seq: 3, pending: [original, next] };
+  const snapshot = structuredClone(queue);
+  const corrected = { ...original.results[0], typed_value: 53.6 };
+  assert.equal(correctedInspectionHead(queue, original, 7, false, corrected), null);
+  for (const change of [{ item_key: "sleeve" }, { component: "other" }, { method: "tension" }, { attempt: 3 },
+    { evidence_ids: [] }, { evidence_ids: ["replacement"] }]) {
+    assert.equal(correctedInspectionHead(queue, original, 7, true, { ...corrected, ...change }), null);
+  }
+  assert.equal(correctedInspectionHead(queue, next, 7, true, next.results[0]), null);
+  assert.equal(correctedInspectionHead(queue, { ...original, revision: 6 }, 7, true, corrected), null);
+  assert.deepEqual(correctedInspectionHead(queue, original, 7, true, corrected),
+    { ...original, revision: 7, results: [corrected] });
+  assert.deepEqual(queue, snapshot);
+});
+
+test("H09: a legacy rejected missing reason may be amended without changing its identity or clearing the original", () => {
+  const original = queueItem(1, "chest");
+  const row = original.results[0];
+  row.status = "NOT_TESTED";
+  delete row.typed_value;
+  delete row.unit;
+  const queue = { next_seq: 2, pending: [original] };
+  assert.equal(correctedInspectionHead(queue, original, 4, true, row), null);
+  const edited = { ...row, reason: "Measuring fixture unavailable" };
+  assert.deepEqual(correctedInspectionHead(queue, original, 4, true, edited)?.results, [edited]);
+  assert.equal(original.results[0].reason, undefined);
 });

@@ -110,3 +110,43 @@ export async function saveInspectionItem(queue: OfflineQueueStore, item: Offline
   const next = { next_seq: item.client_seq + 1, pending: [...queue.pending, item] };
   return persist(next) ? next : "storage-failed";
 }
+
+export type InspectionWatermark = { seq: number; revision: number };
+
+export function inspectionReadbackReady(accepted: InspectionWatermark | null, seq: unknown, revision: unknown) {
+  return !accepted || (Number(seq) >= accepted.seq && Number(revision) >= accepted.revision);
+}
+
+export function validInspectionReason(status: unknown, reason: unknown, value?: unknown) {
+  if (status !== "NOT_TESTED" && status !== "NOT_APPLICABLE" && status !== "BLOCKED") return true;
+  return value == null && typeof reason === "string" && !!reason.trim() && reason.length <= 1000;
+}
+
+// Only a rejected, still-unconsumed, single-row action may be corrected in
+// place. An old attempt cannot be rebound to another sample or a newer round.
+export function reviewableInspectionHead(entry: OfflineQueueItem, context: {
+  writable: boolean; sameTask: boolean; sameSample: boolean; seq: unknown; revision: unknown;
+  component: unknown; checkKey: unknown; method: unknown; unit: unknown; attempts: readonly { attempt?: unknown }[];
+}) {
+  if (entry.results.length !== 1 || !context.writable || !context.sameTask || !context.sameSample ||
+      !Number.isSafeInteger(context.revision) || Number(context.revision) < entry.revision ||
+      !Number.isSafeInteger(Number(context.seq)) || context.seq == null || Number(context.seq) >= entry.client_seq) return false;
+  const row = entry.results[0];
+  return row.component === context.component && row.item_key === context.checkKey && row.method === context.method &&
+    (row.status !== "RECORDED" || (row.unit ?? null) === (context.unit ?? null)) &&
+    row.attempt === context.attempts.length + 1 && context.attempts.every(record =>
+      typeof record.attempt === "number" && record.attempt < Number(row.attempt));
+}
+
+export function correctedInspectionHead(queue: OfflineQueueStore, rejected: OfflineQueueItem, approvedRevision: number,
+  confirmed: boolean, corrected: Record<string, unknown>) {
+  if (!confirmed || !Number.isSafeInteger(approvedRevision) || approvedRevision < rejected.revision ||
+      JSON.stringify(queue.pending[0]) !== JSON.stringify(rejected) || rejected.results.length !== 1) return null;
+  const original = rejected.results[0];
+  if (["component", "item_key", "attempt", "method"].some(field => corrected[field] !== original[field]) ||
+      !validInspectionReason(corrected.status, corrected.reason, corrected.typed_value)) return null;
+  const photos = corrected.evidence_ids;
+  if (Array.isArray(original.evidence_ids) && !original.evidence_ids.every(id =>
+      Array.isArray(photos) && photos.includes(id))) return null;
+  return { ...rejected, revision: approvedRevision, results: [corrected] };
+}

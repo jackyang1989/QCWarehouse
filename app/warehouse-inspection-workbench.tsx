@@ -11,8 +11,10 @@ import {
   type InspectionDraft, type InspectionTarget,
 } from "./warehouse-inspection-focus";
 import {
-  advanceInspectionQueue, readOfflineQueue, saveInspectionItem, verifiedInspectionReplay, writeOfflineQueue,
-  type OfflineQueueItem, type OfflineQueueStore, type SaveReceipt,
+  advanceInspectionQueue, correctedInspectionHead, inspectionReadbackReady, readOfflineQueue,
+  reviewableInspectionHead, saveInspectionItem,
+  validInspectionReason, verifiedInspectionReplay, writeOfflineQueue,
+  type InspectionWatermark, type OfflineQueueItem, type OfflineQueueStore, type SaveReceipt,
 } from "./warehouse-inspection-queue";
 import { OperationNotes } from "./operation-notes";
 import { PcCaptureConsole } from "./pc-capture-console";
@@ -55,6 +57,12 @@ const TOLERANCE_TAGS: Record<string, "gray" | "green" | "yellow" | "red" | "blue
 
 const stateLabels: Record<string, [string, string]> = {
   PENDING: ["待就绪", "Not ready"],
+  RECORDED: ["录入实测", "Measurement"],
+  NOT_TESTED: ["未检测", "Not tested"],
+  NOT_APPLICABLE: ["不适用", "Not applicable"],
+  BLOCKED: ["受阻", "Blocked"],
+  OBSERVED_ISSUE: ["观察到瑕疵", "Defect observed"],
+  NOT_OBSERVED: ["未发现异常", "No issue observed"],
   READY: ["待领取", "Ready to claim"],
   ASSIGNED: ["已派单", "Assigned"],
   IN_PROGRESS: ["检查中", "In progress"],
@@ -142,7 +150,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
 }) {
   const { locale, say, formatStateLabel } = useInspectionLabels();
   const zh = locale === "zh-CN";
-  const { data, error, reload } = useLoad(`/staff/inspection-tasks/${id}`);
+  const { data, error, reload, refreshing } = useLoad(`/staff/inspection-tasks/${id}`);
   const storageKey = `qcw_wb_queue_${actor?.id ?? "staff"}_${id}`;
 
   const [selectedPoint, setSelectedPoint] = useState<InspectionTarget | null>(null);
@@ -173,9 +181,19 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
   const [offlineStore, setOfflineStore] = useState<OfflineQueueStore | null>(null);
   const [editedRows, setEditedRows] = useState<Record<string, number>>({});
   const writing = useRef(false);
-  const lastAcceptedSeq = useRef(0);
+  const lastAccepted = useRef<InspectionWatermark | null>(null);
+  const [rejected, setRejected] = useState<{
+    storageKey: string; entry: OfflineQueueItem; status: number; error: string; rejectedData: Row;
+    confirmed: boolean; reviewedAt?: number; accepted?: OfflineQueueItem; acceptedEdit?: number;
+  } | null>(null);
 
   const rightInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const recoveryCard = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    if (!rejected?.reviewedAt || !recoveryCard.current) return;
+    recoveryCard.current.querySelector("select")?.focus({ preventScroll: true });
+    recoveryCard.current.scrollIntoView({ block: "start" });
+  }, [rejected?.reviewedAt]);
 
   useEffect(() => {
     setOfflineStore(actor.id ? readOfflineQueue(storageKey) : null);
@@ -243,7 +261,10 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
   const leaveError = say("当前实物仍有未保存的修改，请先保存再切换。", "Save changes to this sample before switching tasks.");
   const switchBlocked = !!savingKey || !!pendingProof || Object.keys(editedRows).length > 0;
   const pendingCount = offlineStore?.pending.length ?? 0;
-  const blockReview = switchBlocked || !offlineStore || pendingCount > 0;
+  const waitingForReadback = refreshing || !inspectionReadbackReady(lastAccepted.current, data?.last_sync_client_seq, data?.revision);
+  const readbackError = say("正在核对最新版本，本次修改仍在输入区，尚未提交或入队。请等刷新后再保存。",
+    "Waiting for the latest revision. Your edit is still here, not sent or queued. Save it after refresh.");
+  const blockReview = switchBlocked || !offlineStore || pendingCount > 0 || waitingForReadback;
   const dirtyRef = useRef(false);
   useLayoutEffect(() => {
     dirtyRef.current = switchBlocked;
@@ -259,6 +280,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
 
   function markEdited(key: string) {
     setEditedRows(old => ({ ...old, [key]: (old[key] ?? 0) + 1 }));
+    setRejected(old => old?.confirmed ? { ...old, confirmed: false } : old);
   }
   function guardSwitch(event: { preventDefault(): void }) {
     if (!dirtyRef.current) return;
@@ -297,7 +319,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
     const queue = readOfflineQueue(storageKey);
     setOfflineStore(queue);
     if (!queue) { setSaveError(queueError); return; }
-    const nextSeq = Math.max(queue.next_seq, Number(data.last_sync_client_seq ?? 0) + 1, lastAcceptedSeq.current + 1);
+    const nextSeq = Math.max(queue.next_seq, Number(data.last_sync_client_seq ?? 0) + 1);
     const item = { client_seq: nextSeq, revision: Number(data.revision), results, created_at: new Date().toISOString() };
     const result = await saveInspectionItem(queue, item, sendEntry,
       next => writeOfflineQueue(storageKey, queue, next));
@@ -313,7 +335,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
     }
     if (result === "conflict") { setSaveError(receiptError); return; }
     if (result === "accepted") {
-      lastAcceptedSeq.current = nextSeq;
+      lastAccepted.current = { seq: nextSeq, revision: item.revision + 1 };
       setStatusMessage(say(`已自动保存 (seq #${nextSeq})`, `Autosaved (#${nextSeq})`));
       reload();
     } else {
@@ -326,17 +348,20 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
 
   async function flushOfflineQueue() {
     if (!data || data.id !== id || !writable || !actor.id || writing.current) return;
+    if (waitingForReadback) { setSaveError(readbackError); return; }
     writing.current = true;
     setSavingKey("queue");
     setStatusMessage(null);
     setSaveError(null);
     let confirmed = false;
+    let sending: OfflineQueueItem | undefined;
     try {
       let queue = readOfflineQueue(storageKey);
       setOfflineStore(queue);
       if (!queue) { setSaveError(queueError); return; }
       while (queue.pending.length) {
         const entry = queue.pending[0];
+        sending = entry;
         const result = await sendEntry(entry);
         if (result !== "accepted") {
           setSaveError(result === "conflict" ? receiptError :
@@ -344,7 +369,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
           return;
         }
         confirmed = true;
-        lastAcceptedSeq.current = entry.client_seq;
+        lastAccepted.current = { seq: entry.client_seq, revision: entry.revision + 1 };
         const next = advanceInspectionQueue(queue);
         if (!writeOfflineQueue(storageKey, queue, next)) {
           setOfflineStore(readOfflineQueue(storageKey));
@@ -357,6 +382,10 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
       }
       setStatusMessage(say("离线队列已按序同步完成。", "All queued measurements have been synced in order."));
     } catch (error) {
+      if (sending && error instanceof RequestError && (error.status === 409 || error.status === 422)) {
+        setRejected({ storageKey, entry: sending, status: error.status, error: error.message, rejectedData: data, confirmed: false });
+        if (!confirmed) reload();
+      }
       setSaveError(error instanceof Error ? error.message : receiptError);
     } finally {
       writing.current = false;
@@ -365,7 +394,9 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
     }
   }
 
-  if (error) return <ErrorBlock error={error} />;
+  if (error) return <><ErrorBlock error={error} />
+    <button type="button" className="button" onClick={reload}>{say("重新核对任务", "Check task again")}</button>
+  </>;
   if (!data) return <div className="panel">{say("正在加载专业三栏质检台…", "Loading inspection workbench…")}</div>;
 
   const allChecks: Row[] = Array.isArray(data.content?.checks) ? data.content.checks : [];
@@ -412,6 +443,124 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
       : say(`${text}（未保存）`, `${text} (unsaved)`);
   }
 
+  // A 409/422 is a definite rejection. Keep the on-disk head intact until
+  // an inspector has compared it with a fresh read and the server accepts it.
+  const review = rejected?.storageKey === storageKey && writable &&
+    JSON.stringify(offlineStore?.pending[0]) === JSON.stringify(rejected.entry) ? rejected : null;
+  const original: Row | undefined = review?.entry.results[0];
+  const matches = original ? checkGroups.flatMap(({ member, checks }) => checks
+    .filter(check => member.id === original.component && check.key === original.item_key)
+    .map(check => ({ member, check }))) : [];
+  const matched = matches.length === 1 && !matches[0].member.is_reference ? matches[0] : null;
+  const reviewKey = matched ? `${matched.member.id}:${matched.check.key}` : null;
+  const sampleCode = matched && (matched.member.id === "main" || matched.member.id === "measurement"
+    ? data.item_code : matched.member.code);
+  const reviewAttempts: Row[] = original ? (data.results ?? []).filter((row: Row) =>
+    row.component === original.component && row.item_key === original.item_key) : [];
+  const canReview = !!review && !!matched && !waitingForReadback && data !== review.rejectedData &&
+    reviewableInspectionHead(review.entry, {
+      writable: data.assignee_id === actor.id && data.state === "IN_PROGRESS",
+      sameTask: data.id === id && review.rejectedData.id === id && data.template_version_id === review.rejectedData.template_version_id &&
+        data.reinspection?.case_code === review.rejectedData.reinspection?.case_code,
+      sameSample: !!sampleCode && !/^[a-f0-9-]{36}$/i.test(sampleCode) && data.item_id === review.rejectedData.item_id,
+      seq: data.last_sync_client_seq, revision: data.revision, component: matched.member.id,
+      checkKey: matched.check.key, method: matched.check.method, unit: matched.check.unit, attempts: reviewAttempts,
+    });
+  const reviewing = canReview && review?.reviewedAt === data.revision;
+  function resumeRejectedRow() {
+    if (!canReview || !review || !reviewKey || !original || !data) return;
+    const key = reviewKey, details = original.details ?? {};
+    // Preserve edits made since the upload failed. A freshly opened task,
+    // on the other hand, has no form state and needs all of the saved fields.
+    function restore<T>(prev: Record<string, T>, saved: T): Record<string, T> {
+      return editedRows[key] && Object.hasOwn(prev, key) ? prev : { ...prev, [key]: saved };
+    }
+    setDraftValues(prev => restore<InspectionDraft>(prev, {
+      value: String(original.typed_value ?? ""), target: bindings.get(key),
+      submitted: { seq: review.entry.client_seq, attempt: original.attempt },
+    }));
+    setDraftStatuses(prev => restore(prev, original.status));
+    setDraftReasons(prev => restore(prev, original.reason ?? ""));
+    setDraftNotesZh(prev => restore(prev, details.note_zh ?? details.note ?? ""));
+    setDraftParts(prev => restore(prev, details.part_code ?? ""));
+    setDraftSeverities(prev => restore(prev, details.severity ?? ""));
+    setDraftUncertain(prev => restore(prev, !!details.uncertain));
+    setAnnotationsByKey(prev => restore(prev, details.annotations ?? []));
+    setDraftVisual(prev => ({ ...prev, [key]: {
+      ...details.color_conditions, ...details.functional_test, ...details.piece_packaging, ...details.carton_observation,
+      label_status: details.label_transcription?.status, label_text: details.label_transcription?.text,
+      ...(editedRows[key] ? prev[key] : {}),
+    } }));
+    if (Array.isArray(original.evidence_ids)) {
+      setDraftEvidenceIds(prev => ({ ...prev, [key]: [...new Set([...original.evidence_ids, ...(prev[key] ?? [])])] }));
+      if (proofError?.key === key) setProofError(null);
+    }
+    setCheckFilter("all");
+    setRejected({ ...review, reviewedAt: data.revision, confirmed: false });
+    setSaveError(null);
+  }
+
+  async function resubmitReviewedRow(payload: Record<string, unknown>) {
+    const queue = readOfflineQueue(storageKey);
+    if (!queue || !review || !reviewing || !data) { setSaveError(queueError); return; }
+    const entry = correctedInspectionHead(queue, review.entry, data.revision, review.confirmed, payload);
+    if (!entry) { setSaveError(receiptError); return; }
+    setRejected({ ...review, confirmed: false });
+    setStatusMessage(null);
+    let result: SaveReceipt;
+    try {
+      result = await sendEntry(entry);
+    } catch (error) {
+      if (error instanceof RequestError && (error.status === 409 || error.status === 422)) {
+        setRejected({ ...review, error: error.message, status: error.status, rejectedData: data, confirmed: false, reviewedAt: undefined });
+        reload();
+      }
+      throw error;
+    }
+    if (result !== "accepted") { setSaveError(receiptError); return; }
+    lastAccepted.current = { seq: entry.client_seq, revision: entry.revision + 1 };
+    // No automatic revision rewrite or delivery of the tail on manual recovery.
+    const next = { ...queue, pending: queue.pending.slice(1) };
+    if (!writeOfflineQueue(storageKey, queue, next)) {
+      setRejected({ ...review, confirmed: false, accepted: entry, acceptedEdit: reviewKey ? editedRows[reviewKey] : undefined });
+      setSaveError(queueError);
+      reload();
+      return;
+    }
+    setRejected(null);
+    setOfflineStore(next);
+    setSaveError(null);
+    setStatusMessage(say("本项已重新提交，后续草稿未改动。", "Reviewed entry saved. Later drafts are unchanged."));
+    reload();
+    return entry.client_seq;
+  }
+
+  function finishAcceptedCorrection() {
+    if (!review?.accepted || !reviewKey || !data || !verifiedInspectionReplay(review.accepted, id, actor.id, data)) {
+      setSaveError(receiptError);
+      return;
+    }
+    const queue = readOfflineQueue(storageKey);
+    if (!queue || JSON.stringify(queue.pending[0]) !== JSON.stringify(review.entry)) { setSaveError(queueError); return; }
+    const next = { ...queue, pending: queue.pending.slice(1) };
+    if (!writeOfflineQueue(storageKey, queue, next)) { setSaveError(queueError); return; }
+    if (editedRows[reviewKey] === review.acceptedEdit) {
+      const remaining = { ...editedRows };
+      delete remaining[reviewKey];
+      setEditedRows(remaining);
+      if (data.reinspection) setDraftEvidenceIds(prev => ({ ...prev, [reviewKey]: [] }));
+      setDraftValues(prev => {
+        const remaining = { ...prev };
+        delete remaining[reviewKey];
+        return remaining;
+      });
+    }
+    setOfflineStore(next);
+    setRejected(null);
+    setSaveError(null);
+    setStatusMessage(say("已核实服务器记录并更新本地队列。", "Server record verified and local queue updated."));
+  }
+
   const currentView = diagramViews.find((v) => v.view_key === activeViewKey) ?? diagramViews[0] ?? null;
   const viewPoints = currentView
     ? diagramPoints.filter((p) => p.view_key === currentView.view_key)
@@ -429,18 +578,32 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
     chk: Row,
     attemptsCount: number,
     nextFocusKey: string | null,
+    status: string,
+    retryRejected = false,
   ) => {
     const rowKey = `${compId}:${chk.key}`;
     if (writing.current || pendingProof === rowKey || proofError?.key === rowKey) return;
+    if (review && reviewKey === rowKey && !retryRejected) {
+      setSaveError(say("请先核对队首草稿，再明确确认重新提交。", "Review the blocked draft before explicitly resubmitting it."));
+      return;
+    }
+    if (refreshing || !inspectionReadbackReady(lastAccepted.current, data.last_sync_client_seq, data.revision)) {
+      setSaveError(readbackError);
+      if (!refreshing) reload();
+      return;
+    }
     writing.current = true;
     const initialFocus = document.activeElement;
     setSavingKey(rowKey);
     try {
-      const status = draftStatuses[rowKey] ?? "RECORDED";
       const draft = draftForRow(rowKey);
       const rawVal = draft?.value;
       const noteZh = draftNotesZh[rowKey]?.trim();
       const reason = draftReasons[rowKey]?.trim();
+      if (!validInspectionReason(status, reason)) {
+        setSaveError(say("请先说明未测、不适用或受阻的客观原因。", "Provide a reason for a check that is not tested, not applicable or blocked."));
+        return;
+      }
       const severity = draftSeverities[rowKey] || undefined;
       const partCode = draftParts[rowKey] || undefined;
       const uncertain = Boolean(draftUncertain[rowKey]);
@@ -520,7 +683,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
         ...(Object.keys(details).length > 0 ? { details } : {}),
       };
 
-      const seq = await persistAutosavePayload([itemPayload]);
+      const seq = retryRejected ? await resubmitReviewedRow(itemPayload) : await persistAutosavePayload([itemPayload]);
       if (seq === undefined) return;
       setEditedRows(current => {
         if (current[rowKey] !== editedRows[rowKey]) return current;
@@ -1113,12 +1276,43 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
                   setOfflineStore(actor.id ? readOfflineQueue(storageKey) : null);
                 }}>{say("重新检查", "Check again")}</button>
               </div>}
-              {pendingCount > 0 && writable && (
+              {pendingCount > 0 && writable && !review && (
                 <Action primary run={flushOfflineQueue} disabled={savingKey !== null}>
                   {say("同步离线队列", "Sync offline records")} ({pendingCount})
                 </Action>
               )}
             </div>
+
+            {review && original && <div className="notice warning" role="alert" style={{ overflowWrap: "anywhere" }}>
+              <strong>{say("首条草稿未能同步", "First queued draft blocked")} #{review.entry.client_seq} · {review.status}</strong>
+              <p>{review.error}</p>
+              <p>{sampleCode && !/^[a-f0-9-]{36}$/i.test(sampleCode) ? sampleCode : say("实物待核实", "Sample not verified")}
+                {" · "}{(zh ? matched?.check.zh : matched?.check.label) ?? say("检查项待核实", "Check not verified")}
+                {" · "}{say("原尝试", "Original attempt")} #{original.attempt}
+                {" · "}{say("当前下一次", "Next attempt")} #{reviewAttempts.length + 1}
+              </p>
+              <p>{say("原草稿", "Original draft")}: {formatStateLabel(original.status)}
+                {original.typed_value != null && ` · ${String(original.typed_value)} ${original.unit ?? ""}`}
+                {original.reason && ` · ${original.reason}`}
+                {" · "}{say("原件", "Original files")}: {original.evidence_ids?.length ?? 0}
+                {" · "}{say("草稿版本", "Draft revision")} {review.entry.revision} / {say("当前版本", "Current revision")} {data.revision}
+              </p>
+              {review.accepted ? <>
+                <p>{say("服务器已接收修正。请核实本地队列，不会再次发送。", "The server accepted the correction. Verify the queue without sending again.")}</p>
+                <button type="button" className="button sm" disabled={waitingForReadback} onClick={finishAcceptedCorrection}>
+                  {say("核实回执并更新队列", "Verify receipt and update queue")}
+                </button>
+              </> : canReview ? (
+                <button type="button" className="button sm" disabled={!!savingKey || !!pendingProof} onClick={resumeRejectedRow}>
+                  {say("在原项核对并继续", "Review in the original check")}
+                </button>
+              ) : <p>{refreshing ? say("正在核对当前任务和轮次…", "Checking the current task and attempt…")
+                : say("无法核实同一实物、检查项、轮次或执行权限。草稿和原件已保留，请联系仓库主管核对，勿跨轮重用。",
+                  "The sample, check, attempt or permission could not be verified. Draft and originals retained. Ask a supervisor to review before reusing anything.")}</p>}
+              <button type="button" className="button sm" disabled={refreshing || !!savingKey} onClick={reload}>
+                {say("刷新任务", "Refresh task")}
+              </button>
+            </div>}
 
             {checkGroups.map(({ member: m, checks: compChecks }) => {
               return (
@@ -1167,6 +1361,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
                     return (
                       <div
                         key={rowKey}
+                        ref={reviewing && reviewKey === rowKey ? recoveryCard : undefined}
                         className="card"
                         style={{
                           marginBottom: 10,
@@ -1265,7 +1460,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
                                   onKeyDown={(e) => {
                                     if (e.key === "Enter") {
                                       e.preventDefault();
-                                      void saveSingleCheck(String(m.id), c, attempts.length, nextFocusKey);
+                                      void saveSingleCheck(String(m.id), c, attempts.length, nextFocusKey, currentStatus);
                                     }
                                   }}
                                   style={{ flex: 1, minWidth: 120 }}
@@ -1367,6 +1562,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
                             {["NOT_TESTED", "NOT_APPLICABLE", "BLOCKED"].includes(currentStatus) && (
                               <input
                                 type="text"
+                                required maxLength={1000}
                                 placeholder={say("请说明未测/不适用/受阻客观原因", "Explain why this check is unavailable or blocked")}
                                 value={draftReasons[rowKey] ?? ""}
                                 onChange={(e) => setDraftReasons((prev) => ({ ...prev, [rowKey]: e.target.value }))}
@@ -1437,16 +1633,28 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
                                 />
                               </label>
                               {proofError?.key===rowKey&&<span role="alert" className="bad small">{proofError.message}</span>}
-                              <Action
+                              {reviewKey !== rowKey && <Action
                                 primary
                                 disabled={savingKey !== null || pendingProof === rowKey || proofError?.key === rowKey}
-                                run={() => saveSingleCheck(String(m.id), c, attempts.length, nextFocusKey)}
+                                run={() => saveSingleCheck(String(m.id), c, attempts.length, nextFocusKey, currentStatus)}
                               >
                                 {savingKey === rowKey ? say("保存中…", "Saving…") : say("保存实测 (Enter)", "Save result (Enter)")}
-                              </Action>
+                              </Action>}
                             </div>
                           </div>
                         )}
+
+                        {review && !review.accepted && reviewing && reviewKey === rowKey && <div className="notice warning">
+                          <label><input type="checkbox" checked={review.confirmed} disabled={!!savingKey || !!pendingProof}
+                            onChange={event => setRejected({ ...review, confirmed: event.currentTarget.checked })} />
+                            {say("已核对当前实物、检查项、原件及本次录入", "I checked the sample, check, original files and this entry")}
+                            {" · "}{sampleCode} · {zh ? c.zh ?? c.label : c.label ?? c.zh} · #{attempts.length + 1}
+                          </label>
+                          <Action primary disabled={!review.confirmed || !!savingKey || !!pendingProof || proofError?.key === rowKey}
+                            run={() => saveSingleCheck(String(m.id), c, attempts.length, null, currentStatus, true)}>
+                            {say("仅重新提交已核对的首条草稿", "Resubmit only the reviewed draft")}
+                          </Action>
+                        </div>}
 
                         {(latestResult?.evidence_ids?.length ?? 0) > 0 && (
                           <div style={{ marginTop: 8 }}>
@@ -1711,7 +1919,7 @@ export function OrderInspectionRouter({ orderRef, actor }: { orderRef: string; a
   }
 
   return (
-    <div style={{ display: "grid", gap: 12 }}>
+    <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", minWidth: 0, gap: 12, overflowWrap: "anywhere" }}>
       <Panel title={say(`订单 ${data.order?.public_no ?? orderRef} · 多任务切换索引 (${tasks.length} 项)`, `Order ${data.order?.public_no ?? orderRef} · Inspection tasks (${tasks.length})`)}>
         {switchBlocked && <p role="status">{say("当前实物仍有未保存的修改，请先保存再切换。", "Save changes to this sample before switching tasks.")}</p>}
         <div className="actions" style={{ flexWrap: "wrap" }}>
@@ -1720,6 +1928,7 @@ export function OrderInspectionRouter({ orderRef, actor }: { orderRef: string; a
               key={String(t.id)}
               type="button"
               className={String(t.id) === activeTaskId ? "button sm primary" : "button sm"}
+              style={{ minWidth: 0, maxWidth: "100%", height: "auto", whiteSpace: "normal", overflowWrap: "anywhere", paddingBlock: 8 }}
               disabled={switchBlocked && String(t.id) !== activeTaskId}
               onClick={() => setSelectedTaskId(String(t.id))}
             >
