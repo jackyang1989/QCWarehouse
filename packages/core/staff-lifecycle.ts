@@ -7,6 +7,7 @@ import { assertLastOwnerPreserved, STAFF_ROLES, type StaffRole } from "./authz-c
 import { seal, unseal } from "./crypto";
 import { computeEffectiveStaffPermissions } from "./rbac-admin";
 import { batchAssignStaffTickets } from "./support-center";
+import { inspectionWarehouseJoin } from "./inspection-queue";
 import { initiateTaskHandover } from "./scheduling-dispatch";
 import { staffInvitationToken } from "./staff-invitation-link";
 import { emitActiveSuperAdminEvent, emitCommunicationEvent } from "./communications";
@@ -534,6 +535,19 @@ const liveWorkWhere = `
         and cancelled.from_user_id=$1 and cancelled.status='cancelled'
         and cancelled.to_generation+1=d.execution_generation))`;
 const openCasesWhere = `k.assignee_id=$1 and k.state in ('open','waiting_customer','waiting_internal')`;
+// A direct claim need not have a dispatch record yet. Only an actual live
+// dispatch for this task and holder can bring it into the normal transfer flow.
+// Submitted reports retain authorship, not a current assignment.
+const unlinkedInspectionsWhere = `t.assignee_id=$1 and t.state in ('READY','IN_PROGRESS')
+  and not exists (select 1 from dispatch_work_items wi
+       where wi.inspection_task_id=t.id and wi.task_domain='inspection' and lower(wi.source_entity_id)=t.id::text
+         and wi.current_assignee_id=t.assignee_id and wi.dispatch_status not in ('completed','cancelled'))`;
+const inspectionBlocked = "Complete the inspection or register its current assignee for dispatch handover before departure.";
+// The original role-management operation validates existing staff membership.
+// An assigned shell task, ticket or customer session is not proof of employment.
+const priorStaffWhere = `exists (select 1 from account_security_events e where e.user_id=u.id
+    and e.kind in ('staff_roles_updated','staff_offboarded') and e.outcome='succeeded')
+  or exists (select 1 from sessions s where s.user_id=u.id and s.kind='staff')`;
 const changed = "Open tasks or cases changed. Refresh and verify the handover before retrying.";
 type Departure = z.infer<typeof staffOffboardSchema>;
 
@@ -546,6 +560,8 @@ async function lockDeparture(db: DB, target: string, people: string[]) {
   for (const w of work) await lock(db, `work-item:${w.id}`);
   const workIds = work.map(w=>w.id);
   await db.query("select id from dispatch_work_items where id=any($1::uuid[]) order by id for update",[workIds]);
+  const unlinked = await db.query(
+    `select t.id from inspection_tasks t where ${unlinkedInspectionsWhere} order by t.id limit 1 for update of t`,[target]);
   const tickets = (await db.query<{id:string}>(
     `select k.id from tickets k where ${openCasesWhere} order by k.id for update`,[target])).rows;
   // SHARE on a ticket recipient conflicts with NO KEY UPDATE, but FK history
@@ -561,7 +577,7 @@ async function lockDeparture(db: DB, target: string, people: string[]) {
   guard(activeWork.every(w=>workIds.includes(w.id)) &&
     activeCases.length === tickets.length && activeCases.every((k,i)=>k.id===tickets[i].id),
     "HANDOVER_CHANGED", changed, 409);
-  return {activeWork, activeCases};
+  return {activeWork, activeCases, directInspection:!!unlinked.rowCount};
 }
 
 async function transferDuties(
@@ -651,10 +667,16 @@ export async function offboardStaffAccount(
   role(actor, "super_admin");
   await requireStaffMfa(db, actor, sessionHash, 15);
   targetUserId = targetUserId.toLowerCase();
+  // Activation locks the invitation, profile and user. Reject pending accounts
+  // with a plain snapshot before taking user locks in the opposite direction.
+  const pending = await db.query(`select 1 from staff_profiles where user_id=$1
+    and (employment_status='pending_onboarding' or account_security_status='pending_activation')`,[targetUserId]);
+  guard(!pending.rowCount,"STAFF_NOT_ACTIVATED","Revoke the pending invitation instead of archiving an unactivated account.",409);
   const people = [...new Set([targetUserId,...input.handover_items.map(i=>i.to_user_id ?? input.handover_to_user_id)
     .filter((id):id is string=>!!id)])].sort();
   const duties = await lockDeparture(db,targetUserId,people);
-  const targetUser = await one<{id:string; status:string}>(db,"select id,status from users where id=$1",[targetUserId]);
+  const targetUser = await one<{id:string; status:string; prior_staff:boolean}>(db,
+    `select u.id,u.status,(${priorStaffWhere}) as prior_staff from users u where u.id=$1`,[targetUserId]);
   const existingProfile = (
     await db.query<{ employment_status: string }>(
       "select employment_status from staff_profiles where user_id = $1 for update",
@@ -664,7 +686,7 @@ export async function offboardStaffAccount(
   const targetRoles = (
     await db.query<{ role: string }>("select role from staff_roles where user_id = $1", [targetUserId])
   ).rows.map((r) => r.role);
-  guard(Boolean(existingProfile) || targetRoles.length > 0, "NOT_STAFF_ACCOUNT", "Only staff accounts can be offboarded.", 422);
+  guard(Boolean(existingProfile) || targetRoles.length > 0 || targetUser.prior_staff, "NOT_STAFF_ACCOUNT", "Only staff accounts can be offboarded.", 422);
   guard(
     (!existingProfile || existingProfile.employment_status !== "offboarded") &&
       !(!existingProfile && (await db.query("select 1 from account_security_events where user_id=$1 and kind='staff_offboarded' limit 1", [targetUserId])).rowCount) &&
@@ -678,6 +700,7 @@ export async function offboardStaffAccount(
   }
   guard(targetUserId !== actor.id, "SELF_OFFBOARD_FORBIDDEN", "An administrator cannot offboard their own account.", 409);
 
+  guard(!duties.directInspection, "INSPECTION_HANDOVER_REQUIRED", inspectionBlocked, 409);
   const transferred = await transferDuties(db,actor,targetUserId,input,duties);
   await db.query(
     `update staff_handovers h set status=t.status, completed_at=case when t.status='accepted' then t.accepted_at end
@@ -692,6 +715,9 @@ export async function offboardStaffAccount(
   }
   // A fresh final confirmation must see no unresolved authority. A queued
   // request never substitutes for the designated operator's own acceptance.
+  const unlinked = await db.query(
+    `select 1 from inspection_tasks t where ${unlinkedInspectionsWhere} limit 1`,[targetUserId]);
+  guard(!unlinked.rowCount,"INSPECTION_HANDOVER_REQUIRED",inspectionBlocked,409);
   const remaining = await db.query(
     `select 1 from dispatch_work_items d where ${liveWorkWhere}
      union all select 1 from tickets k where ${openCasesWhere}
@@ -770,7 +796,8 @@ const staffProfilesSql = `
         left join email_deliveries d on d.notification_id=n.id
        where i.user_id = u.id order by i.created_at desc, d.attempt desc limit 1
     ) i on true
-   where (sp.user_id is not null or exists(select 1 from staff_roles sr where sr.user_id=u.id))`;
+   where (sp.user_id is not null or exists(select 1 from staff_roles sr where sr.user_id=u.id)
+      or ${priorStaffWhere})`;
 
 export async function listStaffDirectory(db: Pick<DB, "query">, actor: Actor) {
   role(actor, "super_admin");
@@ -817,6 +844,11 @@ export async function getStaffDetail(db: Pick<DB, "query">, actor: Actor, userId
        left join task_handovers th on th.work_item_id=d.id and th.status='pending_acceptance'
        left join users u on u.id=th.to_user_id
       where ${liveWorkWhere} order by d.sla_due_at nulls last,d.id`, [userId])).rows;
+  const unlinked_inspections = (await db.query(
+    `select t.id,t.state,w.id as warehouse_id,w.name_zh,w.name_en,w.warehouse_code
+       from inspection_tasks t ${inspectionWarehouseJoin()}
+       left join warehouses w on w.id=task_scope.warehouse_id and not task_scope.conflicting
+      where ${unlinkedInspectionsWhere} order by t.id`,[userId])).rows;
   // No subject, conversation, order, contact or customer identity on HR surfaces.
   const open_tickets = (await db.query(
     `select k.id,k.public_no,k.state,k.revision,k.next_action_at,k.warehouse_id,w.name_zh,w.name_en,w.warehouse_code
@@ -829,5 +861,5 @@ export async function getStaffDetail(db: Pick<DB, "query">, actor: Actor, userId
       where s.user_id=$1 and s.kind='staff' order by s.created_at desc limit 10`, [userId])).rows;
   const effective = profile.user_status === "active" && profile.employment_status === "active"
     ? await computeEffectiveStaffPermissions(db, { id: userId, kind: "staff", roles: profile.roles, org: null }) : null;
-  return { profile, invitations, handovers, open_work, open_tickets, sessions, effective };
+  return { profile, invitations, handovers, open_work, unlinked_inspections, open_tickets, sessions, effective };
 }

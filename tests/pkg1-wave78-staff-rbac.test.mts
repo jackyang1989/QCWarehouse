@@ -197,7 +197,13 @@ test("TASK-179 & TASK-180: staff invite/MFA/offboard lifecycle and dynamic RBAC 
   assert.equal(Number(queuedAfterResend.count), 2);
 
   // Enroll TOTP & accept activation with strong password + live TOTP; verify hashed recovery codes at rest
-  const mfaSetup = await anon.fetch("/staff/invitations/start-mfa", { token: resent.activation_token });
+  // Starting MFA and normal departure must not cross-lock or archive a
+  // pending invitation. The same enrollment must still activate below.
+  const [mfaSetup, refusedDeparture] = await Promise.all([
+    anon.fetch("/staff/invitations/start-mfa", { token: resent.activation_token }),
+    admin.fetch(`/staff/admin/employees/${invited.user_id}/offboard`, { reason: "Not yet onboarded" }, "POST", 409),
+  ]);
+  assert.equal(refusedDeparture.error.code,"STAFF_NOT_ACTIVATED");
   const totpEnrollCode = generateTotp(mfaSetup.totp_secret_hex, -30); // use offset slot -30s so real login slot (0s) stays unconsumed
   const password = "StrongStaff!Password2026";
   const accepted = await anon.fetch("/staff/invitations/accept", {
@@ -811,4 +817,115 @@ test("T78-3 `86.4: real support ownership, pending shift acceptance, cancellatio
   await admin.fetch("/staff/support/tickets",{
     subject:"Follow-up",body:"Private question",contact_email:"customer-w78@qcw.test",assignee_id:leaving.id,
   },"POST",422);
+});
+
+test("T78-4: legacy profile-less employee with revoked roles retains case duties, not a customer",async()=>{
+  const {client:admin,userId:owner}=await createSuperAdmin("legacy-owner");
+  const id=randomUUID(), path="/staff/admin/employees/"+id;
+  await pool.query("insert into users(id,display_name) values ($1,'Legacy support')",[id]);
+  await pool.query("insert into staff_roles(user_id,role) values ($1,'support')",[id]);
+  const ticket=await admin.fetch("/staff/support/tickets",{
+    contact_email:"legacy-w78@qcw.test",subject:"Case to hand over",body:"Check my delivery",assignee_id:id,
+  },"POST",201);
+  await admin.fetch("/staff/users/"+id+"/roles",{roles:[],reason:"Access ended before transfer"});
+  assert.equal((await pool.query("select 1 from sessions where user_id=$1",[id])).rowCount,0);
+  assert.equal((await pool.query("select 1 from staff_profiles where user_id=$1",[id])).rowCount,0);
+  const state=await admin.fetch(path);
+  assert.deepEqual(state.profile.roles,[]);
+  assert.deepEqual(state.open_tickets.map((t:{id:string})=>t.id),[ticket.id]);
+  const directory=await admin.fetch("/staff/admin/employees");
+  const customer=(await pool.query("select user_id from user_emails where normalized_email='customer@qcw.test'")).rows[0].user_id;
+  const visible=(id:string)=>directory.employees.some((e:{user_id:string})=>e.user_id===id);
+  assert(visible(id));
+  assert(!visible(customer));
+  const reason="Complete legacy staff transfer";
+  await admin.fetch("/staff/admin/employees/"+customer+"/offboard",{reason},"POST",422);
+  assert.equal((await admin.fetch(path+"/offboard",{reason},"POST",409)).error.code,"HANDOVER_CHANGED");
+  const archived=await admin.fetch(path+"/offboard",{reason,handover_items:[{
+    entity_type:"tickets",entity_id:ticket.id,revision:state.open_tickets[0].revision,to_user_id:owner,
+  }]});
+  assert.equal(archived.cases_transferred,1);
+  assert.equal((await admin.fetch("/staff/support/tickets/"+ticket.id)).assignee_id,owner);
+  assert.equal((await admin.fetch(path)).profile.employment_status,"offboarded");
+  assert.equal((await admin.fetch(path+"/offboard",{reason},"POST",409)).error.code,"ALREADY_OFFBOARDED");
+});
+
+test("T78-5: real direct inspection start blocks departure until dispatch registration and physical acceptance",async()=>{
+  const {client:admin,userId:owner}=await createSuperAdmin("direct-owner");
+  const departing=new Client(), delegate=new Client();
+  await departing.loginOtp("inspector@qcw.test");
+  const id=(await departing.fetch("/me")).actor.id;
+  const successor=randomUUID(), email="direct-"+successor+"@qcw.test";
+  const site=randomUUID(), loc=randomUUID(), order=randomUUID(), line=randomUUID(), pkg=randomUUID();
+  const task=randomUUID(), history=randomUUID(), code="S78001";
+  // Synthetic paid legacy scope with one unclaimed unit and one already submitted.
+  // No simulated assignment, transfer, acceptance or departure on the live unit.
+  await transaction(async db=>{
+    await db.query("insert into users(id,display_name) values ($1,'Replacement inspector')",[successor]);
+    const identity=await db.query(`insert into user_emails(user_id,original_email,normalized_email,verified_at,is_primary,login_enabled)
+      values ($1,$2::text,($2::text)::citext,now(),true,true) returning id`,[successor,email]);
+    await addEmailOtpIdentity(db,successor,identity.rows[0].id);
+    await db.query("insert into staff_roles(user_id,role) values ($1,'inspector')",[successor]);
+    const {org_id:org,user_id:customer}=(await db.query(`select m.org_id,m.user_id from memberships m
+      join user_emails e on e.user_id=m.user_id where e.normalized_email='customer@qcw.test'`)).rows[0];
+    await db.query(`insert into warehouses(id,warehouse_code,name_zh,name_en,status,allow_fulfillment,allow_dispatch)
+      values ($1,'WH78-QC','质检仓','QC','active',true,true)`,[site]);
+    await db.query("insert into storage_locations(id,code,zone,warehouse_id) values ($1,'W78-QC','inspecting',$2)",[loc,site]);
+    await db.query(`insert into orders(id,public_no,org_id,created_by,state,paid_at,price_cents,submission_snapshot)
+      values ($1,'QW78DIRECT',$2,$3,'inspecting',now(),5800,'{"lines":[]}')`,[order,org,customer]);
+    const tpl=(await db.query(`insert into order_lines(id,org_id,order_id,offer_id,category_id,template_version_id,quantity,options,attributes)
+      select $1,$2,$3,ot.offer_id,ot.category_id,tv.id,2,'{}','{}' from offer_templates ot
+      join template_versions tv on tv.id=ot.template_version_id join service_types st on st.id=ot.service_type_id
+      where st.code='inspection' and tv.state='PUBLISHED' and tv.template_key='apparel-inspection' limit 1 returning template_version_id`,
+      [line,org,order])).rows[0].template_version_id;
+    await db.query(`insert into packages(id,code,org_id,warehouse_id,location_id,received_by,received_at,state,outer_condition,unpack_status)
+      values ($1,'P78DIRECT',$2,$3,$4,$5,now(),'stored','intact','contents_mapped')`,[pkg,org,site,loc,owner]);
+    for(const [i,taskId] of [task,history].entries()) {
+      const expected=randomUUID(), item=randomUUID(), assignment=randomUUID();
+      await db.query("insert into expected_items(id,order_line_id,position,declared_fields) values ($1,$2,$3,'{}')",[expected,line,i+1]);
+      await db.query(`insert into warehouse_items(id,code,org_id,package_id,location_id,intake_batch_id,identity_state,condition_state,
+        custody_state,received_at,item_kind,label_readback_required,label_readback_verified_at)
+        values ($1,$2,$3,$4,$5,gen_random_uuid(),'identified','good','stored',now(),'physical_unit',true,now())`,
+        [item,i?"S78002":code,org,pkg,loc]);
+      await db.query(`insert into order_line_item_links(id,org_id,order_line_id,expected_item_id,item_id,linked_at)
+        values ($1,$2,$3,$4,$5,now())`,[assignment,org,line,expected,item]);
+      await db.query(`insert into inspection_tasks(id,order_line_id,assignment_id,template_version_id,state,assignee_id)
+        values ($1,$2,$3,$4,$5,$6)`,[taskId,line,assignment,tpl,i?"SUBMITTED":"READY",i?id:null]);
+    }
+  });
+  await delegate.loginOtp(email);
+  const path="/staff/admin/employees/"+id, exit=path+"/offboard", reason="Inspector leaving the warehouse";
+  assert.deepEqual((await admin.fetch(path)).unlinked_inspections,[]);
+  const started=await departing.fetch("/staff/inspection-tasks/"+task+"/start",{revision:1});
+  assert.equal(started.state,"IN_PROGRESS");
+  const active=await admin.fetch(path);
+  assert.equal(active.open_work.length,0);
+  assert.deepEqual(active.unlinked_inspections,[{id:task,state:"IN_PROGRESS",warehouse_id:site,
+    name_zh:"质检仓",name_en:"QC",warehouse_code:"WH78-QC"}]);
+  assert.equal((await admin.fetch(exit,{reason},"POST",409)).error.code,"INSPECTION_HANDOVER_REQUIRED");
+  await departing.fetch("/staff/me/effective-permissions");
+  await admin.fetch("/staff/users/"+id+"/roles",{roles:[],reason:"Access removed with ongoing work"});
+  assert.equal((await admin.fetch(exit,{reason,handover_items:[{
+    entity_type:"inspection_task",entity_id:task,to_user_id:successor,
+  }]},"POST",409)).error.code,"INSPECTION_HANDOVER_REQUIRED");
+  const wi=(await admin.fetch("/staff/dispatch/work-items",{
+    warehouse_id:site,task_domain:"inspection",source_entity_id:task,inspection_task_id:task,required_role:"inspector",
+  },"POST",201)).work_item;
+  assert.equal(wi.current_assignee_id,id);
+  const bound=await admin.fetch(path);
+  assert.deepEqual(bound.unlinked_inspections,[]);
+  assert.deepEqual(bound.open_work.map((w:{id:string})=>w.id),[wi.id]);
+  const staged=await admin.fetch(exit,{reason,handover_items:[{
+    entity_type:"dispatch_work_item",entity_id:wi.id,to_user_id:successor,expected_generation:wi.execution_generation,
+  }]});
+  assert.equal(staged.departure_status,"handover_pending");
+  assert.equal((await admin.fetch(exit,{reason},"POST",409)).error.code,"HANDOVER_PENDING");
+  const offer=(await admin.fetch(path)).open_work[0].handover_id;
+  const accept="/staff/dispatch/handovers/"+offer+"/accept";
+  assert.equal((await delegate.fetch(accept,{scanned_codes:[]},"POST",409)).error.code,"HANDOVER_SCAN_MISMATCH");
+  await delegate.fetch(accept,{scanned_codes:[code]});
+  assert.equal((await admin.fetch(exit,{reason})).employment_status,"offboarded");
+  const rows=(await pool.query("select id,assignee_id,state from inspection_tasks where id=any($1::uuid[])",[[task,history]])).rows;
+  assert.deepEqual(rows.find(r=>r.id===task),{id:task,assignee_id:successor,state:"IN_PROGRESS"});
+  assert.deepEqual(rows.find(r=>r.id===history),{id:history,assignee_id:id,state:"SUBMITTED"});
 });
