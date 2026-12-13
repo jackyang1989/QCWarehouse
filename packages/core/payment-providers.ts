@@ -1119,6 +1119,7 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
       // Expired checkouts must not displace any part of the bounded paid
       // window, including receipts for primary orders on the same merchant.
       const collect = async (types:string[]) => {
+        const seen = new Set<string>();
         let cursor: string | undefined;
         for (let page = 0; page < 3; page++) {
           const result: Stripe.ApiList<Stripe.Event> = await client.events.list({
@@ -1126,7 +1127,15 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
             limit: 100,
             starting_after: cursor,
           });
+          // Exact receipts stand on their own. To infer an unpaid outcome,
+          // both streams must end explicitly, without missing/repeated pages.
+          let partial = result.data.length > 100 || (cursor !== undefined && !result.data.length);
           for (const evt of result.data) {
+            if (typeof evt.id !== "string" || !evt.id || evt.id.trim() !== evt.id || seen.has(evt.id)) {
+              partial = true;
+              continue;
+            }
+            seen.add(evt.id);
             if (!types.includes(evt.type) || (creds.externalAccountId && evt.account && evt.account !== creds.externalAccountId)) continue;
             const session = evt.data.object as Stripe.Checkout.Session;
             const terminal=evt.type==="checkout.session.expired" || evt.type==="checkout.session.async_payment_failed";
@@ -1162,9 +1171,13 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
               }
             }
           }
+          if (partial) break;
+          if (result.has_more === false) return;
           cursor = result.data.at(-1)?.id;
-          if (!cursor || !result.has_more) break;
+          if (!cursor || result.has_more !== true) break;
         }
+        // Includes the bounded third page still advertising more results.
+        throw new Error("Incomplete Stripe event scan; pending payments require further review.");
       };
       try {
         await collect(["checkout.session.completed","checkout.session.async_payment_succeeded"]);

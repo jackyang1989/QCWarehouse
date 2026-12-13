@@ -70,6 +70,10 @@ function mockBalance(source: string, amount: number) {
     type: amount < 0 ? "refund" : "charge", status: "available", available_on: Math.floor(Date.now() / 1000) };
 }
 const providerEvents = new Map<string, Record<string, unknown>[]>();
+let merchantEventPage: ((params: Stripe.EventListParams) => {
+  data: Record<string, unknown>[]; has_more?: boolean;
+}) | undefined;
+let duringSessionRead: ((id: string) => Promise<void>) | undefined;
 const stripeCallLog: Array<{ apiKey: string; op: string; ref?: string; metadata?: Record<string, string> }> = [];
 
 registerStripeClientFactory((apiKey) => {
@@ -78,6 +82,7 @@ registerStripeClientFactory((apiKey) => {
     events: {
       async list(params?: Stripe.EventListParams) {
         stripeCallLog.push({ apiKey, op: "events.list" });
+        if (apiKey === KEY_B && merchantEventPage) return merchantEventPage(params ?? {});
         const events = providerEvents.get(apiKey) ?? [];
         return { data: events.filter(e => !params?.types || params.types.includes(String(e.type))), has_more: false };
       },
@@ -137,6 +142,7 @@ registerStripeClientFactory((apiKey) => {
         async retrieve(id: string) {
           const sess = mockSessions.get(id);
           assert(sess && sess.key === apiKey, `Cross-merchant session retrieve: ${id}`);
+          if (duringSessionRead) await duringSessionRead(id);
           return sess;
         },
       },
@@ -1871,4 +1877,132 @@ test("T58-21: an idempotent finance reconciliation replay still needs current st
   }
   assert.deepEqual(await replay(),result);
   assert.equal(stripeCallLog.length,countBefore);
+});
+
+test("T58-22: only complete original-merchant event streams can clear unpaid; exact receipts survive partial reads",async()=>{
+  const hold=await lostResponse(1022);
+  const paid=await lostResponse(1023);
+  const read=async()=> (await statementIntents(hold.bill.statement.id))[0];
+  const check=async()=> (await financeStaff.client.fetch(reconcilePath,{})).body;
+  const filler=(terminal:boolean,index:number)=>({
+    ...(terminal?hold.expired:hold.paid),id:"evt_filler_"+index,
+    data:{object:{...hold.paid.data.object,id:"cs_test_unrelated_"+index,metadata:{}}},
+  });
+  const before=mockSessions.size;
+  try {
+    // The fourth page is deliberately beyond the bounded 3x100 scan. A full
+    // positive read of a different attempt is still independently actionable.
+    let receipts=0;
+    for (const fault of ["paid-cap","terminal-cap","no-cursor","repeated-cursor","missing-end","read-error"]) {
+      const calls:string[]=[];
+      merchantEventPage=({types,starting_after})=>{
+        const terminal=Boolean(types?.includes("checkout.session.expired"));
+        calls.push((terminal?"negative:":"positive:")+(starting_after??"start"));
+        if(fault==="paid-cap"?!terminal:fault==="terminal-cap"&&terminal) {
+          const page=starting_after?Number(starting_after.slice("evt_filler_".length))+1:0;
+          if (page>=300) return {data:[terminal?{...hold.expired,id:"evt_conflict",data:{object:{
+            ...hold.expired.data.object,id:"cs_test_other",
+          }}}:hold.paid],has_more:false};
+          const data:Record<string,unknown>[]=Array.from({length:100},(_,i)=>filler(terminal,page+i));
+          if(!page)data[0]=terminal?hold.expired:paid.paid;
+          return {data,has_more:true};
+        }
+        if(!terminal)return {data:[],has_more:false};
+        if(fault==="no-cursor")return {data:[hold.expired,{...filler(true,0),id:""}],has_more:true};
+        if(fault==="repeated-cursor")return {data:[hold.expired],has_more:!starting_after};
+        if(fault==="missing-end")return {data:[hold.expired]};
+        if(fault==="read-error") {
+          if(starting_after)throw new Error("Synthetic incomplete merchant event stream");
+          return {data:[hold.expired],has_more:true};
+        }
+        return {data:[hold.expired],has_more:false};
+      };
+      // The previous rotation test deliberately left >50 open attempts.
+      for(let run=0;run<2;run++) {
+        const result=await check();
+        receipts+=result.reconciled;
+        assert.equal(result.confirmed_unpaid,0,fault);
+        assert.equal(result.ok,false,fault);
+        assert(result.still_pending>0);
+        assert.equal((await read()).provider_ref,null,fault);
+      }
+      if(fault.endsWith("-cap")) {
+        const family=fault==="paid-cap"?"positive:":"negative:";
+        assert.deepEqual(calls.filter(c=>c.startsWith(family)),Array(2).fill([
+          family+"start",family+"evt_filler_99",family+"evt_filler_199",
+        ]).flat());
+      }
+      if(fault==="read-error")assert(calls.includes("negative:"+hold.expired.id));
+    }
+    assert.equal(receipts,1);
+    assert.equal((await statementIntents(paid.bill.statement.id))[0].confirmed_by_server,true);
+    assert.equal((await pool.query("SELECT 1 FROM billing_payment_allocations WHERE payment_intent_id=$1",
+      [hold.attempt.id])).rowCount,0);
+    assert.equal((await pool.query("SELECT 1 FROM audit_events WHERE action='secondary_unpaid_confirmed' AND entity_id=$1",
+      [hold.attempt.id])).rowCount,0);
+    const pages:string[]=[];
+    merchantEventPage=({types,starting_after})=>{
+      const terminal=Boolean(types?.includes("checkout.session.expired"));
+      const first=filler(terminal,terminal?2:1);
+      pages.push(starting_after??"start");
+      if(!starting_after)return {data:[first],has_more:true};
+      return {data:terminal?[hold.expired]:[filler(false,3)],has_more:false};
+    };
+    let cleared=0;
+    for(let run=0;run<2 && !(await read()).provider_ref;run++)cleared+=(await check()).confirmed_unpaid;
+    assert.deepEqual(pages.slice(0,4),["start","evt_filler_1","start","evt_filler_2"]);
+    assert.equal(cleared,1);
+    assert.equal((await read()).provider_data.checkout_unpaid_event_id,hold.expired.id);
+    assert.equal(mockSessions.size,before);
+  } finally {merchantEventPage=undefined;}
+});
+
+test("T58-23: canceled checkout worker cannot reopen pending after a concurrent paid or unpaid confirmation", async()=>{
+  const { closeSecondaryStripeCheckout }=await import("../packages/core/unified-receivables");
+  for(const paid of [false,true]){
+    const {bill,attempt,sessionId,paid:receipt}=await lostResponse(paid?1041:1040);
+    // Preserve the assigned creation case when the same reservation binds on retry.
+    const ticket=(await pool.query(`SELECT id,revision FROM tickets WHERE details->>'payment_intent_id'=$1
+      AND details->>'reason'='checkout_creation_unknown'`,[attempt.id])).rows[0];
+    await superAdmin.client.fetch("/staff/tickets/"+ticket.id+"/events",{kind:"claim",revision:ticket.revision});
+    const retry=await custA.client.fetch(bill.checkoutPath,requestStripe);
+    assert.equal(retry.body.intent.provider_ref,sessionId);
+    await financeStaff.client.fetch("/staff/billing/statements/"+bill.statement.id+"/cancel",{
+      reason:"Reissue after merchant verification of the original attempt",
+    });
+    mockSessions.get(sessionId)!.status="complete";
+    const terminal={...receipt,id:"evt_late_failed_"+randomUUID(),type:"checkout.session.async_payment_failed",
+      data:{object:{...receipt.data.object,status:"complete",payment_status:"unpaid"}}};
+    providerEvents.set(KEY_B,[paid?receipt:terminal]);
+    let reads=0;
+    duringSessionRead=async(id)=>{
+      assert.equal(id,sessionId);
+      reads++;
+      // Interleave the real finance handler on a second connection, after
+      // the worker's snapshot but before it can acquire the org/intent lock.
+      let result=0;
+      for(let i=0;i<2 && !result;i++){
+        const r=(await financeStaff.client.fetch(reconcilePath,{})).body;
+        result=paid?r.reconciled:r.confirmed_unpaid;
+      }
+      assert.equal(result,1);
+    };
+    try {
+      await transaction(db=>closeSecondaryStripeCheckout(db,attempt.id));
+      assert.equal(reads,1);
+      duringSessionRead=async()=>{throw new Error("A confirmed attempt does not need another merchant read")};
+      const current=(await statementIntents(bill.statement.id))[0];
+      assert.equal(current.confirmed_by_server,paid);
+      assert.equal(current.provider_data.checkout_unpaid_event_id,paid?undefined:terminal.id);
+      assert.equal((await pool.query(`SELECT 1 FROM tickets WHERE details->>'payment_intent_id'=$1
+        AND details->>'reason'='completed_pending_webhook'`,[attempt.id])).rowCount,0);
+      assert.equal((await pool.query(`SELECT 1 FROM audit_events WHERE entity_id=$1
+        AND action='secondary_checkout_pending_webhook'`,[attempt.id])).rowCount,0);
+      assert.equal((await pool.query("SELECT assignee_id FROM tickets WHERE id=$1",[ticket.id])).rows[0].assignee_id,superAdmin.userId);
+      await transaction(db=>closeSecondaryStripeCheckout(db,attempt.id));
+    } finally {
+      duringSessionRead=undefined;
+      providerEvents.clear();
+    }
+  }
 });

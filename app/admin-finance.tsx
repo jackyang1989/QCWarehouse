@@ -86,6 +86,7 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
   const [page, setPage] = useState(1);
   const [channelNotice, setChannelNotice] = useState<{ tone: "info" | "success" | "warning" | "error"; text: string }>();
   const [channelError, setChannelError] = useState<string>();
+  const [billingRefreshVersion, setBillingRefreshVersion] = useState(0);
   const [activeManualId, setActiveManualId] = useState<string | null>(null);
 
   const params = new URLSearchParams({ tab, purpose, test: testMode, page: String(page), limit: "25" });
@@ -106,6 +107,11 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
     reload();
     disputes.reload();
     paypalQueue.reload();
+  }
+
+  function refreshReconciliation() {
+    reloadAll();
+    setBillingRefreshVersion(v => v + 1);
   }
 
   return (
@@ -133,7 +139,7 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
                       ? `Stripe 未能查询原商户，仍待核 ${res.still_pending} 笔。`
                       : `Could not check the original Stripe merchant. Still pending: ${res.still_pending}.`,
                 });
-                reloadAll();
+                refreshReconciliation();
               } catch (e) {
                 setChannelError(e instanceof Error ? e.message : zh ? "主动对账失败" : "Stripe reconciliation failed.");
               }
@@ -141,7 +147,7 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
           >
             {zh ? "Stripe 主动对账" : "Reconcile Stripe"}
           </Action>
-          <button type="button" className="button sm" onClick={reloadAll}>刷新数据</button>
+          <button type="button" className="button sm" onClick={refreshReconciliation}>刷新数据</button>
         </div>
       </div>
 
@@ -597,7 +603,7 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
           />
         </Panel>
       )}
-      <AdminUnifiedReceivablesPanel />
+      <AdminUnifiedReceivablesPanel refreshVersion={billingRefreshVersion} onRefreshPayments={reloadAll} />
     </>
   );
 }

@@ -1,10 +1,13 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Action, Empty, ErrorBlock, Form, Panel, Table, Tag, request, useLoad, type Row } from "./ui";
 import { useLocale } from "./locale-context";
 
-export function AdminUnifiedReceivablesPanel() {
+export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPayments }: {
+  refreshVersion?: number;
+  onRefreshPayments?: () => void;
+}) {
   const { locale } = useLocale();
   const label = (zh: string, en: string) => locale.startsWith("zh") ? zh : en;
   const obLoad = useLoad("/staff/billing/obligations");
@@ -25,15 +28,31 @@ export function AdminUnifiedReceivablesPanel() {
   const aging = recLoad.data?.receivables_aging ?? {};
   const receipts: Row[] = rfLoad.data?.receipts ?? [];
   const refunds: Row[] = rfLoad.data?.refunds ?? [];
-  const pending: Row[] = rfLoad.data?.pending ?? [];
+  const pending: Row[] = rfLoad.error ? [] : rfLoad.data?.pending ?? [];
   const disputes: Row[] = rfLoad.data?.disputes ?? [];
   const fmtCur = (cur: string | undefined, cents: unknown) => cents == null ? label("待核", "Pending") :
     `${cur ?? "USD"} ${(Number(cents) / 100).toFixed(2)}`;
 
-  function reloadAll() {
-    obLoad.reload();
-    recLoad.reload();
-    rfLoad.reload();
+  const { reload: reloadObligations } = obLoad;
+  const { reload: reloadReconciliation } = recLoad;
+  const { reload: reloadRefunds } = rfLoad;
+  const reloadAll = useCallback(() => {
+    reloadObligations();
+    reloadReconciliation();
+    reloadRefunds();
+  }, [reloadObligations, reloadReconciliation, reloadRefunds]);
+
+  // A parent refresh only invalidates these reads. Never echo it back or remount drafts.
+  const seenVersion = useRef(refreshVersion);
+  useEffect(() => {
+    if (seenVersion.current === refreshVersion) return;
+    seenVersion.current = refreshVersion;
+    reloadAll();
+  }, [refreshVersion, reloadAll]);
+
+  function refreshReconciliation() {
+    reloadAll();
+    onRefreshPayments?.();
   }
 
   return (
@@ -41,7 +60,7 @@ export function AdminUnifiedReceivablesPanel() {
       <Panel
         title={label("应收账单与商户对账", "Receivables and merchant reconciliation")}
         subtitle="按收款商户实例与币种核对毛收入、平台网关手续费、渠道实结、人工录得快递/包材成本、原商户退款、争议冻结与账龄分布。"
-        badge={<button type="button" className="button sm" onClick={reloadAll}>刷新账务</button>}
+        badge={<button type="button" className="button sm" onClick={refreshReconciliation}>刷新账务</button>}
       >
         {(obLoad.error || recLoad.error || rfLoad.error) && (
           <ErrorBlock error={obLoad.error ?? recLoad.error ?? rfLoad.error} />
@@ -221,14 +240,14 @@ export function AdminUnifiedReceivablesPanel() {
                   : label("收银台已完成，待确认到账", "Checkout completed. Payment not yet confirmed.")}</small></div>,
               p.instance_code, fmtCur(p.currency, p.amount_cents), p.ticket_no,
             ])} />
-          {rfLoad.data?.can_reconcile && <Action sm run={async () => {
+          {rfLoad.data?.can_reconcile && <Action sm disabled={rfLoad.refreshing} run={async () => {
             setErr("");
             setNotice("");
             try {
               const result = await request("/staff/finance/stripe/reconcile", "POST", {});
               setNotice(label(`本次共核查 ${result.checked} 笔，核实实收 ${result.reconciled} 笔、确定未付 ${result.confirmed_unpaid ?? 0} 笔，仍待核 ${result.still_pending} 笔。未确认的款项请保留工单。`,
                 `Checked ${result.checked}, paid ${result.reconciled}, confirmed unpaid ${result.confirmed_unpaid ?? 0}, still pending ${result.still_pending}. Keep unresolved cases open.`));
-              reloadAll();
+              refreshReconciliation();
             } catch (error) {
               setErr(error instanceof Error ? error.message : label("主动核对未成功", "Could not reconcile"));
             }

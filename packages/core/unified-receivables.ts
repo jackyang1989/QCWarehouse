@@ -1035,7 +1035,7 @@ async function resolveProviderConfirmation(db: DB, org: string, evidence:
 
 export async function closeSecondaryStripeCheckout(db: DB, id: string) {
   const row = await one(db, "SELECT * FROM billing_payment_intents WHERE id=$1", [id]);
-  if (row.state !== "canceled" || row.confirmed_by_server) return;
+  if (row.state !== "canceled" || row.confirmed_by_server || row.provider_data.checkout_unpaid_event_id) return;
   const mode = stripeCheckoutMode(row.provider_ref);
   guard(!isDemo() && !row.provider_data.demo && row.provider === "stripe" &&
     mode && (mode === "live") === (row.environment === "live"),
@@ -1056,12 +1056,15 @@ export async function closeSecondaryStripeCheckout(db: DB, id: string) {
   if (session.status === "complete") {
     // Never invent a receipt timestamp from the worker clock. A verified paid
     // event (not a browser return or a completed-but-unpaid session) must decide.
-    await lock(db, "org:" + row.org_id);
+    // The original merchant may have confirmed payment or nonpayment
+    // while the worker awaited retrieval. Recheck both under settlement locks.
+    const current = await reservedIntent(db, id, row.org_id);
+    if (current.state !== "canceled" || current.provider_ref !== row.provider_ref ||
+        current.confirmed_by_server || current.provider_data.checkout_unpaid_event_id) return;
     const pending = await db.query(
       `INSERT INTO tickets (id, public_no, org_id, category, subject, details)
        SELECT $1,$2,$3,'payment_refund','Completed checkout awaiting provider confirmation',$4::jsonb
-       WHERE NOT EXISTS (SELECT 1 FROM billing_payment_intents WHERE id=$5 AND confirmed_by_server)
-         AND NOT EXISTS (SELECT 1 FROM tickets WHERE org_id=$3 AND category='payment_refund'
+       WHERE NOT EXISTS (SELECT 1 FROM tickets WHERE org_id=$3 AND category='payment_refund'
            AND details->>'reason'='completed_pending_webhook' AND details->>'payment_intent_id'=$5::uuid::text)`,
       [uuid(), code("PAY-"), row.org_id, { payment_intent_id: id, statement_id: row.statement_id,
         merchant_instance_id: row.merchant_instance_id, amount_cents: row.amount_cents, currency: row.currency,
