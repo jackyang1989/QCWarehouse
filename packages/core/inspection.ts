@@ -1250,6 +1250,9 @@ function taskOrderAllowsResults(task: Record<string, any>) {
 
 export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
   role(actor,"inspector");
+  await lock(db,`staff-execution:${actor.id}`);
+  const operator=await one<{status:string}>(db,"select status from users where id=$1",[actor.id]);
+  guard(operator.status==="active","STAFF_INACTIVE","Staff must be active to start an inspection.",409);
   const dispatch=(await db.query("select id from dispatch_work_items where inspection_task_id=$1",[id])).rows[0];
   if(dispatch) await lock(db,"work-item:"+dispatch.id);
   const t=await lockedTask(db,actor,id);

@@ -993,6 +993,9 @@ export async function pauseWorkItem(
 
 export async function resumeWorkItem(db: DB, actor: Actor, workItemId: string) {
   role(actor, ...READ_ROLES);
+  const snapshot = await one<{ current_assignee_id: string | null }>(
+    db,"select current_assignee_id from dispatch_work_items where id=$1",[workItemId]);
+  if (snapshot.current_assignee_id) await lock(db,`staff-execution:${snapshot.current_assignee_id}`);
   await lock(db, `work-item:${workItemId}`);
   const wi = await one<{
     id: string;
@@ -1013,6 +1016,7 @@ export async function resumeWorkItem(db: DB, actor: Actor, workItemId: string) {
   await requireHandoverScope(db,actor,wi);
   const isAdmin = ADMIN_ROLES.some((r) => actor.roles.includes(r));
   guard(isAdmin || wi.current_assignee_id === actor.id, "FORBIDDEN", "Only supervisor or assignee can resume this work item.", 403);
+  guard(wi.current_assignee_id===snapshot.current_assignee_id,"ASSIGNEE_CHANGED","Recheck the work item after its assignment changed.",409);
   guard(wi.dispatch_status === "paused", "WORK_ITEM_NOT_PAUSED", "Work item is not paused.", 409);
   await assertDispatchGatesOpen(db, wi.warehouse_id, wi.inspection_task_id,undefined,wi.current_assignee_id);
 
