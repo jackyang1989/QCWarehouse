@@ -2264,10 +2264,13 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
     </Panel>
     {focusedCharge&&["open","processing"].includes(focusedCharge.state)&&<div id="billing-payment" className="billing-charge-anchor" tabIndex={-1}><Panel title={billLabel(focusedCharge.purpose)+copy(" payment","付款")}>
       <p className="small">{copy("Quote expires","报价有效期至")} {stamp(focusedCharge.expires_at)}</p>
-      <CustomerMultiChannelPaymentPanel key={focusedCharge.charge_item_id} chargeId={focusedCharge.charge_item_id}
-        quoteRevision={focusedCharge.quote_revision} amountCents={focusedCharge.amount_cents} demo={demo} onUpdated={reload}
-        paymentLocked={focusedCharge.state==="processing"||Date.parse(focusedCharge.expires_at)<=Date.now()}
-        onStripePay={(id,revision)=>goCheckout(id,revision,billingPaymentHref(id))}/>
+      {focusedCharge.unified_dispatch_billing
+        ? <p className="notice" role="status">{copy("This shipment uses unified billing. Do not pay the older quote again.","该发运使用统一账单，请勿再支付旧报价。")}{" "}
+            <Link href="/shipments">{copy("Review shipment charges","查看发运费用")}</Link></p>
+        : <CustomerMultiChannelPaymentPanel key={focusedCharge.charge_item_id} chargeId={focusedCharge.charge_item_id}
+            quoteRevision={focusedCharge.quote_revision} amountCents={focusedCharge.amount_cents} demo={demo} onUpdated={reload}
+            paymentLocked={focusedCharge.state==="processing"||Date.parse(focusedCharge.expires_at)<=Date.now()}
+            onStripePay={(id,revision)=>goCheckout(id,revision,billingPaymentHref(id))}/>}
     </Panel></div>}
     <div id="billing-charges" className="billing-charge-anchor"><Panel title={copy("Payments & charges","付款与费用记录")} subtitle={copy("Inspection, shipping and storage charges. Payment is confirmed only after verification.","质检、发运和仓储费用。款项核实后才会显示为已付款。")}>
       {requestedCharge&&chargePage===1&&!focusedChargeAvailable&&<p role="status">{copy("This charge is unavailable.","此项费用暂不可用。")}</p>}
@@ -2307,6 +2310,8 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
               {b.latest_external_invoice_no&&<small className="code mono-wrap">{copy("Invoice: ","账单：")}{b.latest_external_invoice_no}</small>}
             </div>:
             b.latest_attempt_state?billLabel(b.latest_attempt_state):isDemoCharge&&shownState==="open"?<Tag tone="yellow">{copy("Demo checkout","模拟付款")}</Tag>:"—",
+          b.unified_dispatch_billing&&["open","processing","expired"].includes(shownState)
+            ?<Link href="/shipments">{copy("Review shipment charges","查看统一发运账单")}</Link>:
           b.latest_attempt_provider==="paypal_manual"&&["requires_payment","processing","succeeded","partially_refunded"].includes(b.latest_attempt_state)
             &&["open","processing","expired"].includes(shownState)
             ?<Link href={billingPaymentHref(b.charge_item_id)}>{copy("View PayPal invoice","查看 PayPal 账单")}</Link>:

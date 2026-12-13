@@ -168,6 +168,8 @@ export async function bills(db:DB,actor:Actor,focusedCharge:string|null=null,pag
     coalesce((select sum(r.amount_cents)::int from refunds r join payments p on p.id=r.payment_id where p.charge_item_id=c.id and r.state in ('requested','approved')),0) pending_refund_cents,
     coalesce(linked.order_ids,array[]::uuid[]) order_ids,coalesce(linked.order_numbers,array[]::text[]) order_numbers,
     d.batch_id,c.scope_revision_id,c.instruction_id,
+    exists(select 1 from outbound_pick_pack_jobs job
+      where job.dispatch_batch_id=d.batch_id and job.org_id=c.org_id) unified_dispatch_billing,
     case when inspection_payment.id=c.id then inspection_payment.state end inspection_payment_state,
     case when inspection_payment.id=c.id then o.public_no end inspection_order_number,
     (select w.code from disposition_requests dr join warehouse_items w on w.id=dr.item_id and w.org_id=dr.org_id
@@ -285,6 +287,8 @@ export async function customerActions(db:DB,actor:Actor,page?:number) {
       where c.org_id=$1 and c.purpose in ('dispatch','storage')
       and c.voided_at is null and c.applied_payment_id is null and c.free_authorization is null
       and coalesce(q.expires_at,s.expires_at)>now()
+      and not exists(select 1 from outbound_pick_pack_jobs job
+        where job.dispatch_batch_id=q.batch_id and job.org_id=c.org_id)
       and not exists(select 1 from payments p where p.charge_item_id=c.id and p.state='processing')
     union all select t.advice_id,'parcel',t.sync_state,t.tracking_norm,null,
       2,
