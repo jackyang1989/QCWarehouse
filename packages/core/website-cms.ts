@@ -1557,8 +1557,20 @@ export async function revokePublicMediaAsset(
     [assetId, actor.id, input.reason, downloadedNote],
   );
 
-  // Unlink OG references immediately and discover CMS pages still referencing this key in blocks
-  await db.query("update cms_pages set og_image_asset_id = null where og_image_asset_id = $1", [assetId]);
+  // The live projection hides revoked assets immediately. Unlink draft OG
+  // references separately and invalidate any review of the previous draft.
+  await db.query(
+    `update cms_pages
+     set og_image_asset_id = null,
+         draft_revision = draft_revision + 1,
+         status = case when status = 'in_review' then 'draft' else status end,
+         submitted_by = null,
+         submitted_at = null,
+         submit_note = null,
+         updated_at = greatest(clock_timestamp(), updated_at + interval '1 millisecond')
+     where og_image_asset_id = $1`,
+    [assetId],
+  );
   const pages = (await db.query<{ slug: string; draft_blocks: unknown }>("select slug, draft_blocks from cms_pages")).rows;
   const impactedPages: string[] = [];
   for (const p of pages) {

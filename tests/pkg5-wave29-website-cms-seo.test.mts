@@ -608,6 +608,78 @@ test("3. Bilingual translation integration (CMS_TEMPLATE_TRANSLATION_DRAFT), pub
   const contactSeo = seoAudit.items.find((i: { slug: string }) => i.slug === "/contact");
   assert(contactSeo.warnings.includes("revoked_media:wave29_redacted_sample"));
 
+  // Revocation of an OG-only asset must invalidate an active review even
+  // though the draft itself has no revoked content-block references.
+  const pagePath = `/staff/admin/website/pages/${contactPage.id}`;
+  const { body: ogReady } = await tplAdmin.fetch(pagePath);
+  const { body: ogDraft } = await tplAdmin.fetch(
+    `${pagePath}/draft`,
+    {
+      expected_revision: ogReady.page.draft_revision,
+      expected_updated_at: ogReady.page.updated_at,
+      indexable: ogReady.page.indexable,
+      nav_group: ogReady.page.nav_group,
+      nav_order: ogReady.page.nav_order,
+      nav_label_zh: ogReady.page.nav_label_zh,
+      nav_label_en: ogReady.page.nav_label_en,
+      seo_title_zh: ogReady.page.seo_title_zh,
+      seo_description_zh: ogReady.page.seo_description_zh,
+      seo_description_en: ogReady.page.seo_description_en,
+      blocks: contactDetail.page.draft_blocks,
+      og_image_asset_id: synthRes.asset.id,
+      seo_title_en: "OG-only unpublished draft",
+    },
+    "PUT",
+    200,
+  );
+  const { body: ogSubmitted } = await tplAdmin.fetch(
+    `${pagePath}/submit`,
+    { expected_revision: ogDraft.page.draft_revision, expected_updated_at: ogDraft.page.updated_at },
+    "POST",
+  );
+  const { body: ogInReview } = await admin.fetch(pagePath);
+  assert.equal(ogSubmitted.page.status, "in_review");
+  assert.equal(ogInReview.page.og_image_asset_id, synthRes.asset.id);
+  await admin.fetch(
+    `/staff/admin/website/media/${synthRes.asset.id}/revoke`,
+    { reason: "Retire this synthetic OG-only asset" },
+    "POST",
+    200,
+  );
+  const { body: staleOgPublish } = await admin.fetch(
+    `${pagePath}/publish`,
+    { expected_revision: ogInReview.page.draft_revision, expected_updated_at: ogInReview.page.updated_at },
+    "POST",
+    409,
+  );
+  assert.equal(staleOgPublish.error.code, "CMS_PUBLISH_REQUIRES_REVIEW");
+  const { body: unlinkedOg } = await admin.fetch(pagePath);
+  assert.equal(unlinkedOg.page.og_image_asset_id, null);
+  assert.equal(unlinkedOg.page.status, "draft");
+  assert.equal(unlinkedOg.page.submitted_by, null);
+  assert.equal(unlinkedOg.page.draft_revision, ogInReview.page.draft_revision + 1);
+  assert(Date.parse(unlinkedOg.page.updated_at) > Date.parse(ogInReview.page.updated_at));
+  assert.deepEqual(unlinkedOg.versions, ogInReview.versions, "Published snapshots must remain immutable");
+  assert.equal(unlinkedOg.page.updated_by, ogInReview.page.updated_by, "Revoking permission is not authoring the draft");
+  const { body: newOgReview } = await tplAdmin.fetch(
+    `${pagePath}/submit`,
+    { expected_revision: unlinkedOg.page.draft_revision, expected_updated_at: unlinkedOg.page.updated_at },
+    "POST",
+  );
+  const { body: oldOgRevision } = await admin.fetch(
+    `${pagePath}/publish`,
+    { expected_revision: ogInReview.page.draft_revision, expected_updated_at: ogInReview.page.updated_at },
+    "POST",
+    409,
+  );
+  assert.equal(oldOgRevision.error.code, "VERSION_CONFLICT");
+  const { body: freshOgRelease } = await admin.fetch(
+    `${pagePath}/publish`,
+    { expected_revision: newOgReview.page.draft_revision, expected_updated_at: newOgReview.page.updated_at },
+    "POST",
+  );
+  assert.equal(freshOgRelease.published_version.snapshot.og_image_asset_id, null);
+
   const jsonLd = buildPublicStructuredData({
     origin: appOrigin,
     canonicalBasePath: "/pricing",
