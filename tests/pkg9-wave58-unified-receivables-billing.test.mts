@@ -2132,6 +2132,7 @@ async function expectBlockedDiscrepancy(item:Awaited<ReturnType<typeof openBilli
 }
 
 test("T58-25 QC-AUD-003: signed discrepancy is merchant-proved cash once, not service; exact SoD refund frees a new checkout",async()=>{
+  const { importStripeSettlement }=await import("../packages/core/stripe-settlements");
   const item=await openBillingCheckout(751);
   const event=mockDiscrepancy(item,711,"usd");
   const results=await Promise.all([1,2].map(()=>sendSignedWebhook(event,WHSEC_B)));
