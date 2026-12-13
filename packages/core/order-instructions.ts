@@ -3,6 +3,7 @@ import type { DB } from "../db";
 import { verifySemanticFactIntegrity, type SemanticViolation } from "./ai-semantic-guard";
 import { enqueueTranslationJob } from "./ai-translation-service";
 import { requireStaffMfa } from "./auth";
+import { instructionChargeJoins, instructionPaymentSql } from "./customer-order-actions";
 import { audit, code, event, guard, lock, one, organization, Problem, revision as assertRevision, role, uuid, type Actor } from "./common";
 const id = z.uuid();
 import { resolveFrozenMerchantBinding } from "./commerce-checkout";
@@ -2295,11 +2296,12 @@ export async function listOrderInstructionsForCustomer(db: DB, actor: Actor, ord
       `SELECT i.*, k.public_no AS ticket_public_no, k.state AS ticket_state,
               c.amount_cents AS charge_amount_cents, c.voided_at AS charge_voided_at,
               c.applied_payment_id AS charge_paid_payment_id,
-              iq.revision AS charge_quote_revision
+              iq.revision AS charge_quote_revision, iq.expires_at AS charge_expires_at,
+              coalesce(i.status='awaiting_acceptance' and i.quote_expires_at<=now(),false) AS assessment_quote_expired,
+              ${instructionPaymentSql()} AS charge_payment_state
        FROM order_inspection_instructions i
-       LEFT JOIN tickets k ON k.id = i.ticket_id
-       LEFT JOIN charge_items c ON c.id = i.supplemental_charge_item_id
-       LEFT JOIN inspection_quotes iq ON iq.id = c.inspection_quote_id
+       LEFT JOIN tickets k ON k.id = i.ticket_id AND k.org_id=i.org_id AND k.order_id=i.order_id
+       ${instructionChargeJoins}
        WHERE i.order_id = $1 AND i.org_id = $2
        ORDER BY i.created_at DESC`,
       [orderId, orgId],

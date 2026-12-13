@@ -4515,12 +4515,35 @@ test("item identity mismatch, customer discrepancy response, 3-to-2 conversion, 
   });
   assert.equal(repMismatch.order_state,"on_hold");
 
+  // UX-C04: a stale item, conflicting selectors, or a missing label cannot
+  // silently select the replacement, even though it is the sole discrepancy.
+  const sampleActions=async()=> (await c.fetch("/actions")).rows.filter(
+    (row:{kind:string;order_public_no:string})=>row.kind==="sample_mismatch"&&row.order_public_no===orderA.public_no);
+  assert.deepEqual((await sampleActions()).map((row:{id:string})=>row.id),[replacementItemId]);
+  for(const selectors of [{item_id:wrongItemId},{expected_item_id:randomUUID()},
+    {expected_item_id:posA.id,item_id:wrongItemId},{sample_label:"not-the-current-label"},{sample_label:""}]) {
+    const rejected=await c.fetch(`/orders/${orderA.id}/mismatch-response`,{
+      ...selectors,decision:"proceed_as_received",
+    },"POST",422);
+    assert.equal(rejected.error.code,"MISMATCH_NOT_FOUND");
+  }
+  const pending=(await c.fetch(`/orders/${orderA.id}/scope-revisions`)).positions.find((r:{id:string})=>r.id===posA.id);
+  assert.equal(pending.item_id,replacementItemId);
+  assert.equal(pending.mismatch_pending,true);
+  assert.equal((await sampleActions()).length,1);
   const respProceed=await c.fetch(`/orders/${orderA.id}/mismatch-response`,{
+    item_id:replacementItemId,
     expected_item_id:posA.id,
     decision:"proceed_as_received",
     note:"Dark Navy is fine, please proceed with inspection",
   });
   assert.equal(respProceed.state,"queued");
+  assert.equal((await sampleActions()).length,0);
+  const reviewed=(await c.fetch(`/orders/${orderA.id}/scope-revisions`)).positions.find((r:{id:string})=>r.id===posA.id);
+  assert.equal(reviewed.identity_state,"identified");
+  assert.equal(reviewed.mismatch_pending,false);
+  assert.equal(reviewed.declared_fields.accepted_mismatch,true);
+  assert.equal(reviewed.declared_fields.mismatch_note,"Shade is slightly darker navy than description");
 
   // 3. TASK-064 & T32: Hold & resume on a queued order extends sla_due_at by the hold duration
   const beforeHold=await c.fetch(`/orders/${orderA.id}`);
@@ -8356,6 +8379,67 @@ test("a ten-item shortage stays frozen until the case is resolved and all ten it
   assert.equal((await c.fetch(path)).items.filter((item:{item_id:string|null})=>item.item_id).length,10);
   assert.equal((await pool.query("select count(*)::int n from inspection_tasks t join order_lines l on l.id=t.order_line_id where l.order_id=$1",[draft.id])).rows[0].n,10);
   assert(!(await c.fetch("/actions")).rows.some((row:{id:string})=>row.id===shortage.ticket_id));
+});
+
+test("UX-C04: only the selected damaged parcel is answered, even for concurrent duplicate requests",async()=>{
+  const {c,terms,registration}=await signCustomer();
+  const {c:other}=await signCustomer();
+  const receiver=await staffLogin("receiving");
+  const offer=(await c.fetch("/catalog")).offers.find((row:{sku_code:string})=>row.sku_code==="apparel-inspection-1");
+  const create=async()=> (await createAndPay(c,[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:2}],terms)).draft;
+  const active=await create(),different=await create();
+  const parcels:Array<{id:string;package_id:string}>=[];
+  for(const outer_condition of ["torn","wet"]) {
+    const tracking_no="SF"+randomUUID().replaceAll("-","").slice(0,10).toUpperCase();
+    const advice=await c.fetch("/me/parcels",{address_id:registration.warehouse_address.id,tracking_no,carrier_code:"sf",
+      order_ids:[active.id]},"POST",201);
+    const pkg=await receiver.fetch("/staff/intake/check-in",{tracking_no,advice_id:advice.id,carrier_code:"sf",
+      outer_media_ids:[await receiver.photo("intake_outer")],outer_condition,condition_note:"Outer carton has visible damage."},"POST",201);
+    parcels.push({id:advice.id,package_id:pkg.id});
+  }
+  const [first,second]=parcels;
+  const actions=async(client:Client)=> (await client.fetch("/actions")).rows.filter(
+    (r:{kind:string;order_public_no:string})=>r.kind==="parcel_discrepancy"&&r.order_public_no===active.public_no);
+  const initial=await actions(c);
+  assert.deepEqual(initial.map((r:{id:string})=>r.id).sort(),[first.id,second.id].sort());
+  assert(initial.every((r:{state:string;received_units:number})=>r.state==="condition_discrepancy"&&r.received_units===0));
+  assert.equal((await actions(other)).length,0);
+  const detail=async()=>c.fetch("/orders/"+active.id);
+  const before=await detail();
+  assert(before.parcels.every((p:{discrepancy_response_due:boolean})=>p.discrepancy_response_due));
+  const data={subject:"Review the affected carton",message:"Please review the damage and wait for my reply.",
+    category:"damage_or_loss",order_id:active.id,discrepancy_resolution:"wait_remaining"};
+  const body={...data,parcel_id:second.id};
+  await c.fetch("/me/cases",data,"POST",422);
+  await other.fetch("/me/cases",body,"POST",404);
+  await c.fetch("/me/cases",{...body,order_id:different.id},"POST",409);
+  assert.equal((await actions(c)).length,2);
+  const key=randomUUID();
+  const [created,replay]=await Promise.all([c.fetch("/me/cases",body,"POST",200,key),c.fetch("/me/cases",body,"POST",200,key)]);
+  assert.deepEqual(replay,created);
+  await c.fetch("/me/cases",{...body,discrepancy_resolution:"proceed_with_received"},"POST",409);
+  const stored=(await pool.query("select id,details from tickets where order_id=$1 and details->>'package_id'=$2",
+    [active.id,second.package_id])).rows;
+  assert.equal(stored.length,1);
+  assert.equal(stored[0].id,created.id);
+  assert.equal(stored[0].details.parcel_advice_id,second.id);
+  assert.equal(stored[0].details.discrepancy_resolution,"wait_remaining");
+  assert.deepEqual((await actions(c)).map((row:{id:string})=>row.id),[first.id]);
+  const updated=await detail();
+  const exact=updated.parcels.find((p:{id:string})=>p.id===second.id);
+  assert.equal(exact.discrepancy_response_due,false);
+  assert.equal(exact.discrepancy_case.id,created.id);
+  assert.equal(exact.discrepancy_case.state,"open");
+  assert.equal(updated.parcels.find((p:{id:string})=>p.id===first.id).discrepancy_response_due,true);
+  assert.equal(updated.expected_lines_summary.discrepancy_resolution_record,null);
+  assert.equal(updated.revision,before.revision);
+  assert.equal(updated.state,before.state);
+  assert.equal(updated.sla_due_at,before.sla_due_at);
+  assert.equal((await c.fetch("/cases/"+created.id)).parcel.id,second.id);
+  await other.fetch("/cases/"+created.id,undefined,"GET",404);
+  await c.fetch("/me/cases",{...data,parcel_id:first.id,discrepancy_resolution:"replace_or_dispute"});
+  assert.equal((await actions(c)).length,0);
+  assert.equal((await detail()).parcels.find((p:{id:string})=>p.id===second.id).discrepancy_case.id,created.id);
 });
 
 test("a shared inbound parcel attributes scanned items only to their own inspection orders",async()=>{

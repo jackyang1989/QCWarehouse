@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import {confirmedInstructionSpecs,instructionChargeIsOpen,isOpenSample,linkedMismatch,orderActionTarget} from "../app/order-action-targets";
 import {
   customerLinks, customerOrderQuery, fromOrders, isPublishedOrderReport,
   orderNumberFrom, scopedReportOrder, staffOrderQuery, staffTrackerRef,
@@ -84,4 +85,47 @@ test("UX-C03: order-bound tracking reference fits the existing object-summary co
   assert.equal(ref,"tracker:"+id+":"+advice+":"+tracker);
   assert.ok(ref.length<=120);
   assert.equal(staffTrackerRef(id,null,tracker),"tracker:"+id+":-:"+tracker);
+});
+
+test("UX-C04: each customer action targets the exact current object, never the only unrelated mismatch",()=>{
+  for(const [kind,prefix] of [["parcel_discrepancy","parcel-discrepancy"],["sample_mismatch","sample-mismatch"],["instruction","instruction"]]) {
+    assert.equal(orderActionTarget({kind,id,order_public_no:order}),`/orders/${order}#${prefix}-${id}`);
+    assert.equal(orderActionTarget({kind,id:id+"?token=other",order_public_no:order}),"/actions");
+    assert.equal(orderActionTarget({kind,id,order_public_no:"//other.invalid/"}),"/actions");
+  }
+  assert.equal(orderActionTarget({kind:"support",id,order_public_no:order}),null);
+  const current={id,revision:8,state:"on_hold"};
+  const position={id:advice,item_id:tracker,in_scope:true,mismatch_pending:true,
+    declared_fields:{mismatch_note:"Earlier evidence",accepted_mismatch:true}};
+  const exception={order_id:id,state:"waiting_customer",category:"receipt_mismatch",details:{expected_item_id:advice,item_id:tracker}};
+  const detail={kind:"ticket",order:current,exception};
+  const scope={order:current,positions:[position]};
+  assert.equal(linkedMismatch(detail,scope),position,"a new current block is not hidden by a previous acceptance");
+  assert.equal(isOpenSample({...position,mismatch_pending:false},current.state),false);
+  for(const bad of [{order_id:tracker},{state:"closed"},{category:"payment_refund"},{details:{}},
+    {details:{expected_item_id:advice,item_id:id}},{details:{item_id:tracker}}])
+    assert.equal(linkedMismatch({...detail,exception:{...exception,...bad}},scope),undefined);
+  assert.equal(linkedMismatch(detail,{...scope,order:{...current,revision:7}}),undefined);
+  assert.equal(linkedMismatch(detail,{...scope,positions:[position,position]}),undefined);
+  assert.equal(linkedMismatch(detail,{...scope,positions:[{...position,mismatch_pending:false}]}),undefined);
+});
+
+test("UX-C04: only a current confirmed charge and exact quote revision can expose checkout",()=>{
+  const due={status:"awaiting_payment",charge_payment_state:"open",supplemental_charge_item_id:id,charge_quote_revision:4};
+  assert.equal(instructionChargeIsOpen(due),true);
+  for(const state of ["processing","settled","expired","unavailable",null])
+    assert.equal(instructionChargeIsOpen({...due,charge_payment_state:state}),false);
+  for(const bad of [{charge_quote_revision:0},{charge_quote_revision:undefined},{charge_quote_revision:"1"},
+    {charge_quote_revision:2.5},{charge_voided_at:"2026-12-13"},{charge_paid_payment_id:tracker},
+    {payment_confirmed_at:"2026-12-13"},{status:"cancelled"},{supplemental_charge_item_id:null}])
+    assert.equal(instructionChargeIsOpen({...due,...bad}),false);
+});
+
+test("UX-C04: specification choices are confirmed on this order and match an explicit service group",()=>{
+  const one={id:"v1",status:"confirmed",order_id:id,service_group_id:tracker};
+  const two={...one,id:"v2",service_group_id:advice};
+  const rows=[one,two,{...one,id:"draft",status:"draft"},{...one,id:"history",order_id:advice}];
+  assert.deepEqual(confirmedInstructionSpecs(rows,id,{service_group_id:tracker}),[one]);
+  assert.deepEqual(confirmedInstructionSpecs(rows,id,{}),[one,two]);
+  assert.deepEqual(confirmedInstructionSpecs(undefined,id,{}),[]);
 });

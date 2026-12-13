@@ -1,12 +1,18 @@
 "use client";
 
 import Link from "next/link";
+import { useLocale } from "./i18n-client";
+import { linkedMismatch } from "./order-action-targets";
 import { useState } from "react";
 import { Empty, ErrorBlock, Field, Form, Panel, request, Select, stamp, Tag, text, useLoad, type Row } from "./ui";
 import { StatusBanner } from "./admin-labels";
 
 export function CustomerOrderExceptionDetail({ orderRef, exceptionId }: { orderRef: string; exceptionId: string }) {
   const { data, error, reload } = useLoad(`/orders/${encodeURIComponent(orderRef)}/exceptions/${encodeURIComponent(exceptionId)}`);
+  const zh=useLocale().locale==="zh-CN";
+  const candidate=data?.kind==="ticket"&&data.exception?.category==="receipt_mismatch"&&data.order?.id;
+  const scope=useLoad(candidate?`/orders/${candidate}/scope-revisions`:null);
+  const target=scope.error||scope.refreshing?undefined:linkedMismatch(data,scope.data);
   const [msg, setMsg] = useState("");
   const [errMsg, setErrMsg] = useState("");
 
@@ -84,9 +90,10 @@ export function CustomerOrderExceptionDetail({ orderRef, exceptionId }: { orderR
         </Panel>
 
         <Panel title="Customer Authorization & Scope Options">
-          <Form
-            label="Submit Mismatch Response"
-            run={async (f) => {
+          {candidate&&scope.error&&<><ErrorBlock error={scope.error}/><button onClick={scope.reload}>{zh?"重新读取样品":"Reload sample"}</button></>}
+          {target&&<Form key={target.item_id} idempotent
+            label={zh?"提交差异处理决定":"Submit Mismatch Response"}
+            run={async (f,key) => {
               setErrMsg("");
               setMsg("");
               const decision = text(f, "decision");
@@ -94,10 +101,11 @@ export function CustomerOrderExceptionDetail({ orderRef, exceptionId }: { orderR
               try {
                 await request(`/orders/${order.id}/mismatch-response`, "POST", {
                   revision: order.revision,
-                  decision,
+                  expected_item_id:target.id,item_id:target.item_id,decision,
                   ...(note ? { note } : {}),
-                });
-                setMsg(`Submitted discrepancy decision: ${decision}.`);
+                },key);
+                scope.reload();
+                setMsg(zh?"已提交本件样品的差异处理决定。":`Submitted discrepancy decision: ${decision}.`);
                 reload();
               } catch (err) {
                 setErrMsg(err instanceof Error ? err.message : "Failed to submit decision");
@@ -106,16 +114,16 @@ export function CustomerOrderExceptionDetail({ orderRef, exceptionId }: { orderR
           >
             <Select
               name="decision"
-              label="Decision"
+              label={zh?"处理决定":"Decision"}
               value="proceed_as_received"
               choices={[
-                { id: "proceed_as_received", label: "Accept observed physical unit (proceed_as_received)" },
-                { id: "replace_sample", label: "Request replacement sample (replace_sample)" },
-                { id: "return_sample", label: "Return affected sample to seller (return_sample)" },
+                { id: "proceed_as_received", label: zh?"按实收样品质检":"Accept observed physical unit (proceed_as_received)" },
+                { id: "replace_sample", label: zh?"申请替换样品":"Request replacement sample (replace_sample)" },
+                { id: "return_sample", label: zh?"退回相关样品给卖家":"Return affected sample to seller (return_sample)" },
               ]}
             />
-            <Field name="note" label="Instructions / note" required={false} />
-          </Form>
+            <Field name="note" label={zh?"说明或备注":"Instructions / note"} required={false} />
+          </Form>}
 
           <hr className="sep" />
 

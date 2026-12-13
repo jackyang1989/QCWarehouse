@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { receiptDecisionSql } from "./customer-order-actions";
 import type { DB } from "../db";
 import { requireCustomerActive } from "./auth";
 import { assertOrgCommerceActive } from "./commerce-cart";
@@ -733,10 +734,14 @@ export async function orderDetail(db:DB,actor:Actor,id:string) {
     substring(p.condition_note from '^\\[outer:(intact|crushed|torn|wet)\\]') outer_condition,
     attributed.logged logged_item_count,attributed.identified identified_item_count,
     attributed.damaged damaged_item_count,attributed.item_codes,${inboundParcelOrders}>1 shared_parcel,
-    ${inboundShortageConfirmed} shortage_confirmed
-    from advice_orders ao join tracking_records t on t.advice_id=ao.advice_id and t.org_id=ao.org_id and t.direction='inbound' and t.closed_at is null
+    ${inboundShortageConfirmed} shortage_confirmed,receipt.needs_response discrepancy_response_due,
+    case when receipt_case.id is not null then jsonb_build_object('id',receipt_case.id,'public_no',receipt_case.public_no,
+      'state',receipt_case.state,'discrepancy_resolution',receipt_case.resolution,'created_at',receipt_case.created_at) end discrepancy_case
+    from advice_orders ao join orders o on o.id=ao.order_id and o.org_id=ao.org_id
+    join tracking_records t on t.advice_id=ao.advice_id and t.org_id=ao.org_id and t.direction='inbound' and t.closed_at is null
     left join packages p on p.id=t.package_id and p.org_id=ao.org_id and (p.advice_id is null or p.advice_id=ao.advice_id)
     ${orderAttributedParcelItems}
+    ${receiptDecisionSql()}
     left join carriers c on c.code=t.carrier_code
     where ao.order_id=$1 and ao.org_id=$2 order by t.tracking_norm`,[id,order.org_id])).rows;
   const trackingByPackage=uniqueInboundByPackage(parcels);
@@ -748,9 +753,9 @@ export async function orderDetail(db:DB,actor:Actor,id:string) {
     where order_id=$1 and org_id=$2 order by created_at desc limit 50`,[id,order.org_id])).rows;
   const lateSampleRegistration=(await db.query(`select 1 from scope_revisions where order_id=$1 and accepted_at is not null
     and proposed_snapshot->>'conversion'='three_to_two' limit 1`,[id])).rowCount===1;
-  const discrepancyResolutionRecord=(await db.query(`select id,public_no,state,details->>'discrepancy_resolution' discrepancy_resolution,created_at
-    from tickets where order_id=$1 and org_id=$2 and category in ('receipt_mismatch','damage_or_loss') and details ? 'discrepancy_resolution'
-    order by created_at desc limit 1`,[id,order.org_id])).rows[0]??null;
+  // Preserve the old single-parcel read shape only where it is unambiguous.
+  const discrepancyResolutionRecord=parcels.length===1&&parcels[0].discrepancy_case?.discrepancy_resolution
+    ?parcels[0].discrepancy_case:null;
   const consents=(await db.query(`select c.id,c.created_at,c.acknowledgements,
     jsonb_agg(jsonb_build_object('kind',t.kind,'version',t.version) order by t.kind) policies
     from consents c join terms_versions t on t.id=any(c.terms_version_ids)

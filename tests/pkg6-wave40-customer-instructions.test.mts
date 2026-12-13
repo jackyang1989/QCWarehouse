@@ -211,6 +211,18 @@ function makeCheckoutCompletedEvent(sess: MockSession, accountId: string): Strip
   };
 }
 
+async function instructionActions(client: Client, instructionId: string) {
+  const rows = (await client.fetch("/actions")).body.rows as Array<{kind:string; id:string; state:string; amount_cents:number|null}>;
+  return rows.filter((r) => r.kind === "instruction" && r.id === instructionId).map((r) => r.state);
+}
+
+async function instructionCard(client: Client, orderId: string, instructionId: string) {
+  const list = (await client.fetch(`/orders/${orderId}/inspection-instructions`)).body.instructions as Array<Record<string,unknown>>;
+  const card = list.find((r) => r.id === instructionId);
+  assert(card);
+  return card;
+}
+
 async function createIsolatedCustomer(email: string, orgName: string, recCode: string) {
   const userId = randomUUID();
   const orgId = randomUUID();
@@ -583,18 +595,41 @@ test("T40-1: Submission, cross-tenant guard, AI fallback + fact check, clarifica
     200,
   );
   assert.equal(clarReq.body.status, "clarification");
+  // UX-C04: a free-form reply is not a structured specification response.
+  const wanted = ["instruction_clarification"];
+  assert.deepEqual(await instructionActions(clientA, instrId), wanted);
+  assert.deepEqual(await instructionActions(clientB, instrId), []);
+  const casePath = "/cases/" + created.body.id;
+  const detail = (await clientA.fetch(casePath)).body;
+  const note = await clientA.fetch(casePath + "/messages", {revision:detail.revision, body:"I will confirm the exact spec in the instruction."});
+  assert.equal(note.body.state, "waiting_internal");
+  assert.deepEqual(await instructionActions(clientA, instrId), wanted);
+  const clarification = await instructionCard(clientA, fx.orderId, instrId);
+  await clientB.fetch(`/me/instructions/${instrId}/clarify`, {
+    expected_revision:clarification.revision, response_text:"Wrong customer", measurement_spec_version_id:specV2Id,
+  }, "POST", 404);
+  const specs = (await clientA.fetch(`/me/size-charts?order_id=${fx.orderId}&status=confirmed`)).body.specs;
+  assert(specs.some((r:{id:string;order_id:string;status:string})=>r.id===specV2Id && r.order_id===fx.orderId && r.status==="confirmed"));
+  await clientA.fetch(`/me/instructions/${instrId}/clarify`, {
+    expected_revision:Number(clarification.revision)+1, response_text:"Not current", measurement_spec_version_id:specV2Id,
+  }, "POST", 409);
+  assert.deepEqual(await instructionActions(clientA, instrId), wanted);
 
   // Customer responds to clarification
   const clarResp = await clientA.fetch(
     `/me/instructions/${instrId}/clarify`,
     {
       response_text: "Confirmed flat garment basis 54cm +/-0.5cm; sleeve hem objective-only measurement is acceptable.",
+      expected_revision: clarification.revision,
+      measurement_spec_version_id: specV2Id,
       objective_measurement_only: true,
     },
     "POST",
     200,
   );
   assert.equal(clarResp.body.status, "requested");
+  assert.deepEqual(await instructionActions(clientA, instrId), []);
+  assert.equal((await instructionCard(clientA, fx.orderId, instrId)).measurement_spec_version_id, specV2Id);
 
   // Re-confirm manual translation after clarification text appended (preserving exact numbers & Spec v2)
   await supportClient.fetch(
@@ -631,6 +666,7 @@ test("T40-1: Submission, cross-tenant guard, AI fallback + fact check, clarifica
     422,
   );
 
+  assert.deepEqual(await instructionActions(clientA, instrId), ["instruction_authorization"]);
   // Customer authorize with full confirmations -> `approved` (NEVER `applied`!)
   const authOk = await clientA.fetch(
     `/me/instructions/${instrId}/authorize`,
@@ -640,6 +676,7 @@ test("T40-1: Submission, cross-tenant guard, AI fallback + fact check, clarifica
   );
   assert.equal(authOk.body.status, "approved");
   assert.equal(authOk.body.applied, false);
+  assert.deepEqual(await instructionActions(clientA, instrId), []);
 
   const dbRow = (
     await pool.query<{ status: string; approved_at: string | null; applied_at: string | null }>(
@@ -990,6 +1027,12 @@ test("T40-2: Paid scope change, fee waiver MFA+SoD guard, original-merchant Stri
   assert.equal(authPay.body.merchant_instance_id, merchantAId);
   assert.equal(authPay.body.amount_cents, 2500);
   const chargeId = authPay.body.charge_item_id as string;
+  const dueCard = await instructionCard(clientA, fx.orderId, instrId);
+  assert.equal(dueCard.charge_payment_state, "open");
+  assert.equal(dueCard.charge_quote_revision, authPay.body.quote_revision);
+  assert.equal(dueCard.supplemental_charge_item_id, chargeId);
+  assert.deepEqual(await instructionActions(clientA, instrId), ["instruction_payment_due"]);
+  assert.deepEqual(await instructionActions(clientB, instrId), []);
 
   // Verify order_blocks opened while payment pending
   const blockRows = (
@@ -1003,7 +1046,24 @@ test("T40-2: Paid scope change, fee waiver MFA+SoD guard, original-merchant Stri
   process.env.QCW_DEMO = "0";
   try {
     await clientA.fetch(`/charges/${chargeId}/checkout`, { quote_revision: authPay.body.quote_revision });
-    const sess = [...mockSessions.values()].find((s) => s.metadata?.charge_item_id === chargeId)!;
+    let sess = [...mockSessions.values()].find((s) => s.metadata?.charge_item_id === chargeId)!;
+    assert(sess);
+    // Signed local provider events: processing erases the action, a failed
+    // attempt restores it, and a valid paid retry removes it.
+    const processing = makeCheckoutCompletedEvent(sess, ACCT_A);
+    Object.assign(processing.data.object, {payment_status:"unpaid"});
+    await sendSignedWebhook("/webhooks/stripe/stripe-w40-a", processing, WHSEC_A);
+    assert.equal((await instructionCard(clientA, fx.orderId, instrId)).charge_payment_state, "processing");
+    assert.deepEqual(await instructionActions(clientA, instrId), []);
+    const failed = makeCheckoutCompletedEvent(sess, ACCT_A);
+    Object.assign(failed, {type:"checkout.session.async_payment_failed"});
+    Object.assign(failed.data.object, {payment_status:"unpaid"});
+    await sendSignedWebhook("/webhooks/stripe/stripe-w40-a", failed, WHSEC_A);
+    assert.equal((await instructionCard(clientA, fx.orderId, instrId)).charge_payment_state, "open");
+    assert.deepEqual(await instructionActions(clientA, instrId), ["instruction_payment_due"]);
+    const failedSession = sess.id;
+    await clientA.fetch(`/charges/${chargeId}/checkout`, { quote_revision: authPay.body.quote_revision });
+    sess = [...mockSessions.values()].find((s) => s.id !== failedSession && s.metadata?.charge_item_id === chargeId)!;
     assert(sess);
     sess.status = "complete";
     sess.payment_status = "paid";
@@ -1019,6 +1079,7 @@ test("T40-2: Paid scope change, fee waiver MFA+SoD guard, original-merchant Stri
     )
   ).rows[0]!;
   assert.equal(settledRow.status, "approved");
+  assert.deepEqual(await instructionActions(clientA, instrId), []);
   assert(settledRow.payment_confirmed_at);
   assert.equal(settledRow.applied_at, null);
 
@@ -1192,6 +1253,8 @@ test("T40-3: Decline exit options, scope reduction refund, supersede, and starte
   });
   assert.equal(declined.body.status, "rejected");
   assert.equal(declined.body.exit_action, "keep_original_scope");
+  assert.deepEqual(await instructionActions(clientA, superseded.body.successor_id), []);
+  assert.deepEqual(await instructionActions(clientA, supId), []);
 
   // 3) Inspection already started on Line 1 (while Line 2 remains READY/unstarted)
   const link1 = randomUUID();

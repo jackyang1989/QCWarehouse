@@ -12,6 +12,8 @@ import { activatePaidOrder, catalog, orderItemReadiness, priceSchema, readyOrder
 import { scopeSupplementState } from "./scope-payment";
 import { assertItemNotFrozen, assertZonePurpose, requestedReferenceDisposition, requireSpace } from "./storage";
 import { newQuoteValidity } from "./quote-policy";
+import { orderAttributedParcelItems } from "./fulfillment-reads";
+import { openMismatchSql, receiptDecisionSql } from "./customer-order-actions";
 import { invalidatePaymentLinksAndRemindersForStatement } from "./unified-receivables";
 import { buildCustomerPrivacyExport, createPrivacyRequestRecord } from "./privacy-closure";
 
@@ -740,17 +742,37 @@ export async function reportIssue(
 ) {
   const org=organization(actor);
   guard(!category||orderId,"ORDER_REQUIRED","Select an order for this type of support case.",422);
-  if(orderId) await one(db,"select id from orders where id=$1 and org_id=$2",[orderId,org]);
+  if(discrepancyResolution) {
+    guard(orderId&&parcelId&&(category==="receipt_mismatch"||category==="damage_or_loss"),
+      "SUPPORT_CONTEXT_MISMATCH","Select an affected parcel for this order.",422);
+    // Intake/assignment uses this same transaction lock. Re-read after
+    // acquiring it so a second decision cannot create a duplicate ticket.
+    await lock(db,"org:"+org);
+  }
+  if(orderId) await one(db,"select id from orders where id=$1 and org_id=$2"+(discrepancyResolution?" for update":""),[orderId,org]);
   if(parcelId) {
     const parcel=await one<{matches_order:boolean}>(db,`select exists(
       select 1 from advice_orders ao where ao.advice_id=a.id and ao.org_id=a.org_id and ao.order_id=$3
     ) matches_order from package_advices a where a.id=$1 and a.org_id=$2`,[parcelId,org,orderId??null]);
     guard(!orderId||parcel.matches_order,"SUPPORT_CONTEXT_MISMATCH","Choose a parcel linked to this order.",409);
   }
+  let packageId:string|undefined;
+  if(discrepancyResolution) {
+    const parcel=(await db.query<{package_id:string;needs_response:boolean}>(`select p.id package_id,receipt.needs_response
+      from advice_orders ao join orders o on o.id=ao.order_id and o.org_id=ao.org_id
+      join tracking_records t on t.advice_id=ao.advice_id and t.org_id=ao.org_id and t.direction='inbound' and t.closed_at is null
+      join packages p on p.id=t.package_id and p.org_id=ao.org_id and (p.advice_id is null or p.advice_id=ao.advice_id)
+      ${orderAttributedParcelItems}
+      ${receiptDecisionSql()}
+      where ao.order_id=$1 and ao.org_id=$2 and ao.advice_id=$3 for update of p`,[orderId,org,parcelId])).rows;
+    guard(parcel.length===1&&parcel[0].needs_response,"SUPPORT_CONTEXT_MISMATCH",
+      "No unanswered discrepancy matches this parcel. Refresh the order to check the current case.",409);
+    packageId=parcel[0].package_id;
+  }
   const id=uuid();
   const details:Record<string,unknown>={
     ...(parcelId?{parcel_advice_id:parcelId}:{}),
-    ...(discrepancyResolution?{discrepancy_resolution:discrepancyResolution}:{}),
+    ...(discrepancyResolution?{package_id:packageId,discrepancy_resolution:discrepancyResolution}:{}),
   };
   const ticket=await one(db,`insert into tickets(id,public_no,org_id,order_id,category,subject,next_action_at,details)
     values($1,$2,$3,$4,$5,$6,now()+interval '24 hours',$7) returning id,public_no,state`,
@@ -978,10 +1000,11 @@ export async function scopeReview(db:DB,actor:Actor,id:string) {
   const order=await one<{id:string;revision:number;state:string;public_no:string;hold_reason:string|null}>(db,
     "select id,revision,state,public_no,hold_reason from orders where id=$1 and ($2::uuid is null or org_id=$2)",[id,org]);
   const positions=(await db.query(`select e.id,e.position,e.in_scope,e.declared_fields,l.id line_id,s.title,st.code service,
-    w.id item_id,w.code item_code,w.identity_state
+    w.id item_id,w.code item_code,w.identity_state,
+    (e.in_scope and w.id is not null and ${openMismatchSql}) mismatch_pending
     from expected_items e join order_lines l on l.id=e.order_line_id join service_offers s on s.id=l.offer_id
     join service_types st on st.id=s.service_type_id
-    left join order_line_item_links a on a.expected_item_id=e.id and a.unlinked_at is null
+    left join order_line_item_links a on a.expected_item_id=e.id and a.order_line_id=l.id and a.org_id=l.org_id and a.unlinked_at is null
     left join warehouse_items w on w.id=a.item_id and w.org_id=l.org_id
     where l.order_id=$1 order by l.id,e.position`,[id])).rows;
   const proposals=(await db.query(`select s.id,s.revision,s.reason,s.adjustment_cents,s.accepted_at,
@@ -1142,30 +1165,31 @@ export async function respondOrderMismatch(
     item_id:string;
     item_code:string;
     identity_state:string;
+    mismatch_pending:boolean;
   }>(
     `select e.id as expected_item_id,e.position,e.declared_fields,l.id as order_line_id,
-            a.id as assignment_id,w.id as item_id,w.code as item_code,w.identity_state
+            a.id as assignment_id,w.id as item_id,w.code as item_code,w.identity_state,${openMismatchSql} mismatch_pending
      from order_lines l
      join expected_items e on e.order_line_id=l.id and e.in_scope
-     join order_line_item_links a on a.expected_item_id=e.id and a.unlinked_at is null
-     join warehouse_items w on w.id=a.item_id
+     join order_line_item_links a on a.expected_item_id=e.id and a.order_line_id=l.id and a.org_id=l.org_id and a.unlinked_at is null
+     join warehouse_items w on w.id=a.item_id and w.org_id=l.org_id
      where l.order_id=$1
      order by l.id,e.position`,
     [orderId]
   )).rows;
   const label=(input.sample_label??"").trim();
-  const target=candidates.find(c=>{
-    if(input.expected_item_id && c.expected_item_id===input.expected_item_id) return true;
-    if(input.item_id && c.item_id===input.item_id) return true;
-    if(label && (c.item_code===label || c.declared_fields?.sample_code===label || c.declared_fields?.label===label || String(c.position)===label)) return true;
-    return false;
-  }) ?? (candidates.filter(c=>c.identity_state==="mismatch").length===1?candidates.find(c=>c.identity_state==="mismatch"):undefined);
-  guard(target,"MISMATCH_NOT_FOUND","Select the mismatched sample position to respond to.",422);
-  const blockCount=(await db.query(
-    "select 1 from order_blocks where order_id=$1 and reason='identity_mismatch' and object_key=$2 and resolved_at is null",
-    [orderId,target.expected_item_id]
-  )).rowCount;
-  guard(target.identity_state==="mismatch" || Boolean(blockCount),"MISMATCH_NOT_FOUND","This sample position does not have an open identity mismatch.",409);
+  // Explicit identifiers must all refer to the same live assignment. The
+  // legacy no-selector form is valid solely for one outstanding mismatch.
+  const explicit=input.expected_item_id!==undefined||input.item_id!==undefined||input.sample_label!==undefined;
+  const matches=explicit?candidates.filter(c=>
+    (input.expected_item_id===undefined||c.expected_item_id===input.expected_item_id)&&
+    (input.item_id===undefined||c.item_id===input.item_id)&&
+    (input.sample_label===undefined||!!label&&(c.item_code===label||c.declared_fields?.sample_code===label||
+      c.declared_fields?.label===label||String(c.position)===label))
+  ):candidates.filter(c=>c.mismatch_pending);
+  guard(matches.length===1,"MISMATCH_NOT_FOUND","Select one matching sample position to respond to.",422);
+  const target=matches[0];
+  guard(target.mismatch_pending,"MISMATCH_NOT_FOUND","This sample position does not have an open identity mismatch.",409);
   await db.query(
     "update order_blocks set resolved_at=now() where order_id=$1 and reason='identity_mismatch' and object_key=$2 and resolved_at is null",
     [orderId,target.expected_item_id]
@@ -1188,8 +1212,9 @@ export async function respondOrderMismatch(
   const openTicket=(await db.query<{id:string}>(
     `select id from tickets where order_id=$1 and category='receipt_mismatch'
        and details->>'expected_item_id'=$2 and state in ('open','waiting_customer','waiting_internal')
+       and org_id=$3 and (not (details ? 'item_id') or details->>'item_id'=$4)
      order by created_at desc limit 1 for update`,
-    [orderId,target.expected_item_id]
+    [orderId,target.expected_item_id,org,target.item_id]
   )).rows[0];
   if(openTicket) {
     await db.query(

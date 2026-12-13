@@ -1,5 +1,6 @@
 import type { DB } from "../db";
 import { z } from "zod";
+import { instructionChargeJoins, instructionPaymentSql, openMismatchSql, receiptDecisionSql } from "./customer-order-actions";
 import { extractReceivingCode, guard, hash, one, organization, paymentAwaitingResolution, paymentGrossCents, resolveSampleCode, role, unresolvedQuotePayment, type Actor } from "./common";
 import { receiving } from "./auth";
 import { customerEmailDeliveryStatus } from "./email";
@@ -208,7 +209,21 @@ const currentOfferedManualQuote=`from manual_quote_requests m join orders o on o
 
 export async function customerActions(db:DB,actor:Actor,page?:number) {
   const org=organization(actor);
-  const {rows}=await db.query(`select * from (
+  const {rows}=await db.query(`with actionable_instructions as (
+      select i.id,i.public_no,i.status,i.ticket_id,i.order_id,i.quote_expires_at,
+        o.public_no order_no,c.amount_cents,c.currency,iq.expires_at,${instructionPaymentSql()} payment_state
+      from order_inspection_instructions i join orders o on o.id=i.order_id and o.org_id=i.org_id
+      ${instructionChargeJoins}
+      where i.org_id=$1 and i.status in ('clarification','awaiting_acceptance','awaiting_payment')
+        and o.state not in ('draft','closed','cancelled')
+    ), open_mismatches as (
+      select o.id order_id,o.public_no,w.id item_id,w.code,e.id expected_id
+      from orders o join order_lines l on l.order_id=o.id and l.org_id=o.org_id
+      join expected_items e on e.order_line_id=l.id and e.in_scope
+      join order_line_item_links a on a.expected_item_id=e.id and a.order_line_id=l.id and a.org_id=o.org_id and a.unlinked_at is null
+      join warehouse_items w on w.id=a.item_id and w.org_id=o.org_id
+      where o.org_id=$1 and o.state in ('awaiting_samples','on_hold') and ${openMismatchSql}
+    ) select * from (
     select o.id,'order' kind,o.state,o.public_no reference,null::timestamptz due_at,
       case when inbound_registration.parcel_registration_due then 3 else 3 end urgency_rank,
       o.public_no order_public_no,
@@ -300,41 +315,47 @@ export async function customerActions(db:DB,actor:Actor,page?:number) {
       where t.org_id=$1 and t.direction='inbound' and t.advice_id is not null and t.closed_at is null
       and t.sync_state in ('needs_verification','needs_carrier')
     union all select ao.advice_id,'parcel_discrepancy',
-      case when p.condition_note ~ '^\\[outer:(crushed|torn|wet)\\]' and coalesce(logged.cnt,p.received_quantity)=declared.cnt then 'condition_discrepancy' else 'quantity_discrepancy' end,
-      o.public_no,null,
-      2,
-      o.public_no,
-      case when p.condition_note ~ '^\\[outer:(crushed|torn|wet)\\]' and coalesce(logged.cnt,p.received_quantity)=declared.cnt
-        then 'Damaged outer carton reported at intake ('||p.code||')'
-        else 'Warehouse receipt vs declared SKU count discrepancy ('||p.code||')'
-      end,
-      case when coalesce(logged.cnt,p.received_quantity,0)<declared.cnt
-        then 'Review received units ('||coalesce(logged.cnt,p.received_quantity,0)||'/'||declared.cnt||') & choose how to proceed before QC.'
-        else 'Confirm outer condition / count variance with warehouse before inspection.'
-      end,
-      null::int,null::text,declared.cnt,coalesce(logged.cnt,p.received_quantity,0)::int,
-      (coalesce(logged.cnt,p.received_quantity,0)-declared.cnt)::int,
-      greatest(0,declared.cnt-coalesce(logged.cnt,p.received_quantity,0))::int,
-      greatest(0,coalesce(logged.cnt,p.received_quantity,0)-declared.cnt)::int,
-      greatest(0,coalesce(logged.cnt,p.received_quantity,0)-coalesce(ident.cnt,0))::int,
-      p.code,
+      case when receipt_issue.quantity_issue then 'quantity_discrepancy' else 'condition_discrepancy' end,
+      o.public_no,null,2,o.public_no,
+      case when receipt_issue.quantity_issue then 'Warehouse receipt vs declared SKU count discrepancy ('||p.code||')'
+        else 'Damaged outer carton reported at intake ('||p.code||')' end,
+      'Review this parcel and tell support how you would like to proceed.',
+      null::int,null::text,case when declared.cnt>0 then declared.cnt end,attributed.logged,
+      case when receipt_issue.quantity_issue then attributed.logged-declared.cnt end,
+      case when receipt_issue.quantity_issue then greatest(0,declared.cnt-attributed.logged) end,
+      case when receipt_issue.quantity_issue then greatest(0,attributed.logged-declared.cnt) end,
+      greatest(0,attributed.logged-attributed.identified),p.code,
       substring(p.condition_note from '^\\[outer:(intact|crushed|torn|wet)\\]')
       from advice_orders ao
       join orders o on o.id=ao.order_id and o.org_id=ao.org_id
       join tracking_records t on t.advice_id=ao.advice_id and t.org_id=ao.org_id and t.closed_at is null and t.direction='inbound'
       join packages p on p.id=t.package_id and p.org_id=ao.org_id
       ${orderAttributedParcelItems}
-      cross join lateral (select attributed.logged cnt) logged
-      cross join lateral (select attributed.identified cnt) ident
-      cross join lateral (select count(*)::int cnt from order_lines l join expected_items e on e.order_line_id=l.id and e.in_scope
-        where l.order_id=o.id and l.org_id=o.org_id
-          and (${declaredItemTracking}=t.tracking_norm or (${declaredItemTracking}='' and (select count(*) from advice_orders ao2 where ao2.order_id=o.id and ao2.org_id=o.org_id)=1))
-      ) declared
-      where o.org_id=$1 and o.state in ('awaiting_samples','samples_ready','queued','on_hold')
-        and ((declared.cnt>0 and (logged.cnt>declared.cnt or (${inboundParcelOrders}=1 and logged.cnt>0 and logged.cnt<declared.cnt)))
-          or p.condition_note ~ '^\\[outer:(crushed|torn|wet)\\]')
-        and not exists(select 1 from tickets k where k.order_id=o.id and k.org_id=o.org_id
-          and k.category in ('receipt_mismatch','damage_or_loss') and k.details->>'package_id'=p.id::text)
+      ${receiptDecisionSql()}
+      where o.org_id=$1 and receipt.needs_response
+    union all select m.item_id,'sample_mismatch','identity_mismatch',m.code,null,2,m.public_no,
+      'Review the received sample against the declaration','Respond for this physical item before inspection can continue.',
+      null::int,null::text,null::int,null::int,null::int,null::int,null::int,null::int,null::text,null::text
+      from open_mismatches m
+    union all select i.id,'instruction',case i.status
+        when 'clarification' then 'instruction_clarification'
+        when 'awaiting_acceptance' then case when i.quote_expires_at<=now() then 'instruction_authorization_expired'
+          else 'instruction_authorization' end
+        else case i.payment_state when 'open' then 'instruction_payment_due'
+          when 'expired' then 'instruction_payment_expired' else 'instruction_payment_review' end end,
+      i.public_no,case when i.status='awaiting_acceptance' and i.quote_expires_at>now() then i.quote_expires_at
+        when i.payment_state='open' then i.expires_at end,case when i.payment_state='open' then 1 else 2 end,
+      i.order_no,'Additional inspection instruction',
+      case when i.status='clarification' then 'Supply the requested specification or clarification.'
+        when i.status='awaiting_acceptance' and i.quote_expires_at<=now() then 'Ask support for an updated assessment or decline this offer.'
+        when i.status='awaiting_acceptance' then 'Check the assessed changes before accepting or declining.'
+        when i.payment_state='open' then 'Pay the approved difference to continue.'
+        when i.payment_state='expired' then 'The quote expired. Ask support to review it.'
+        else 'Check the supplemental charge with support before proceeding.' end,
+      case when i.payment_state='open' then i.amount_cents end,i.currency,
+      null::int,null::int,null::int,null::int,null::int,null::int,null::text,null::text
+      from actionable_instructions i
+      where i.status<>'awaiting_payment' or i.payment_state in ('open','unavailable','expired')
     union all select k.id,'support',case when incident.decision_required then 'incident_decision' else k.state end,
       k.public_no,case when not incident.decision_required then k.next_action_at end,
       case when incident.decision_required or (k.next_action_at is not null and k.next_action_at<=now()+interval '48 hours') then 1 else 2 end,
@@ -345,7 +366,10 @@ export async function customerActions(db:DB,actor:Actor,page?:number) {
       null::int,null::text,null::int,null::int,null::int,null::int,null::int,null::int,null::text,null::text
       from tickets k cross join lateral (select exists(select 1 from incident_cases ic
         where ic.ticket_id=k.id and ic.state=$3) decision_required) incident
-      where k.org_id=$1 and (k.state='waiting_customer' or incident.decision_required)
+      where k.org_id=$1 and (incident.decision_required or (k.state='waiting_customer'
+        and not exists(select 1 from actionable_instructions i where i.ticket_id=k.id and i.order_id=k.order_id)
+        and not exists(select 1 from open_mismatches m where m.order_id=k.order_id and k.category='receipt_mismatch'
+          and k.details->>'expected_item_id'=m.expected_id::text and k.details->>'item_id'=m.item_id::text)))
     union all select s.id,'scope','scope_review',o.public_no,null,
       2,
       o.public_no,'Order scope revision requires confirmation','Confirm updated inspection scope so warehouse can proceed.',null::int,null::text,null::int,null::int,null::int,null::int,null::int,null::int,null::text,null::text

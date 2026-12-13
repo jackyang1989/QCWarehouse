@@ -1,10 +1,14 @@
 "use client";
 
 import Link from "next/link";
+import { useLocale } from "./i18n-client";
+import { isOpenSample } from "./order-action-targets";
 import { useEffect } from "react";
 import { Action, Empty, ErrorBlock, Field, Form, Panel, QuoteCountdown, Select, request, useWorkspaceStamp, text, useLoad, usd, type Row } from "./ui";
 
 export function ScopeReview({orderId,staff=false,onSave}:{orderId:string;staff?:boolean;onSave:()=>void}) {
+  const locale=useLocale().locale;
+  const zh=staff||locale==="zh-CN";
   const stamp=useWorkspaceStamp();
   const {data,error,reload}=useLoad("/orders/"+orderId+"/scope-revisions");
   const updated=()=>{reload();onSave();};
@@ -24,11 +28,15 @@ export function ScopeReview({orderId,staff=false,onSave}:{orderId:string;staff?:
   useEffect(()=>{
     if(!data)return;
     const anchor=location.hash.slice(1);
-    if(anchor.startsWith("scope-")&&data.proposals.some((p:Row)=>"scope-"+p.id===anchor))
+    if(data.proposals.some((p:Row)=>"scope-"+p.id===anchor)||data.positions.some((p:Row)=>
+      isOpenSample(p,data.order.state)&&"sample-mismatch-"+p.item_id===anchor))
       document.getElementById(anchor)?.scrollIntoView({block:"start"});
   },[data]);
   const positions:Row[]=data?.positions??[];
-  const mismatchedPositions=positions.filter(p=>p.in_scope&&(p.identity_state==="mismatch"||p.declared_fields?.mismatch_note));
+  const mismatchedPositions=positions.filter(p=>isOpenSample(p,data?.order?.state));
+  const reviewed=positions.filter(p=>p.in_scope&&p.item_id&&p.mismatch_pending===false&&
+    p.identity_state==="identified"&&p.declared_fields?.accepted_mismatch===true&&
+    p.declared_fields?.mismatch_decision==="proceed_as_received");
   const comparePositions=positions.filter(p=>p.in_scope&&p.service==="compare");
   const unreceivedCompare=comparePositions.filter(p=>!p.item_code);
   const inspectionLineMap=new Map<string,string>();
@@ -45,40 +53,42 @@ export function ScopeReview({orderId,staff=false,onSave}:{orderId:string;staff?:
   };
   if(!staff && data && !error && mismatchedPositions.length===0 && data.proposals.length===0 && unreceivedCompare.length===0) {
     return <details className="card" style={{marginTop:12}}>
-      <summary style={{cursor:"pointer"}}>Scope changes &amp; sample discrepancies · None pending</summary>
-      <p className="small muted" style={{margin:"8px 0 0"}}>No post-payment inspection scope changes or sample discrepancies have been reported for this order.</p>
+      <summary style={{cursor:"pointer"}}>{zh?"范围变更与样品差异 · 无待办":"Scope changes & sample discrepancies · None pending"}</summary>
+      <p className="small muted" style={{margin:"8px 0 0"}}>{zh?"暂无待处理的样品差异或范围变更。":"There are no pending sample decisions or inspection scope changes."}</p>
+      {reviewed.map(p=><p key={p.id}>{p.item_code} · {zh?"已确认按实收样品质检":"Inspection as received confirmed"}</p>)}
     </details>;
   }
-  return <Panel title={staff?"委托范围变更与收货差异":"Inspection scope & sample discrepancies"}>
+  return <Panel title={zh?"委托范围变更与收货差异":"Inspection scope & sample discrepancies"}>
     {error&&<><ErrorBlock error={error}/><button type="button" onClick={reload}>{staff?"重新读取范围":"Retry scope changes"}</button></>}
     {!data&&!error&&<p role="status">{staff?"正在读取范围…":"Loading scope changes…"}</p>}
     {data&&!error&&<>
       {mismatchedPositions.length>0&&<div className="card">
-        <h3>{staff?"收货身份不符待确认":"Action needed: sample discrepancy reported"}</h3>
-        {mismatchedPositions.map((m:Row)=><div key={m.id} className="notice">
+        <h3>{zh?"收货身份不符待确认":"Action needed: sample discrepancy reported"}</h3>
+        {mismatchedPositions.map((m:Row)=><div key={m.id+":"+m.item_id} className="notice"
+          id={"sample-mismatch-"+m.item_id} style={{scrollMarginTop:88}}>
           <p><strong>{nameOf(m.id)}</strong></p>
           <p className="small">
-            {staff?"申报：":"Declared: "}
+            {zh?"申报：":"Declared: "}
             {m.declared_fields?.size_label??m.declared_fields?.size??"—"} / {m.declared_fields?.color_declared??m.declared_fields?.color??"—"}
             {" · "}
-            {staff?"实收标签：":"Received label: "}
+            {zh?"实收标签：":"Received label: "}
             {m.declared_fields?.actual_label_info?.size_label??"—"} / {m.declared_fields?.actual_label_info?.color_found??"—"}
           </p>
           {m.declared_fields?.mismatch_note&&<p className="bad">{m.declared_fields.mismatch_note}</p>}
-          {!staff&&<Form label="Submit discrepancy decision" run={async f=>{
+          {!staff&&<Form label={zh?"提交样品差异决定":"Submit discrepancy decision"} idempotent run={async (f,key)=>{
             await request("/orders/"+orderId+"/mismatch-response","POST",{
-              expected_item_id:m.id,
+              revision:data.order.revision,expected_item_id:m.id,item_id:m.item_id,
               decision:text(f,"decision"),
               note:text(f,"note")||undefined,
-            });
+            },key);
             updated();
           }}>
-            <Select name="decision" label="How should we proceed with this sample?" choices={[
-              {id:"proceed_as_received",label:"Inspect the received sample as-is"},
-              {id:"replace_sample",label:"Hold position open for a replacement sample"},
-              {id:"return_sample",label:"Unlink this sample for return to seller"},
+            <Select name="decision" label={zh?"这件样品如何处理？":"How should we proceed with this sample?"} choices={[
+              {id:"proceed_as_received",label:zh?"按实收样品质检":"Inspect the received sample as-is"},
+              {id:"replace_sample",label:zh?"保留样品位置并等待替换":"Hold position open for a replacement sample"},
+              {id:"return_sample",label:zh?"解除样品关联以便退回卖家":"Unlink this sample for return to seller"},
             ]}/>
-            <Field name="note" label="Note for warehouse / support (optional)" required={false}/>
+            <Field name="note" label={zh?"给仓库或客服的留言（选填）":"Note for warehouse / support (optional)"} required={false}/>
           </Form>}
         </div>)}
       </div>}

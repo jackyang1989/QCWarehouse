@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { orderActionTarget } from "./order-action-targets";
 import { customerLinks, customerOrderQuery, fromOrders, orderNumberFrom } from "./order-navigation";
 import { ContactSupport, CustomerSupport } from "./customer-support";
 import { ScopeReview } from "./scope-review";
@@ -406,6 +407,47 @@ function CustomerBatchDrawer({
   </ModalDrawer>;
 }
 
+function ParcelResponse({parcel,order,reload,disabled}:{parcel:Row;order:Row;reload:()=>void;disabled:boolean}) {
+  const {locale}=useLocale();
+  const copy=(en:string,cn:string)=>locale==="zh-CN"?cn:en;
+  const [pending,setPending]=useState(false);
+  const [receipt,setReceipt]=useState<Row>();
+  const record=parcel.discrepancy_case??receipt;
+  const choices=[
+    ["proceed_with_received","Request inspection of received items","申请先检已收实物","proceed"],
+    ["wait_remaining","Request a wait for remaining items","申请等其余货到齐","wait"],
+    ["replace_or_dispute","Request replacement or review","申请换样或复核","case"],
+  ] as const;
+  const choice=choices.find(([key])=>key===record?.discrepancy_resolution);
+  return <div className="card flat discrepancy-action-panel" data-testid="order-discrepancy-action-card"
+    id={"parcel-discrepancy-"+parcel.id} style={{marginBottom:12,scrollMarginTop:88}}>
+    <strong>{copy("Intake discrepancy","收货异常")} · {parcel.package_code} · {parcel.tracking_norm}</strong>
+    <p>{copy("Logged for this order","本单登记件数")}：{parcel.logged_item_count}
+      {parcel.outer_condition&&parcel.outer_condition!=="intact"&&<> · {copy("Outer carton","外箱")}：{locale==="zh-CN"?({torn:"撕裂",wet:"受潮",crushed:"挤压变形"} as Record<string,string>)[parcel.outer_condition]??label(parcel.outer_condition):label(parcel.outer_condition)}</>}</p>
+    {record?<div className="line-note" role="status" data-testid="discrepancy-recorded-resolution">
+      {choice?copy("Request recorded: ","已登记请求：")+copy(choice[1],choice[2]):copy("Review case","核查工单")} · {" "}
+      <Link className="code-btn" href={"/support/cases/"+record.id}>{record.public_no}</Link> · {locale==="zh-CN"?({open:"待处理",waiting_internal:"等待内部处理",waiting_customer:"待您回复",closed:"已关闭",resolved:"已解决"} as Record<string,string>)[record.state]??label(record.state):label(record.state)}
+    </div>:parcel.discrepancy_response_due&&<>
+      <p className="small">{copy("This sends a request to support for this parcel only. It does not change your inspection scope, fees or deadline.",
+        "仅就此包裹向客服提交请求，不会直接改变质检范围、费用或时限。")}</p>
+      <div className="actions">{choices.map(([resolution,en,cn,test])=><span key={resolution} data-testid={"discrepancy-action-"+test}>
+        <Action idempotent sm disabled={pending||disabled} run={async key=>{
+          setPending(true);
+          try {
+            const saved=await request("/me/cases","POST",{
+              order_id:order.id,parcel_id:parcel.id,category:"receipt_mismatch",
+              subject:`${order.public_no} · ${parcel.package_code}: ${en}`,
+              message:`${en} for parcel ${parcel.package_code}, tracking ${parcel.tracking_norm}. Please review before changing scope or timing.`,
+              discrepancy_resolution:resolution,
+            },key);
+            setReceipt({...saved,discrepancy_resolution:resolution});
+          } finally {setPending(false);reload();}
+        }}>{copy(en,cn)}</Action>
+      </span>)}</div>
+    </>}
+  </div>;
+}
+
 export function OrderView({number,section,demo=false}:{number:string;section?:OrderSection;demo?:boolean}) {
   const {locale}=useLocale();
   const zh=locale==="zh-CN";
@@ -446,9 +488,6 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
   const [renewNotice,setRenewNotice]=useState("");
   const [openedCase,setOpenedCase]=useState<string>();
   const [instructionCase,setInstructionCase]=useState<Row>();
-  const [discrepancyNotice,setDiscrepancyNotice]=useState<string>("");
-  const [discrepancyError,setDiscrepancyError]=useState<string>("");
-  const [resolvingDiscrepancy,setResolvingDiscrepancy]=useState(false);
   const [unitSearch,setUnitSearch]=useState("");
   const [unitFilter,setUnitFilter]=useState<"all"|"identified"|"pending"|"discrepancy">("all");
   const [unitPage,setUnitPage]=useState(1);
@@ -467,7 +506,8 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
   const refreshPayment=()=>{detail.reload();payment.reload();paymentContext.reload();};
   useEffect(()=>{
     const target=location.hash.slice(1);
-    if(o?.id&&(target==="manual-quote-request"||target==="inspection-quote")) document.getElementById(target)?.scrollIntoView({block:"start"});
+    if(o?.id&&(target==="manual-quote-request"||target==="inspection-quote"||
+      o.parcels?.some((p:Row)=>target==="parcel-discrepancy-"+p.id))) document.getElementById(target)?.scrollIntoView({block:"start"});
   },[o?.id]);
   useEffect(()=>{
     if(paymentState!=="open"||!payment.data?.charge?.expires_at) return;
@@ -799,38 +839,11 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
       {o.expected_lines_summary&&(()=>{
         const s=o.expected_lines_summary;
         const parcelRecs:Row[]=Array.isArray(s.parcel_reconciliation)?s.parcel_reconciliation:[];
-        const recordedCase=s.discrepancy_resolution_record;
         const confirmedShort=Number(s.confirmed_short_units_total??0);
         const unverifiedShort=Number(s.unverified_short_units_total??0);
         const unarrivedUnits=Number(s.unarrived_units_total??0);
         const unidentifiedUnits=Number(s.unidentified_units_total??0);
         const reconStatus=String(s.reconciliation_status??"");
-        const resLabels:Record<string,string>={
-          proceed_with_received:"Proceed inspection with received items only",
-          wait_remaining:"Wait for remaining items / parcels before starting inspection",
-          replace_or_dispute:"Contact seller for replacement / open discrepancy case",
-        };
-        async function submitDiscrepancyAction(resolution:"proceed_with_received"|"wait_remaining"|"replace_or_dispute",subjectText:string,messageText:string) {
-          setResolvingDiscrepancy(true);
-          setDiscrepancyError("");
-          try {
-            const firstShortParcel=parcelRecs.find((pr:Row)=>pr.short_qty>0||pr.unverified_short_qty>0||pr.confirmed_short_qty>0||pr.extra_qty>0);
-            const res=await request("/me/cases","POST",{
-              order_id:id,
-              category:"receipt_mismatch",
-              subject:subjectText,
-              message:messageText,
-              discrepancy_resolution:resolution,
-              ...(firstShortParcel?.advice_id?{parcel_id:firstShortParcel.advice_id}:{}),
-            });
-            setDiscrepancyNotice(`Instruction recorded (${res.public_no}): ${resLabels[resolution]}.`);
-            detail.reload();
-          } catch(err) {
-            setDiscrepancyError(err instanceof Error?err.message:"Unable to record discrepancy instruction. Please retry or open a support case.");
-          } finally {
-            setResolvingDiscrepancy(false);
-          }
-        }
         return <div id="intake-reconciliation" data-testid="order-intake-reconciliation" style={{marginBottom:16}}>
           {/* LAYER 2: Issues / Reconciliation Metrics & Discrepancy Decision */}
           <div className="row between flexwrap" style={{marginBottom:8}}>
@@ -862,67 +875,11 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
             </div>
           )}
 
-          {s.has_intake_discrepancy&&(
-            <div className="card flat discrepancy-action-panel" data-testid="order-discrepancy-action-card" style={{marginBottom:12}}>
-              <div className="row between flexwrap" style={{gap:8}}>
-                <div>
-                  <strong>Action Required: Warehouse Intake Discrepancy ({s.logged_units_total}/{s.expected_units_total} physically logged)</strong>
-                  <div className="small" style={{marginTop:4}}>
-                    {confirmedShort>0&&<>Warehouse confirmed <strong>{confirmedShort} missing unit(s)</strong> out of {s.expected_units_total} expected. </>}
-                    {confirmedShort===0&&unverifiedShort>0&&<>Parcels logged {s.logged_units_total} unit(s) vs {s.expected_units_total} expected ({unverifiedShort} unit(s) discrepancy under verification). </>}
-                    {(s.extra_units_total??0)>0&&<>Logged {s.extra_units_total} extra unit(s) above order expectation. </>}
-                    {(s.damaged_units_total??0)>0&&<>{s.damaged_units_total} damaged unit(s) flagged at check-in. </>}
-                    {" "}Original order fee and quote remain locked; choosing <strong>Proceed</strong> authorizes scope adjustment for received items, <strong>Wait</strong> pauses SLA until remaining parcels arrive, or <strong>Contact Seller</strong> opens a tracked support case:
-                  </div>
-                </div>
-                <Tag tone={confirmedShort>0?"red":"yellow"}>{confirmedShort>0?"Confirmed Shortage":"Discrepancy Decision Required"}</Tag>
-              </div>
-              {discrepancyError&&<div style={{marginTop:8}}><ErrorBlock error={discrepancyError}/></div>}
-              {recordedCase?(
-                <div className="line-note" data-testid="discrepancy-recorded-resolution" style={{marginTop:8}}>
-                  <strong>Customer Resolution Recorded (<Link className="code-btn" href={"/support/cases/"+recordedCase.id}>{recordedCase.public_no}</Link>):</strong>{" "}
-                  {resLabels[recordedCase.discrepancy_resolution]??"Submitted discrepancy instruction"} · <Tag tone="blue">{label(recordedCase.state)}</Tag>
-                </div>
-              ):(
-                <div className="actions" style={{marginTop:10,marginBottom:0}}>
-                  <button
-                    type="button"
-                    className="button sm primary"
-                    data-testid="discrepancy-action-proceed"
-                    disabled={resolvingDiscrepancy}
-                    onClick={()=>void submitDiscrepancyAction(
-                      "proceed_with_received",
-                      `Proceed with ${s.logged_units_total} received unit(s) on ${number}`,
-                      `Customer authorizes proceeding with the ${s.logged_units_total} physically received items while ${confirmedShort||unverifiedShort||s.short_units_total} unit(s) remain short/unreceived. Preserve original quote/payment record.`
-                    )}
-                  >Proceed with Received Items ({s.logged_units_total})</button>
-                  <button
-                    type="button"
-                    className="button sm"
-                    data-testid="discrepancy-action-wait"
-                    disabled={resolvingDiscrepancy}
-                    onClick={()=>void submitDiscrepancyAction(
-                      "wait_remaining",
-                      `Wait for ${confirmedShort||unverifiedShort||s.short_units_total} remaining unit(s) on ${number}`,
-                      `Customer requests holding inspection start until the remaining ${confirmedShort||unverifiedShort||s.short_units_total} unit(s) arrive from seller.`
-                    )}
-                  >Wait for Remaining Delivery</button>
-                  <button
-                    type="button"
-                    className="button sm"
-                    data-testid="discrepancy-action-case"
-                    disabled={resolvingDiscrepancy}
-                    onClick={()=>void submitDiscrepancyAction(
-                      "replace_or_dispute",
-                      `Seller replacement / discrepancy case (${s.logged_units_total}/${s.expected_units_total}) on ${number}`,
-                      `Customer is contacting seller regarding the ${confirmedShort||unverifiedShort||s.short_units_total} missing / ${s.damaged_units_total} damaged unit(s) and opened this tracked discrepancy case.`
-                    )}
-                  >Contact Seller / Open Discrepancy Case</button>
-                </div>
-              )}
-              {discrepancyNotice&&<p className="notice ok" role="status" style={{marginTop:8}}>{discrepancyNotice}</p>}
-            </div>
-          )}
+          {o.parcels.filter((p:Row)=>p.discrepancy_response_due||p.discrepancy_case).map((p:Row)=>
+            <ParcelResponse key={o.id+":"+p.id+":"+p.package_id} parcel={p} order={o} reload={detail.reload}
+              disabled={!!detail.error||detail.refreshing}/>)}
+          {s.has_intake_discrepancy&&!o.parcels.some((p:Row)=>p.discrepancy_response_due||p.discrepancy_case)&&
+            <p className="notice">{copy("收货差异待核。请查阅下方具体实物或联系订单客服。","Intake under review. Check the affected items below or contact support for this order.")}</p>}
 
           {/* LAYER 3: SKU / Color / Size Summary Reconciliation Table (BEFORE parcels & individual units) */}
           {Array.isArray(s.lines_breakdown)&&s.lines_breakdown.length>0&&(
@@ -1127,7 +1084,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
       <div className="actions"><Link href="/account">View your warehouse address</Link><Link href="/parcels">Open all parcels</Link></div>
     </Panel>}
     {!section&&<ScopeReview key={o.revision} orderId={id} onSave={detail.reload}/>}
-    {!section&&<CustomerOrderInstructionsPanel orderId={id} orderState={o.state} onChanged={detail.reload}/>}
+    {!section&&<CustomerOrderInstructionsPanel key={id} orderId={id} orderState={o.state} onChanged={detail.reload}/>}
     {!section&&(o.state!=="draft"||o.cases.length>0)&&<Panel title="Support, after-sales &amp; order actions">
       {(o.state!=="draft"||o.cases.length>0)&&<Table headers={["Case","Subject","Status"]} rows={o.cases.map((c:Row)=>[<Link className="code" href={base+"/cases/"+c.id}>{c.public_no}</Link>,c.subject,label(c.state)])} empty="No support cases are linked to this order."/>}
       {!['draft','closed','cancelled'].includes(o.state)&&<details className="card">
@@ -1875,7 +1832,7 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
       {!homeActions.data&&!homeActions.error&&<p role="status">{copy("Loading actions…", "正在加载待办…")}</p>}
       {(homeActions.data?.rows?.length??0)>0&&<div className="order-next" role="status">
         <div><h2>{copy(`Action required (${homeActions.data!.rows.length})`, `待办事项（${homeActions.data!.rows.length}）`)}</h2><ul className="workspace-actions-list">{homeActions.data!.rows.slice(0,4).map((action:Row)=>
-          <li key={action.kind+action.id}><Link href={customerActionHref(action)}><strong>{locale==="zh-CN"?"查看待办":actionTitles[action.state]??"Review action"}</strong></Link>
+          <li key={action.kind+action.id+action.order_public_no}><Link href={customerActionHref(action)}><strong>{locale==="zh-CN"?"查看待办":actionTitles[action.state]??"Review action"}</strong></Link>
             {action.order_public_no&&<span className="code"> · {action.order_public_no}</span>}
             {action.summary&&<span className="small muted"> — {action.summary}</span>}
             {action.amount_cents!=null&&<span className="small"> ({usd(action.amount_cents)})</span>}
@@ -2905,6 +2862,9 @@ function canChooseHandling(item:Row) {
 }
 
 const actionTitles:Record<string,string>={
+  identity_mismatch:"Review sample discrepancy",instruction_clarification:"Clarify inspection specifications",
+  instruction_authorization:"Review inspection changes",instruction_authorization_expired:"Review expired assessment",instruction_payment_due:"Pay inspection difference",
+  instruction_payment_expired:"Review expired instruction quote",instruction_payment_review:"Check supplemental payment status",
   manual_quote_ready:"Review your inspection quote",manual_quote_expired:"Request an updated inspection quote",
   report_ready:"Choose how to handle inspected items",action_pending:"Choose how to handle inspected items",
   draft:"Continue inspection draft",awaiting_payment:"Review inspection payment",awaiting_samples:"Register seller tracking",
@@ -2929,7 +2889,8 @@ function customerActionHref(row:Row) {
     return base+"/dispositions";
   }
   if(row.kind==="parcel") return "/parcels/"+row.id;
-  if(row.kind==="parcel_discrepancy") return base+"#intake-reconciliation";
+  const exact=orderActionTarget(row);
+  if(exact) return exact;
   if(row.kind==="charge") return billingChargePath(row.id);
   if(row.kind==="quote") return billingQuotePath(row.id);
   if(row.kind==="scope") return inspectionScopePath(row.reference,row.id);
@@ -2946,13 +2907,13 @@ function actionUrgencyBadge(row:Row) {
 
 function formatActionDelta(row:Row) {
   if(row.amount_cents!=null) return usd(row.amount_cents);
-  if(row.expected_units==null||row.received_units==null) return "—";
+  if(row.expected_units==null||row.received_units==null) return row.kind==="parcel_discrepancy"&&row.outer_condition?"Outer box: "+label(row.outer_condition):"—";
   const shortUnits=Math.max(0,Number(row.short_units??0));
   const extraUnits=Math.max(0,Number(row.extra_units??0));
   const unidUnits=Math.max(0,Number(row.unidentified_units??0));
   const legacyDiff=Number(row.discrepancy_units??0);
-  const absShort=shortUnits>0?shortUnits:(legacyDiff<0?Math.abs(legacyDiff):legacyDiff>0&&row.received_units<row.expected_units?legacyDiff:0);
-  const absExtra=extraUnits>0?extraUnits:(legacyDiff>0&&row.received_units>row.expected_units?legacyDiff:0);
+  const absShort=row.state==="condition_discrepancy"?0:shortUnits>0?shortUnits:(legacyDiff<0?Math.abs(legacyDiff):legacyDiff>0&&row.received_units<row.expected_units?legacyDiff:0);
+  const absExtra=row.state==="condition_discrepancy"?0:extraUnits>0?extraUnits:(legacyDiff>0&&row.received_units>row.expected_units?legacyDiff:0);
   const details=[
     absShort>0?`${absShort} missing`:null,
     absExtra>0?`+${absExtra} extra`:null,
@@ -2962,7 +2923,19 @@ function formatActionDelta(row:Row) {
   return `${row.received_units}/${row.expected_units} logged${details.length?` · ${details.join(", ")}`:""}`;
 }
 
+const orderActionZh:Record<string,[string,string,string]>={
+  identity_mismatch:["核对样品差异","实物与申报不符","请只对这件实物确认如何处理。"],
+  quantity_discrepancy:["核对收货数量","包裹实收数量与申报有差异","请向客服说明这个包裹的处理意向。"],
+  condition_discrepancy:["核对到货外箱","收货时发现外箱破损","请向客服说明这个包裹的处理意向。"],
+  instruction_clarification:["补充质检规格","补充质检要求","请在本条要求中正式提交说明或已确认的规格，直接跟帖不能替代。"],
+  instruction_authorization:["审核质检变更","等待授权","请核对费用和范围后选择接受或拒绝。"],
+  instruction_authorization_expired:["评估已过期","无法直接接受","请联系客服重新评估或拒绝本次变更。"],
+  instruction_payment_due:["支付质检差价","待付差价","请按已授权的变更支付差价。"],
+  instruction_payment_expired:["核对过期报价","差价报价已过期","请联系关联工单的客服复核，暂勿支付。"],
+  instruction_payment_review:["核对差价状态","无法确认当前报价","请先联系客服，暂勿支付。"],
+};
 export function CustomerActions() {
+  const zh=useLocale().locale==="zh-CN";
   const stamp=useWorkspaceStamp();
   const page=Number(useSearchParams().get("page")??1);
   const {data,error,reload}=useLoad("/actions?page="+page);
@@ -2974,15 +2947,16 @@ export function CustomerActions() {
     {!data&&!error&&<p role="status">Loading actions…</p>}
     {data&&!error&&<Panel title="Your prioritized action queue"><Table headers={["Action","Order & Impact","Amount / Count","Reference","Due / Countdown",""]} rows={data.rows.map((row:Row)=>{
       const href=customerActionHref(row);
+      const localized=zh?orderActionZh[row.state]:undefined;
       return [
         <div className="cell-stack">
-          <div className="actions" style={{gap:6}}>{actionUrgencyBadge(row)}<strong>{actionTitles[row.state]??"Review action"}</strong></div>
+          <div className="actions" style={{gap:6}}>{actionUrgencyBadge(row)}<strong>{localized?.[0]??actionTitles[row.state]??"Review action"}</strong></div>
           <small className="muted">{label(row.kind)}</small>
         </div>,
         <div className="cell-stack">
           {row.order_public_no?<Link className="code-btn" href={"/orders/"+row.order_public_no}>{row.order_public_no}</Link>:null}
-          {row.summary&&<span className="small">{row.summary}</span>}
-          {row.impact&&<small className="muted">{row.impact}</small>}
+          {row.summary&&<span className="small">{localized?.[1]??row.summary}</span>}
+          {row.impact&&<small className="muted">{localized?.[2]??row.impact}</small>}
           {!row.order_public_no&&!row.summary&&"—"}
         </div>,
         <span className="small">{formatActionDelta(row)}</span>,
@@ -2994,7 +2968,7 @@ export function CustomerActions() {
           <span>{row.due_at?stamp(row.due_at):"When ready"}</span>
           {row.due_at&&Date.parse(row.due_at)>Date.now()&&<QuoteCountdown expiresAt={row.due_at}/>}
         </div>,
-        <Link className="button sm primary" href={href}>Take action →</Link>,
+        <Link className="button sm primary" href={href}>{zh?"去处理 →":"Take action →"}</Link>,
       ];
     })} empty={page>1?"No more actions on this page.":"You’re all caught up. New actions will appear here when an order, parcel, quote or case needs your input."}/>
       {(page>1||data.has_more)&&<nav className="actions" aria-label="Action pages">
