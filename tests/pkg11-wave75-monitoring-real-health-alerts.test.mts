@@ -718,6 +718,16 @@ test("OPS-03: current provider-specific evidence, not a flag or test record, con
       VALUES (repeat('d',64),'image/png',$1,'failed',10,true,now(),now()),
              (repeat('e',64),'image/png',$1,'failed',11,false,now()-interval '2 days',now()-interval '2 days')`,[ocr]);
   assert.deepEqual(stages(await proof()), ["operational","operational"], "Old and test failures must not suppress real recovery");
+  const faultCases = [["deferred","RESEND_FAILED"],["deferred","406"],["bounced","RESEND_SUPPRESSED"],["complained","SPAM_COMPLAINT"]];
+  for (const [state,errorCode] of faultCases) {
+    await pool.query(`INSERT INTO email_deliveries(notification_id,address_snapshot,provider,provider_message_id,attempt,state,error_code,updated_at)
+      SELECT $1,decode('00','hex'),$2,'local-fixture-provider-fault',5,$3,$4,updated_at FROM email_deliveries WHERE notification_id=$1 AND attempt=3
+      ON CONFLICT(notification_id,attempt) DO UPDATE SET state=excluded.state,error_code=excluded.error_code`,[notification,email,state,errorCode]);
+    assert.deepEqual(stages(await proof()),["degraded","operational"],
+      "Current " + errorCode + " must override an unrelated delivery even at the same clock timestamp");
+  }
+  await pool.query("UPDATE email_deliveries SET updated_at=now()-interval '2 days' WHERE notification_id=$1 AND attempt=5",[notification]);
+  assert.deepEqual(stages(await proof()),["operational","operational"],"An older refusal does not hide proven current recovery");
   await pool.query("UPDATE integration_providers SET updated_at=now()-interval '10 minutes' WHERE provider_key=ANY($1::text[])", [[email,ocr]]);
   await pool.query("UPDATE email_deliveries SET updated_at=now()-interval '200 seconds' WHERE notification_id=$1 AND attempt=3",[notification]);
   await pool.query("UPDATE ocr_jobs SET started_at=now()-interval '210 seconds',completed_at=now()-interval '200 seconds' WHERE file_sha256=repeat('c',64)");
@@ -797,4 +807,27 @@ test("OPS-03: checkout and tracking configuration cannot turn green without curr
   const matching=await probe();
   assert.deepEqual(state(matching),["operational","operational"]);
   assert(matching.every((s:{freshness_ttl_seconds:number})=>s.freshness_ttl_seconds<300));
+  const bill = randomUUID(), pending = randomUUID(), ticket = randomUUID();
+  await pool.query(`INSERT INTO billing_statements(id,statement_no,org_id,currency,legal_entity_id,merchant_instance_id,total_cents,state,expires_at)
+      VALUES ($1,'ST-W75-LOCAL',$2,'USD',$3,$4,500,'open',now()+interval '1 day')`, [bill,org.orgId,legal,merchant]);
+  await pool.query(`INSERT INTO billing_payment_intents(id,statement_id,org_id,provider,environment,merchant_instance_id,legal_entity_id,currency,amount_cents,state,idempotency_key,provider_ref)
+      VALUES ($1,$2,$3,'stripe','live',$4,$5,'USD',500,'processing','OPS-W75-SECONDARY','cs_live_local_monitor_secondary')`,
+    [pending,bill,org.orgId,merchant,legal]);
+  await pool.query(`INSERT INTO tickets(id,public_no,org_id,category,subject,details)
+      VALUES ($1,'PAY-W75-LOCAL',$2,'payment_refund','Await signed receipt',$3::jsonb)`,
+    [ticket,org.orgId,JSON.stringify({reason:'completed_pending_webhook',payment_intent_id:pending})]);
+  assert.deepEqual(state(await probe()),["degraded","operational"],"An open live pending-confirmation case overrides previously proven health");
+  await pool.query("UPDATE tickets SET state='resolved' WHERE id=$1",[ticket]);
+  assert.deepEqual(state(await probe()),["operational","operational"],"Resolved tickets no longer suppress an unrelated fresh receipt");
+  const rejectedEvent = "evt_local_only_rejected_w75";
+  await pool.query(`INSERT INTO payment_events(id,provider,event_id,type,payload,received_at,processed_at,merchant_instance_id,environment,external_account_id,encrypted_raw_payload)
+      VALUES ($1,'stripe',$2,'checkout.session.completed','{}',now(),now(),$3,'live','acct_localproof',decode('00','hex'))`, [randomUUID(),rejectedEvent,merchant]);
+  await pool.query(`INSERT INTO audit_events(actor_type,action,entity_type,entity_id,after)
+      VALUES ('system','payment_amount_mismatch','payments',$1,jsonb_build_object('event_id',$2::text))`,[paid,rejectedEvent]);
+  await pool.query(`INSERT INTO tracking_inbox(id,subscription_id,payload_sha256,received_at,encrypted_payload,verified_at,processed_at,error_code)
+      VALUES ($1,$2,repeat('c',64),now(),decode('00','hex'),now(),now(),'INVALID_PAYLOAD')`,[randomUUID(),sub]);
+  assert.deepEqual(state(await probe()),["degraded","degraded"],"New rejected provider events override older accepted events");
+  await pool.query("UPDATE tracking_records SET sync_state='stopped' WHERE id=$1",[tracker]);
+  await pool.query("INSERT INTO tracking_alerts(tracker_id,kind,episode,state) VALUES ($1,'subscription_aborted',1,'open')",[tracker]);
+  assert.deepEqual(state(await probe()),["degraded","degraded"],"An aborted tracker cannot remain operational behind an active subscription flag");
 });

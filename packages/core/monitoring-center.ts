@@ -297,55 +297,73 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
   if (domainKey === "payments") {
     const res = await db.query<{
       live_primary: number; proof_ttl: number; failed_payments: number;
-      pay_outbox_dead: number; pay_unknown: number; unresolved_secondary: number;
+      pay_outbox_dead: number; pay_unknown: number; unresolved_secondary: number; recent_rejected: boolean;
     }>(
       `WITH active_primary AS (
          SELECT m.* FROM merchant_instances m WHERE m.status='accepting_new'
            AND m.provider='stripe' AND m.environment='live' AND m.is_primary_for_new_orders
-       ), live_receipt AS (
-         SELECT max(e.processed_at) AS observed_at
+       ), current_live_events AS (
+         SELECT e.*,m.id AS primary_id
          FROM payment_events e JOIN active_primary m ON m.id=e.merchant_instance_id
          WHERE e.provider='stripe' AND e.environment='live'
            AND e.external_account_id=m.external_account_id AND e.encrypted_raw_payload IS NOT NULL
            AND NOT e.matched_via_grace_secret AND e.received_at>=m.updated_at
            AND e.processed_at BETWEEN now()-make_interval(secs => $1) AND now()
-           AND e.type IN ('checkout.session.completed','checkout.session.async_payment_succeeded')
+       ), rejected_receipts AS (
+         SELECT e.event_id,e.processed_at FROM current_live_events e
+         WHERE EXISTS (SELECT 1 FROM audit_events a WHERE a.entity_type='payments'
+           AND a.action IN ('payment_amount_mismatch','webhook_merchant_mismatch') AND a.after->>'event_id'=e.event_id)
+       ), live_receipt AS (
+         SELECT max(e.processed_at) AS observed_at FROM current_live_events e
+         WHERE e.type IN ('checkout.session.completed','checkout.session.async_payment_succeeded')
            AND e.payload #>> '{data,object,payment_status}'='paid'
-           AND NOT EXISTS (SELECT 1 FROM audit_events a WHERE a.entity_type='payments'
-             AND a.action IN ('payment_amount_mismatch','webhook_merchant_mismatch') AND a.after->>'event_id'=e.event_id)
+           AND NOT EXISTS (SELECT 1 FROM rejected_receipts r WHERE r.event_id=e.event_id)
            AND (
              EXISTS (SELECT 1 FROM payments p JOIN charge_items c ON c.id=p.charge_item_id
                LEFT JOIN inspection_quotes q ON q.id=c.inspection_quote_id
                LEFT JOIN orders o ON o.id=q.order_id
-               WHERE p.provider='stripe' AND p.merchant_instance_id=m.id
+               WHERE p.provider='stripe' AND p.merchant_instance_id=e.primary_id
                  AND p.provider_ref=e.payload #>> '{data,object,id}'
                  AND p.id::text=e.payload #>> '{data,object,metadata,payment_id}'
                  AND p.funds_received_at IS NOT NULL AND NOT coalesce(o.is_test,false)
                  AND p.state IN ('succeeded','partially_refunded','refunded'))
              OR EXISTS (SELECT 1 FROM billing_payment_intents b WHERE b.provider='stripe' AND b.environment='live'
-               AND b.merchant_instance_id=m.id AND b.provider_ref=e.payload #>> '{data,object,id}'
+               AND b.merchant_instance_id=e.primary_id AND b.provider_ref=e.payload #>> '{data,object,id}'
                AND b.id::text=e.payload #>> '{data,object,metadata,billing_intent_id}'
                AND b.confirmed_by_server AND b.state IN ('succeeded','partially_refunded','refunded'))
            )
        )
        SELECT
          (SELECT count(*)::int FROM active_primary) AS live_primary,
+         EXISTS (SELECT 1 FROM rejected_receipts r CROSS JOIN live_receipt p
+           WHERE p.observed_at IS NULL OR r.processed_at>=p.observed_at) AS recent_rejected,
          (SELECT GREATEST(0,floor(EXTRACT(EPOCH FROM (observed_at + make_interval(secs => $1) - clock_timestamp())))::int - 1)
              FROM live_receipt) AS proof_ttl,
          (SELECT count(*)::int FROM payments WHERE state='failed') AS failed_payments,
          (SELECT count(*)::int FROM outbox_events WHERE pool='payment_settlement' AND processed_at IS NULL AND cancelled_at IS NULL AND attempts>=8) AS pay_outbox_dead,
          (SELECT count(*)::int FROM outbox_events WHERE pool='payment_settlement' AND processed_at IS NULL AND cancelled_at IS NULL AND outcome_state='unknown_outcome') AS pay_unknown,
-         (SELECT count(*)::int FROM billing_payment_intents WHERE environment='live' AND reconciliation_reason IS NOT NULL
-            AND NOT confirmed_by_server AND provider_data->>'checkout_unpaid_event_id' IS NULL) AS unresolved_secondary`, [ttl],
+         (SELECT count(*)::int FROM billing_payment_intents b
+          JOIN merchant_instances bm ON bm.id=b.merchant_instance_id AND bm.provider='stripe' AND bm.environment='live'
+          WHERE b.provider='stripe' AND b.environment='live' AND NOT b.confirmed_by_server
+            AND NOT (b.provider_data ? 'checkout_unpaid_event_id')
+            AND NOT (b.provider_data @> '{"demo":true}'::jsonb)
+            AND (EXISTS (SELECT 1 FROM tickets t WHERE t.org_id=b.org_id AND t.category='payment_refund'
+              AND t.details->>'payment_intent_id'=b.id::text
+              AND t.details->>'reason' IN ('checkout_creation_unknown','completed_pending_webhook')
+              AND t.state NOT IN ('resolved','closed'))
+              OR (b.provider_ref IS NULL AND b.provider_data ? 'checkout_submitted_at'
+                AND NOT CASE WHEN jsonb_typeof(b.provider_data->'checkout_lease_until')='number'
+                    THEN (b.provider_data->>'checkout_lease_until')::numeric > extract(epoch FROM clock_timestamp())*1000
+                    ELSE false END))) AS unresolved_secondary`, [ttl],
     );
     const r = res.rows[0];
     const latency = Math.max(1, Date.now() - t0);
-    const degraded = Boolean(r.pay_outbox_dead || r.pay_unknown || r.unresolved_secondary);
+    const degraded = Boolean(r.pay_outbox_dead || r.pay_unknown || r.unresolved_secondary || r.recent_rejected);
     if (degraded) {
       return {
         domain_key: domainKey, probe_kind: "passive_metrics", status: "degraded", latency_ms: latency,
-        summary_en: `Payments require attention: ${r.pay_outbox_dead} dead jobs, ${r.pay_unknown} unknown jobs and ${r.unresolved_secondary} secondary intents awaiting reconciliation.`,
-        summary_zh: `支付需要核对：死信 ${r.pay_outbox_dead}，未知作业 ${r.pay_unknown}，待核二次账单 ${r.unresolved_secondary}。`,
+        summary_en: `Payments require attention: ${r.pay_outbox_dead} dead jobs, ${r.pay_unknown} unknown jobs and ${r.unresolved_secondary} secondary intents awaiting reconciliation; recent payment callback rejection: ${r.recent_rejected ? "yes" : "no"}.`,
+        summary_zh: `支付需要核对：死信 ${r.pay_outbox_dead}，未知作业 ${r.pay_unknown}，待核二次账单 ${r.unresolved_secondary}，近期回执拒收：${r.recent_rejected ? "是" : "否"}。`,
         error_code: "PAYMENT_OUTBOX_DEGRADED", alert_code: "PAYMENT_SETTLEMENT_FAULT", alert_severity: "critical",
         runbook_hint: "Verify original merchant and actual receipt before any manual recovery.", metrics: r,
       };
@@ -374,7 +392,7 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
     const res = await db.query<{
       enabled_providers: number;
       proven_providers: number; proven_ttl: number; unhealthy_providers: number;
-      failed_24h: number;
+      failed_24h: number; current_faults: number;
       submitted_24h: number;
       delivered_24h: number;
       dead_notify_outbox: number;
@@ -383,7 +401,9 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
          SELECT * FROM integration_providers WHERE domain = 'email' AND enabled
            AND lifecycle_state IN ('configured', 'verified', 'enabled')
        ), live_delivery AS (
-         SELECT e.provider,e.state,e.provider_message_id,e.updated_at
+         SELECT e.provider,e.state,e.provider_message_id,e.updated_at,
+           (e.state IN ('failed','unknown','bounced','complained') OR
+            (e.state='deferred' AND nullif(e.error_code,'') IS NOT NULL)) AS delivery_fault
          FROM email_deliveries e JOIN notifications n ON n.id=e.notification_id
          JOIN enabled p ON p.provider_key=e.provider AND p.environment='live' AND n.created_at>=p.updated_at
          LEFT JOIN orders o ON o.id=n.order_id
@@ -397,7 +417,7 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
          WHERE e.state='delivered' AND nullif(e.provider_message_id,'') IS NOT NULL
            AND e.updated_at >= now() - make_interval(secs => $1)
            AND NOT EXISTS (SELECT 1 FROM live_delivery newer WHERE newer.provider=e.provider
-               AND newer.state IN ('failed','unknown') AND newer.updated_at > e.updated_at)
+               AND newer.delivery_fault AND newer.updated_at >= e.updated_at)
          GROUP BY e.provider
        )
        SELECT
@@ -407,21 +427,24 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
             FROM proof) AS proven_ttl,
          (SELECT count(*)::int FROM integration_providers p WHERE p.domain='email' AND p.enabled
           AND (p.lifecycle_state='degraded' OR p.health_status IN ('error','degraded','blocked'))) AS unhealthy_providers,
-         (SELECT count(*)::int FROM live_delivery WHERE state IN ('failed','unknown') AND updated_at >= now() - interval '24 hours') AS failed_24h,
+         (SELECT count(*)::int FROM live_delivery WHERE delivery_fault AND updated_at >= now() - interval '24 hours') AS failed_24h,
+         (SELECT count(DISTINCT f.provider)::int FROM live_delivery f WHERE f.delivery_fault
+            AND f.updated_at >= now() - make_interval(secs => $1)
+            AND NOT EXISTS (SELECT 1 FROM proof pr WHERE pr.provider=f.provider AND pr.proven_at>f.updated_at)) AS current_faults,
          (SELECT count(*)::int FROM live_delivery WHERE state='submitted' AND updated_at >= now() - interval '24 hours') AS submitted_24h,
          (SELECT count(*)::int FROM live_delivery WHERE state='delivered' AND updated_at >= now() - interval '24 hours') AS delivered_24h,
          (SELECT count(*)::int FROM outbox_events WHERE pool='delivery_notification' AND processed_at IS NULL AND cancelled_at IS NULL AND attempts >= 8) AS dead_notify_outbox`, [ttl],
     );
     const r = res.rows[0];
     const latency = Math.max(1, Date.now() - t0);
-    if (r.unhealthy_providers > 0 || r.dead_notify_outbox > 0 || r.failed_24h >= 5) {
+    if (r.unhealthy_providers > 0 || r.dead_notify_outbox > 0 || r.failed_24h >= 5 || r.current_faults > 0) {
       return {
         domain_key: domainKey,
         probe_kind: "passive_metrics",
         status: "degraded",
         latency_ms: latency,
-        summary_en: `Email delivery faults (failed_24h=${r.failed_24h}, dead_outbox=${r.dead_notify_outbox}, unhealthy_providers=${r.unhealthy_providers}).`,
-        summary_zh: `邮件投递异常（24h 失败/未知=${r.failed_24h}，死信=${r.dead_notify_outbox}，异常通道=${r.unhealthy_providers}）。`,
+        summary_en: `Email delivery faults (current_fault_providers=${r.current_faults}, failed_24h=${r.failed_24h}, dead_outbox=${r.dead_notify_outbox}, unhealthy_providers=${r.unhealthy_providers}).`,
+        summary_zh: `邮件投递异常（当前投递异常通道=${r.current_faults}，24h 失败/拒收/未知=${r.failed_24h}，死信=${r.dead_notify_outbox}，异常通道=${r.unhealthy_providers}）。`,
         error_code: "EMAIL_DELIVERY_FAULT",
         alert_code: "EMAIL_DELIVERY_FAULT",
         alert_severity: "warning",
@@ -664,33 +687,42 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
 
 
   if (domainKey === "logistics_tracking") {
-    const res = await db.query<{ active_subs: number; failed_subs: number; open_alerts: number; proof_ttl: number }>(
-      `WITH valid_push AS (
-         SELECT max(i.processed_at) AS observed_at
-         FROM tracking_inbox i JOIN tracking_subscriptions s ON s.id=i.subscription_id AND s.provider='kuaidi100' AND s.status='active'
-         JOIN tracking_records t ON t.id=s.tracker_id AND t.closed_at IS NULL
-         WHERE i.error_code IS NULL AND i.verified_at IS NOT NULL AND i.encrypted_payload IS NOT NULL
+    const res = await db.query<{ active_subs: number; failed_subs: number; open_alerts: number; invalid_pushes: number; proof_ttl: number }>(
+      `WITH callbacks AS (
+         SELECT i.*,t.id AS tracker_id FROM tracking_inbox i
+         JOIN tracking_subscriptions s ON s.id=i.subscription_id AND s.provider='kuaidi100' AND s.status='active'
+         JOIN tracking_records t ON t.id=s.tracker_id AND t.closed_at IS NULL AND t.sync_state<>'stopped'
+         WHERE i.verified_at IS NOT NULL AND i.encrypted_payload IS NOT NULL
            AND i.processed_at BETWEEN now()-make_interval(secs => $1) AND now()
            AND EXISTS (SELECT 1 FROM integration_providers p WHERE p.domain='logistics' AND p.provider_key='kuaidi100'
              AND p.enabled AND p.environment='live' AND p.updated_at<=i.received_at)
-           AND EXISTS (SELECT 1 FROM tracking_snapshots snap WHERE snap.tracker_id=t.id AND snap.source='kuaidi100_push'
+       ), usable_callbacks AS (
+         SELECT i.* FROM callbacks i WHERE i.error_code IS NULL
+           AND EXISTS (SELECT 1 FROM tracking_snapshots snap WHERE snap.tracker_id=i.tracker_id AND snap.source='kuaidi100_push'
              AND snap.fetched_at BETWEEN i.received_at AND i.processed_at)
-       )
+       ), valid_push AS (SELECT max(processed_at) AS observed_at FROM usable_callbacks)
        SELECT
          (SELECT count(*)::int FROM tracking_subscriptions s JOIN tracking_records t ON t.id=s.tracker_id
               WHERE t.closed_at IS NULL AND s.status='active' AND s.provider='kuaidi100') AS active_subs,
-         (SELECT count(*)::int FROM tracking_subscriptions s JOIN tracking_records t ON t.id=s.tracker_id
-              WHERE t.closed_at IS NULL AND s.status='failed' AND s.provider='kuaidi100') AS failed_subs,
-         (SELECT count(*)::int FROM tracking_alerts WHERE state <> 'resolved') AS open_alerts,
+         (SELECT count(DISTINCT t.id)::int FROM tracking_subscriptions s JOIN tracking_records t ON t.id=s.tracker_id
+              WHERE t.closed_at IS NULL AND s.provider='kuaidi100'
+                AND ((s.status IN ('failed','unknown') AND NOT EXISTS (SELECT 1 FROM tracking_subscriptions r
+                      WHERE r.tracker_id=t.id AND r.provider=s.provider AND r.status='active'))
+                     OR t.sync_state='stopped')) AS failed_subs,
+         (SELECT count(*)::int FROM tracking_alerts a JOIN tracking_records t ON t.id=a.tracker_id
+             WHERE a.state <> 'resolved' AND a.kind='subscription_aborted' AND t.closed_at IS NULL) AS open_alerts,
+         (SELECT count(DISTINCT i.subscription_id)::int FROM callbacks i WHERE i.error_code IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM usable_callbacks u WHERE u.subscription_id=i.subscription_id
+              AND u.processed_at>i.processed_at)) AS invalid_pushes,
          (SELECT GREATEST(0,floor(EXTRACT(EPOCH FROM (observed_at + make_interval(secs => $1) - clock_timestamp())))::int - 1)
             FROM valid_push) AS proof_ttl`, [ttl],
     );
     const r = res.rows[0];
     const latency = Math.max(1, Date.now() - t0);
-    if (r.failed_subs > 0) return {
+    if (r.failed_subs > 0 || r.open_alerts > 0 || r.invalid_pushes > 0) return {
       domain_key:domainKey, probe_kind:"passive_metrics", status:"degraded", latency_ms:latency,
-      summary_en:`Tracking faults on ${r.failed_subs} currently open subscriptions.`,
-      summary_zh:`当前未关闭运单中有 ${r.failed_subs} 项物流订阅失败。`,
+      summary_en:`Tracking requires attention: ${r.failed_subs} open tracker faults, ${r.open_alerts} abort alerts, ${r.invalid_pushes} recent invalid pushes.`,
+      summary_zh:`当前物流需核对：未关闭运单的订阅故障 ${r.failed_subs}，中止告警 ${r.open_alerts}，近期无效推送 ${r.invalid_pushes}。`,
       error_code:"TRACKING_SUB_FAILED", alert_code:"TRACKING_SUB_FAILED", alert_severity:"warning",
       runbook_hint:"Review only current carrier subscriptions and their verified events.", metrics:r,
     };
