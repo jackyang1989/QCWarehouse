@@ -1958,6 +1958,7 @@ export async function handoverCartonByScanWithReceipt(
   guard(actor.kind==="staff","FORBIDDEN","Staff session required.",403);
   const result=await transaction(async (db):Promise<HandoverOutcome>=>{
     const {scope,key,sessionHash}=receipt;
+    await requireStaffPermission(db,actor,"logistics.handover");
     await lock(db,scope+":"+key);
     const initial=await one<{org_id:string}>(db,"SELECT org_id FROM outbound_pick_pack_jobs WHERE id=$1",[jobId]);
     await lock(db,"org:"+initial.org_id);
