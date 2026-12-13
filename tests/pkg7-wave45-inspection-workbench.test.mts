@@ -1027,6 +1027,10 @@ test("T45-4: WK-02 exception reporting, foreign media guard, completeness/submit
     FROM inspection_tasks WHERE id=$1`,[fix.taskMId]).then(({rows})=>rows[0]);
   const before=await taskState();
   assert.equal(before.state,"IN_PROGRESS");
+  const detailPath=`/staff/inspection-tasks/${fix.taskMId}`;
+  const held=await inspectorAClient.fetch(detailPath);
+  assert.equal(held.body.receiving_review_pending,true);
+  assert.equal(held.body.can_resume,false);
   const submitPath=`/staff/inspection-tasks/${fix.taskMId}/submit`;
   const submitBody={revision:latestTask.body.revision};
   const submissionKey=randomUUID();
@@ -1036,6 +1040,9 @@ test("T45-4: WK-02 exception reporting, foreign media guard, completeness/submit
   await reviewerClient.fetch(`/staff/receiving/exceptions/${intake.body.id}/resolve`,{
     note:"The matching removable liner was located, checked against the sample, and returned to it.",
   });
+  const reopened=await inspectorAClient.fetch(detailPath);
+  assert.equal(reopened.body.receiving_review_pending,false);
+  assert.equal(reopened.body.can_resume,true);
   const submitted=await inspectorAClient.fetch(submitPath,submitBody,"POST",200,submissionKey);
   assert.equal((await taskState()).submits,1);
   assert.equal(submitted.body.state, "SUBMITTED");

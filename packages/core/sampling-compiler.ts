@@ -7,7 +7,7 @@ import { hasDeclaredVariant, matchesDeclaredVariant, type VariantAllocations } f
 import { assertBenchmarkCallableForMatching, type GoldenBenchmarkContract } from "./golden-sample-contract";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { applyPaidScope, preflightArchivedVideo, queuePaidScopeGaps } from "./paid-scope-recovery";
-import { inspectionTaskWarehouse, inspectionWarehouseAllowed, inspectionWarehouseJoin, queueAction, queueOrderSql, queueStateSql } from "./inspection-queue";
+import { inspectionTaskWarehouse, inspectionWarehouseAllowed, inspectionWarehouseJoin, projectReceivingInspectionHolds, queueAction, queueOrderSql, queueStateSql } from "./inspection-queue";
 import { businessDeadline, parseDateList, recordSampledOrderReceipt } from "./orders";
 import { resolveFrozenLineSlaDays, type FrozenSlaLine } from "./frozen-batch-sla";
 import { readInspectionBatchDelivery } from "./inspection-batch-agreement";
@@ -3014,6 +3014,7 @@ export async function listStaffQueue(db: DB, actor: Actor, rawQuery: unknown) {
   ).rows;
 
   await projectInstructionHolds(db,tasks);
+  await projectReceivingInspectionHolds(db,tasks);
   const paidGaps = await queuePaidScopeGaps(db,tasks);
   return { batches, tasks:tasks.map(task=>({...task,...queueAction(task,actor,paidGaps.get(task.order_line_id))})) };
 }

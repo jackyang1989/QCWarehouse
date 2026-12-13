@@ -18,7 +18,7 @@ import { itemInspectionStageSql } from "./inspection-stage";
 import { resolveScopedWarehouses } from "./label-templates";
 import { queuePaidScopeGaps } from "./paid-scope-recovery";
 import { activeReinspectionSql } from "./report-reinspection";
-import { inspectionWarehouseAllowed, inspectionWarehouseJoin, queueAction, queueOrderSql, queueStateSql } from "./inspection-queue";
+import { inspectionWarehouseAllowed, inspectionWarehouseJoin, projectReceivingInspectionHolds, queueAction, queueOrderSql, queueStateSql } from "./inspection-queue";
 import { orderOperationNotes } from "./order-operation-notes";
 import { effectiveLaunchMode } from "./operations";
 import { getSiteMaintenanceNotice } from "./global-config-inventory";
@@ -1197,6 +1197,7 @@ export async function warehouseDesk(db:DB,actor:Actor) {
           or (t.carton_package_id is not null and o.state in ('awaiting_samples','samples_ready')))))
     order by ${queueOrderSql}`,[warehouseScope])).rows:[];
   await projectInstructionHolds(db,tasks);
+  await projectReceivingInspectionHolds(db,tasks);
   const paidGaps=await queuePaidScopeGaps(db,tasks);
   for(const task of tasks) Object.assign(task,queueAction(task,actor,paidGaps.get(task.order_line_id)));
   Object.assign(metrics,{

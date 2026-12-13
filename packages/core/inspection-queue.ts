@@ -3,6 +3,7 @@ import type { DB } from "../db";
 import { activeReinspectionSql } from "./report-reinspection";
 import { guard, one, type Actor } from "./common";
 import { resolveScopedWarehouses } from "./label-templates";
+import { receivingReviewItemIds } from "./intake";
 
 // One authority for the queue, scanner, same-order navigation and the locked
 // write path. An order-level commitment is a last resort for legacy work, not
@@ -140,6 +141,31 @@ export function blocksPaidWork(compiled:string[]|null|undefined,gaps:string[]=[]
     compiled?.includes(code) || (code==="M10" && compiled?.length===0));
 }
 
+export async function inspectionPhysicalItemScope(db:DB,taskIds:string[]) {
+  if(!taskIds.length)return [];
+  return (await db.query<{task_id:string;item_id:string}>(`
+    select t.id task_id,physical.item_id
+    from inspection_tasks t
+    cross join lateral (
+      select a.item_id from order_line_item_links a where t.group_id is null and a.id=t.assignment_id
+      union
+      select a.item_id from group_members m join order_line_item_links a on a.id=m.assignment_id where m.group_id=t.group_id
+      union
+      select basis.item_id from inspection_groups g join reference_samples basis on basis.id=g.reference_id
+        where g.id=t.group_id
+    ) physical where t.id=any($1::uuid[])`,[taskIds])).rows;
+}
+
+// The queue uses the same physical scope and receiving case lookup as the
+// locked command, without exposing another case, item or customer's evidence.
+export async function projectReceivingInspectionHolds(db:DB,tasks:Record<string,any>[]) {
+  const active=tasks.filter(task=>task.state==="READY"||task.state==="IN_PROGRESS");
+  const members=await inspectionPhysicalItemScope(db,active.map(task=>task.id));
+  const heldItems=await receivingReviewItemIds(db,[...new Set(members.map(x=>x.item_id))]);
+  const heldTasks=new Set(members.filter(x=>heldItems.has(x.item_id)).map(x=>x.task_id));
+  for(const task of active)task.receiving_review_pending=heldTasks.has(task.id);
+}
+
 export function queueAction(task:Record<string,any>,actor:Actor,gaps:string[]=task.line_attributes?.paid_scope_blocked??[]) {
   // Queue rows use the server's line-level gaps; task detail is hydrated
   // individually. Missing evidence takes priority over compilation on both.
@@ -150,7 +176,7 @@ export function queueAction(task:Record<string,any>,actor:Actor,gaps:string[]=ta
   const paused=Boolean(task.paused_at||["paused","handover_pending","cancelled","completed"].includes(task.dispatch_status));
   const available=task.reinspection?Boolean(task.reinspection.active):["queued","inspecting"].includes(task.order_state)||
     Boolean(task.carton_package_id&&["awaiting_samples","samples_ready"].includes(task.order_state));
-  const blocked=Boolean(paidScopeBlocked||paused||task.order_blocks?.length||task.instruction_application_pending||!available);
+  const blocked=Boolean(paidScopeBlocked||paused||task.receiving_review_pending||task.order_blocks?.length||task.instruction_application_pending||!available);
   // Do not show the operator a claim button for their own approval/request.
   // Never return the internal identity comparison to any client.
   const requester=task.reinspection?._requesters?.includes(actor.id)===true;

@@ -1678,6 +1678,16 @@ test("T43-6: Audit P1/P2 regression locks (compiled cancel cleanup, pre-unpack W
     SELECT t.id,t.revision FROM inspection_tasks t JOIN order_line_item_links link ON link.id=t.assignment_id
     WHERE t.sampling_plan_version_id=$1 AND link.item_id=$2 AND t.state='READY'`,[p1.body.plan.id,items[0]!.id]);
   assert(pending,"The affected item must have a real queued inspection before the new exception");
+  const queue=(await inspectorA.fetch(`/staff/queue?warehouse_id=${whAId}&limit=200`)).body.tasks;
+  const heldTask=queue.find((task:{id:string})=>task.id===pending.id);
+  assert.equal(heldTask?.receiving_review_pending,true);
+  assert.equal(heldTask?.can_claim,false);
+  const otherTask=queue.find((task:{id:string;order_line_id:string})=>task.id!==pending.id && task.order_line_id===lineId);
+  assert.equal(otherTask?.receiving_review_pending,false);
+  assert.equal(otherTask?.can_claim,true);
+  const heldDetail=await inspectorA.fetch(`/staff/inspection-tasks/${pending.id}`);
+  assert.equal(heldDetail.body.receiving_review_pending,true);
+  assert.equal(heldDetail.body.can_claim,false);
   const blockedStart=await inspectorA.fetch(`/staff/inspection-tasks/${pending.id}/start`,
     {revision:pending.revision},"POST",409);
   assert.equal(blockedStart.body.error.code,"RECEIVING_EXCEPTION_REVIEW_REQUIRED");

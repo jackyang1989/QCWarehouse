@@ -233,7 +233,9 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
       t.batch_code,t.package_code,t.service,t.title?.["zh-CN"],t.title?.en,t.category_labels?.["zh-CN"],t.category_labels?.en,...(t.compiled_modules??[])].some(v=>String(v??"").toLowerCase().includes(qLower));
   });
   const groups=Object.values(filteredTasks.reduce((g:Record<string,Row[]>,t:Row)=>{(g[t.order_id]??=[]).push(t);return g;},{})) as Row[][];
-  const taskStateLabel=(task:Row)=>task.state==="READY" && task.paid_scope_blocked
+  const taskStateLabel=(task:Row)=>task.receiving_review_pending
+    ? copy("Awaiting receiving review","待收货复核")
+    : task.state==="READY" && task.paid_scope_blocked
     ? task.paid_video_compilation_pending===true ? copy("Awaiting compilation","待编译") : copy("Scope on hold","待补证")
     : label(task.state);
   const taskAction=(task:Row)=>{
