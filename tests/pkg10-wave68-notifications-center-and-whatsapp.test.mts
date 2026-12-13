@@ -904,3 +904,93 @@ test("T68-7 PAGE-M44: real role and MFA checks, redacted local receipts, rotatio
   assert.equal((await transaction(db=>evaluateWhatsAppSendEligibility(db,custA.userId,{allowFreeText:true}))).reason_code,"WHATSAPP_CHANNEL_DISABLED");
   assert((await snapshot()).receipts.some((r:any)=>r.state==="read"));
 });
+
+test("T68-8 PAGE-M27: replace one active rule atomically, preserve historical approvals and event versions", async () => {
+  const { publishNotificationAutomationRule } = await import("../packages/core/notifications-center");
+  const { emitCommunicationEvent } = await import("../packages/core/communications");
+  const path = "/staff/admin/notifications/rules";
+  const rule = { rule_code: "RULE.W68.REPLACEMENT", event_type: "fixture.rule_replacement",
+    audience_resolver: "order_owner_customer", channels: ["in_app"], template_code: "order.inspection_started" };
+  const draft = async (input: Record<string, unknown>) => (await superAdmin1.client.fetch(path, input, "POST", 201)).body;
+  const publish = (id: string) => `${path}/${id}/publish`;
+  const active = async () => (await pool.query(`SELECT id, version, approved_by, to_jsonb(published_at) AS published_at
+    FROM notification_automation_rules WHERE rule_code=$1 AND status='published'`, [rule.rule_code])).rows;
+  const emit = async () => {
+    const event = await transaction(db => emitCommunicationEvent(db, {
+      eventType: rule.event_type, entityType: "fixture", entityId: randomUUID(), isTest: true, dedupeKey: randomUUID(),
+      recipients: [{ kind: "customer", userId: custA.userId, orgId: custA.orgId }],
+    }));
+    assert(event.created);
+    return event.notification_id;
+  };
+  const snapshot = async (id: string | null) => (await pool.query(
+    "SELECT metadata,title_snapshot,body_snapshot FROM notification_masters WHERE id=$1 AND is_test", [id])).rows[0];
+
+  const first = await draft(rule);
+  await superAdmin2.client.fetch(publish(first.id), {});
+  const old = await active();
+  assert.equal(old.length, 1);
+  assert.equal(old[0].approved_by, superAdmin2.userId);
+  assert(old[0].published_at);
+  const oldEvent = await emit();
+  const original = await snapshot(oldEvent);
+  assert.equal(original.metadata.automation_rule_id, first.id);
+  assert.equal(original.metadata.automation_rule_version, first.version);
+
+  const drafts = await Promise.all([draft({ ...rule, delay_minutes: 10 }), draft({ ...rule, delay_minutes: 20 })]);
+  const [stale, next] = drafts.sort((a, b) => a.version - b.version);
+  assert.deepEqual([stale.version, next.version], [2, 3]);
+  const noMfa = await createStaff(["super_admin"], "no-mfa-rule", false);
+  for (const [client, reason] of [[superAdmin1.client, "SELF_REVIEW_FORBIDDEN"], [supportStaff.client, "FORBIDDEN"],
+    [noMfa.client, "STAFF_REAUTH_REQUIRED"]] as const) {
+    assert.equal((await client.fetch(publish(next.id), {}, "POST", 403)).body.error.code, reason);
+  }
+  // Even an error after the replacement statements must roll back both rows and both audit writes.
+  await assert.rejects(transaction(async db => {
+    const staged = await publishNotificationAutomationRule(db,
+      { id: superAdmin2.userId, kind: "staff", roles: ["super_admin"], org: null }, next.id,
+      sha256(superAdmin2.client.jar.get("session")!));
+    assert.equal(staged.status, "published");
+    throw new Error("fixture rollback after approval");
+  }), /fixture rollback after approval/);
+  assert.deepEqual(await active(), old);
+  assert.equal((await snapshot(await emit())).metadata.automation_rule_id, first.id);
+  const retirements = async () => (await pool.query(`SELECT actor_id,before,after FROM audit_events
+    WHERE action='retire_notification_rule' AND entity_type='notification_automation_rules' AND entity_id=$1`, [first.id])).rows;
+  assert.deepEqual(await retirements(), []);
+
+  const key = randomUUID();
+  const approvals = await Promise.all([1, 2].map(() => superAdmin2.client.fetch(publish(next.id), {}, "POST", 200, key)));
+  for (const { body } of approvals) assert.equal(body.id, next.id);
+  assert.equal((await superAdmin2.client.fetch(publish(stale.id), {}, "POST", 409)).body.error.code, "VERSION_CONFLICT");
+  assert.deepEqual((await active()).map(r => r.id), [next.id]);
+  const history = (await pool.query(`SELECT status,published_at,approved_by FROM notification_automation_rules
+    WHERE rule_code=$1 ORDER BY version`, [rule.rule_code])).rows;
+  assert.deepEqual(history.map(r => r.status), ["retired", "draft", "published"]);
+  assert.equal(history[0].published_at, null);
+  assert.equal(history[0].approved_by, superAdmin2.userId);
+  const audit = await retirements();
+  assert.equal(audit.length, 1);
+  assert.equal(audit[0].actor_id, superAdmin2.userId);
+  assert.equal(audit[0].before.published_at, old[0].published_at);
+  assert.equal(audit[0].before.approved_by, superAdmin2.userId);
+  assert.equal(audit[0].before.created_by, superAdmin1.userId);
+  assert.equal(audit[0].before.version, first.version);
+  assert.equal(audit[0].after.replacement_id, next.id);
+  assert.deepEqual(await snapshot(oldEvent), original);
+  const current = await snapshot(await emit());
+  assert.equal(current.metadata.automation_rule_id, next.id);
+  assert.equal(current.metadata.automation_rule_version, next.version);
+
+  const mandatory = { rule_code: "RULE.ACCOUNT.REGISTERED", event_type: "account.registered", is_mandatory_transactional: true,
+    audience_resolver: "order_owner_customer", template_code: "account.registered", channels: ["in_app", "email"] };
+  for (const redirect of [{ event_type: "different.event" }, { audience_resolver: "active_super_admins" }]) {
+    const bad = await draft({ ...mandatory, ...redirect });
+    assert.equal((await superAdmin2.client.fetch(publish(bad.id), {}, "POST", 409)).body.error.code, "MANDATORY_NOTIFICATION_RULE");
+  }
+  const replacement = await draft(mandatory);
+  await superAdmin2.client.fetch(publish(replacement.id), {});
+  const currentRequired = (await pool.query(`SELECT id FROM notification_automation_rules
+    WHERE rule_code=$1 AND status='published' AND enabled AND is_mandatory_transactional`, [mandatory.rule_code])).rows;
+  assert.deepEqual(currentRequired, [{ id: replacement.id }]);
+});

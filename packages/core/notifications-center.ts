@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { DB } from "../db";
 import { requireStaffMfa } from "./auth";
-import { audit, code, guard, one, role, uuid, type Actor } from "./common";
+import { audit, code, guard, lock, one, role, uuid, type Actor } from "./common";
 import { emitCommunicationEvent, recomputeNotificationMasterStatus, SCOPED_SUPPORT_FILTER_SQL } from "./communications";
 import { retryEmailDelivery } from "./email";
 import { requireStaffPermission } from "./rbac-admin";
@@ -141,6 +141,7 @@ export async function listNotificationAutomationRules(db: Pick<DB, "query">, act
 export async function createNotificationAutomationRuleDraft(db: DB, actor: Actor, rawInput: unknown) {
   await requireStaffPermission(db, actor, "notifications.templates");
   const parsed = createAutomationRuleSchema.parse(rawInput ?? {});
+  await lock(db, `notification_rule:${parsed.rule_code}`);
   const priorMandatory = (
     await db.query<{ has_mandatory: boolean | null }>(
       `SELECT bool_or(is_mandatory_transactional) AS has_mandatory FROM notification_automation_rules WHERE rule_code = $1`,
@@ -222,14 +223,36 @@ export async function publishNotificationAutomationRule(
   const target = await one<{
     id: string;
     rule_code: string;
+    version: number;
+    event_type: string;
+    audience_resolver: string;
+    observed_active_id: string | null;
     status: string;
     created_by: string | null;
     is_mandatory_transactional: boolean;
     channels: string[];
     enabled: boolean;
-  }>(db, `SELECT id, rule_code, status, created_by, is_mandatory_transactional, channels, enabled FROM notification_automation_rules WHERE id = $1 FOR UPDATE`, [ruleId]);
+  }>(db, `SELECT r.id, r.rule_code, r.version, r.event_type, r.audience_resolver, r.status, r.created_by,
+                r.is_mandatory_transactional, r.channels, r.enabled,
+                (SELECT a.id FROM notification_automation_rules a
+                   WHERE a.rule_code=r.rule_code AND a.status='published') AS observed_active_id
+         FROM notification_automation_rules r WHERE r.id=$1 FOR UPDATE OF r`, [ruleId]);
   guard(target.status === "draft", "INVALID_STATE", "Only draft notification rules can be published.", 409);
   guard(target.created_by !== actor.id, "SELF_REVIEW_FORBIDDEN", "Rule creator cannot self-approve publishing.", 403);
+  await lock(db, `notification_rule:${target.rule_code}`);
+  // A concurrent approval must not silently replace a different active version.
+  // Keep the original publish timestamp in JSON to retain PostgreSQL microseconds.
+  const previous = (await db.query<{
+    id: string; version: number; event_type: string; audience_resolver: string;
+    is_mandatory_transactional: boolean; created_by: string | null; approved_by: string | null; published_at: string;
+  }>(`SELECT id, version, event_type, audience_resolver, is_mandatory_transactional, created_by,
+           approved_by, to_jsonb(published_at) AS published_at
+     FROM notification_automation_rules WHERE rule_code=$1 AND status='published' FOR UPDATE`, [target.rule_code])).rows[0];
+  guard((previous?.id ?? null) === target.observed_active_id && (!previous || target.version > previous.version),
+    "VERSION_CONFLICT", "The active notification rule changed. Review a newer draft.", 409);
+  guard(!previous?.is_mandatory_transactional ||
+    (previous.event_type === target.event_type && previous.audience_resolver === target.audience_resolver),
+    "MANDATORY_NOTIFICATION_RULE", "A required notification cannot be redirected to another event or audience.", 409);
   const priorMandatory = (
     await db.query<{ has_mandatory: boolean | null }>(
       `SELECT bool_or(is_mandatory_transactional) AS has_mandatory FROM notification_automation_rules WHERE rule_code = $1 AND id <> $2`,
@@ -243,22 +266,31 @@ export async function publishNotificationAutomationRule(
     409,
   );
 
-  await db.query(
-    `UPDATE notification_automation_rules
-     SET status = 'retired', updated_at = now()
-     WHERE rule_code = $1 AND status = 'published'`,
-    [target.rule_code],
-  );
+  if (previous) {
+    // 073 reserves published_at for the active row. Retain the original
+    // approval and timestamp in immutable audit history in this transaction.
+    const retirement = await db.query(
+      `WITH retired AS (
+         UPDATE notification_automation_rules SET status='retired', published_at=NULL, updated_at=now()
+         WHERE id=$1 AND status='published' RETURNING id
+       )
+       INSERT INTO audit_events(actor_type,actor_id,action,entity_type,entity_id,before,after)
+       SELECT 'staff',$2,'retire_notification_rule','notification_automation_rules',id,$3::jsonb,$4::jsonb FROM retired`,
+      [previous.id, actor.id, { rule_code: target.rule_code, status: "published", ...previous },
+        { status: "retired", replacement_id: target.id, replacement_version: target.version }],
+    );
+    guard(retirement.rowCount === 1, "VERSION_CONFLICT", "Notification rule retirement was not recorded.", 409);
+  }
   const published = await one(
     db,
     `UPDATE notification_automation_rules
      SET status = 'published', approved_by = $2, published_at = now(), updated_at = now()
-     WHERE id = $1
+     WHERE id = $1 AND status='draft'
      RETURNING *`,
     [ruleId, actor.id],
   );
-  await audit(db, actor, "publish_notification_rule", "notification_automation_rules", ruleId, {
-    rule_code: target.rule_code,
+  await audit(db, actor, "publish_notification_rule", "notification_automation_rules", target.id, {
+    rule_code: target.rule_code, version: target.version, replaced_id: previous?.id ?? null,
   });
   return published;
 }
