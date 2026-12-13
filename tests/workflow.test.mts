@@ -949,6 +949,32 @@ for link,bookmark in zip(destinations,r.outline):
   assert.deepEqual(history.snapshot,published.snapshot);
   await assertDelivery(2);
   await assertDelivery(1);
+  // Simulate a same-length storage fault in this disposable database.
+  // Preserve both approved records; a newer version cannot substitute for v1.
+  for (const [version,versionId] of [[1,report.id],[2,revisionId]] as const) {
+    const reviewed=reviewedBytes.get(version)!;
+    const stored=(await pool.query("select pdf_key,pdf_sha256 from report_versions where id=$1",[versionId])).rows[0];
+    assert.equal(stored.pdf_sha256,createHash("sha256").update(reviewed).digest("hex"));
+    const ticket=await c.fetch(path+"/report/versions/"+version+"/pdf");
+    const url=new URL(ticket.url,origin);
+    const download=url.pathname.slice("/api/v1".length)+url.search;
+    await other.fetch(download,undefined,"GET",404);
+    await c.fetch(path+"/report/versions/"+(3-version)+"/file"+url.search,undefined,"GET",403);
+    const altered=Buffer.from(reviewed);
+    altered[altered.length-1]^=1;
+    const replace=async (from:Buffer,to:Buffer)=>{
+      const result=await pool.query("update private_files set data=$2 where key=$1 and data=$3",[stored.pdf_key,to,from]);
+      assert.equal(result.rowCount,1);
+    };
+    await replace(reviewed,altered);
+    try {
+      const fault=await c.fetch(download,undefined,"GET",502);
+      assert.equal(fault.error.code,"ARTIFACT_INTEGRITY_MISMATCH");
+      assert(!JSON.stringify(fault).includes(stored.pdf_sha256) && !JSON.stringify(fault).includes(stored.pdf_key));
+      await assertDelivery(3-version);
+    } finally { await replace(altered,reviewed); }
+    assert((await c.fetch(download)).pdf.equals(reviewed));
+  }
   const sharesPath=path+"/report/versions/1/shares";
   const anonymous=new Client();
   const shareSetting=process.env.REPORT_SHARING_ENABLED;

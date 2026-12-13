@@ -1977,7 +1977,7 @@ async function reviewTarget(db:DB,actor:Actor,id:string,rev:number) {
 function legacySnapshotDigest(v:Record<string,any>) {
   return hash(JSON.stringify([v.report_id,v.version,v.amend_reason,v.snapshot]));
 }
-const LEGACY_REPORT_RENDERER = "pdf-lib-v4-reviewed";
+export const LEGACY_REPORT_RENDERER = "pdf-lib-v4-reviewed";
 type LegacyCandidate = {
   id:string; revision:number; pdf_sha256:string; snapshot_sha256:string;
   page_count:number; renderer_version:string; pdf_bytes:Buffer; evidence_manifest: Record<string,string>;
@@ -2808,7 +2808,7 @@ export async function publishReport(db:DB,id:string) {
 }
 export async function readReport(db:DB,actor:Actor,orderId:string,version?:number) {
   const org=organization(actor);
-  return one(db,`select v.id,v.version,v.state,v.snapshot,v.published_at,v.pdf_key,v.amend_reason,
+  return one(db,`select v.id,v.version,v.state,v.snapshot,v.published_at,v.pdf_key,v.pdf_sha256,v.amend_reason,
     (select jsonb_agg(jsonb_build_object('version',h.version,'state',h.state,'published_at',h.published_at,'amend_reason',h.amend_reason)
       order by h.version desc) from report_versions h where h.report_id=r.id and h.state in ('published','superseded')) versions
     from orders o join reports r on r.order_id=o.id join report_versions v on v.report_id=r.id

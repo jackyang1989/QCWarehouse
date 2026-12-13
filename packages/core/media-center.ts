@@ -1663,9 +1663,9 @@ export async function switchVerifiedLegacyMigrationPointers(
       ).rows[0];
       if (rv) {
         guard(
-          !rv.pdf_sha256 || rv.pdf_sha256 === item.verified_sha256,
+          rv.pdf_sha256 && /^[a-f0-9]{64}$/.test(rv.pdf_sha256) && rv.pdf_sha256 === item.verified_sha256,
           "LEGACY_PDF_HASH_MISMATCH",
-          `Published report version ${rv.id} pdf_sha256 (${rv.pdf_sha256}) does not match migrated object SHA-256 (${item.verified_sha256}).`,
+          "The published PDF and migration digest must both be verified and match.",
           409,
         );
         // Published report_versions rows are strictly immutable under freeze_report; record dual-read localization in legacy_file_storage_pointers.

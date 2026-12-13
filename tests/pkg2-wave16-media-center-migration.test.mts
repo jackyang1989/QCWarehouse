@@ -37,6 +37,7 @@ const REGION = "auto";
 const BUCKET = "qcw-w16-evidence";
 
 let failNextDeleteOnce = false;
+let duringReportRead: {key:string; action:()=>Promise<void>} | undefined;
 
 function verifySigV4(req: IncomingMessage, fullUrl: URL, payload: Buffer): boolean {
   const auth = req.headers.authorization;
@@ -240,6 +241,11 @@ const s3Server = createServer(async (req: IncomingMessage, res: ServerResponse) 
       res.writeHead(404);
       res.end();
       return;
+    }
+    if (duringReportRead?.key === fullKey) {
+      const pending = duringReportRead;
+      duringReportRead = undefined;
+      await pending.action();
     }
     const range = req.headers.range;
     if (range) {
@@ -979,6 +985,59 @@ test("PKG-2 Wave 16 (TASK-188): Global Media Center, RBAC/Export, Deduplicated B
     const downloadedPdf = Buffer.from(await pdfHttp.arrayBuffer());
     assert.equal(createHash("sha256").update(downloadedPdf).digest("hex"), pdfSha);
 
+    // A pre-candidate published PDF remains downloadable, but the frozen
+    // digest and migration binding, not an intact retained copy, govern it.
+    assert.equal(pdfHttp.headers.get("content-type"),"application/pdf");
+    assert.equal(pdfHttp.headers.get("cache-control"),"private, no-store");
+    assert.equal(pdfHttp.headers.get("x-content-type-options"),"nosniff");
+    const ticket = await customer.fetch(`/orders/${draft.id}/report/versions/1/pdf`);
+    const signed = new URL(ticket.url);
+    const downloadPath = signed.pathname.slice("/api/v1".length)+signed.search;
+    const remote = [...s3Map.entries()].find(([key])=>key.endsWith("/"+pdfKey));
+    assert(remote && remote[1].body.equals(pdfBytes));
+    const [key, original] = remote;
+    const assertUnavailable = async () => {
+      const response = await customer.fetchRaw(downloadPath);
+      assert.equal(response.status,502);
+      assert.equal(response.headers.get("content-disposition"),null);
+      const detail = await response.json();
+      assert.equal(detail.error.code,"ARTIFACT_INTEGRITY_MISMATCH");
+      for (const privateValue of [key,pdfKey,pdfSha,ptrCheck.storage_object_id]) {
+        assert(!JSON.stringify(detail).includes(privateValue));
+      }
+    };
+    const changeProof = async (sha:string) => {
+      const changed = await pool.query(
+        "update legacy_file_storage_pointers set verified_sha256=$2 where legacy_key=$1 and migration_job_id=$3",
+        [pdfKey,sha,jobId]);
+      assert.equal(changed.rowCount,1);
+    };
+    const altered = Buffer.from(pdfBytes);
+    altered[7] = "5".charCodeAt(0);
+    const otherDigest = createHash("sha256").update(altered).digest("hex");
+    assert.notEqual(otherDigest,pdfSha);
+    try {
+      s3Map.set(key,{...original,body:altered});
+      await assertUnavailable();
+      s3Map.set(key,{...original,versionId:randomUUID()});
+      await assertUnavailable();
+      s3Map.set(key,original);
+      await changeProof(otherDigest);
+      await assertUnavailable();
+      await changeProof(pdfSha);
+      // The pointer is rechecked after the remote transfer, not just before.
+      duringReportRead = {key,action:()=>changeProof(otherDigest)};
+      await assertUnavailable();
+      assert.equal(duringReportRead,undefined);
+    } finally {
+      duringReportRead = undefined;
+      s3Map.set(key,original);
+      await changeProof(pdfSha);
+    }
+    const restored = await customer.fetchRaw(downloadPath);
+    assert.equal(restored.status,200);
+    assert(Buffer.from(await restored.arrayBuffer()).equals(pdfBytes));
+
     // Verify backfilled legacy media_evidence_records NEVER fabricated author/device/timestamp!
     const backfilled = (
       await pool.query<{
@@ -1012,6 +1071,66 @@ test("PKG-2 Wave 16 (TASK-188): Global Media Center, RBAC/Export, Deduplicated B
     const pdfHttpAfterRb = await customer.fetchRaw(`/orders/${draft.id}/report/versions/1/file?expires=${expTs}&sig=${sig}`);
     assert.equal(pdfHttpAfterRb.status, 200);
     assert.equal(createHash("sha256").update(Buffer.from(await pdfHttpAfterRb.arrayBuffer())).digest("hex"), pdfSha);
+  });
+
+  await t.test("M05a: historical reviewed generations require their own exact candidate and reviewer read", async () => {
+    // Disposable, independent history: M05's genuine pre-candidate v2 stays unchanged.
+    // Even identical local bytes and a valid link cannot replace missing QA evidence.
+    const order = await customer.replayHistoricalOrder("/orders", {
+      lines: [{ category_id: offer.category_id, offer_id: offer.offer_id, quantity: 1 }],
+    }, "POST", 201);
+    const reportId = randomUUID();
+    const number = `RP-W16-${reportId.slice(0, 6).toUpperCase()}`;
+    const v3 = "pdf-lib-v3-reviewed";
+    const cases = [
+      ["pdf-lib-v2", "conflicting-candidate"],
+      ["unknown", "unknown-renderer"],
+      [v3, "missing-candidate"],
+      [v3, "missing-read"],
+      [v3, "stale-read"],
+      [v3, "other-reader"],
+      [v3, "damaged-candidate"],
+      [v3, "approved"],
+    ] as const;
+    await pool.query("insert into reports(id,order_id,public_no,current_version,published_version) values($1,$2,$3,$4,$4)",
+      [reportId,order.id,number,cases.length]);
+    for (const [index,[renderer,proof]] of cases.entries()) {
+      const version = index+1;
+      const id = randomUUID();
+      const key = `reports/${id}.pdf`;
+      const snapshot = {sections:[],report_no:number};
+      const snapshotSha = createHash("sha256").update(JSON.stringify([reportId,version,null,snapshot])).digest("hex");
+      await pool.query("insert into private_files(key,data,mime) values($1,$2,'application/pdf')",[key,pdfBytes]);
+      await pool.query(
+        `insert into report_versions(id,report_id,version,state,snapshot,created_by,reviewed_by,reviewed_at,
+            published_at,pdf_key,pdf_sha256,renderer_version,revision)
+          values($1,$2,$3,$4,$5::jsonb,$6,$7,now(),now(),$8,$9,$10,4)`,
+        [id,reportId,version,version===cases.length?"published":"superseded",JSON.stringify(snapshot),
+          inspUserId,admin1UserId,key,pdfSha,renderer]);
+      for (const revision of proof==="missing-candidate" ? [] : proof==="stale-read" ? [1,2] : [2]) {
+        const candidateId = randomUUID();
+        const bytes = proof==="damaged-candidate" ? Buffer.concat([pdfBytes,Buffer.from(" ")]) : pdfBytes;
+        await pool.query(
+          `insert into legacy_report_candidates
+            (id,version_id,revision,snapshot_sha256,pdf_sha256,pdf_bytes,page_count,renderer_version,prepared_by,evidence_manifest)
+            values($1,$2,$3,$4,$5,$6,1,$7,$8,'{}'::jsonb)`,
+          [candidateId,id,revision,snapshotSha,pdfSha,bytes,renderer,admin1UserId]);
+        if (proof!=="missing-read" && !(proof==="stale-read" && revision===2)) {
+          await pool.query("insert into legacy_report_candidate_reads(candidate_id,reviewer_id) values($1,$2)",
+            [candidateId,proof==="other-reader"?inspUserId:admin1UserId]);
+        }
+      }
+      const ticket = await customer.fetch(`/orders/${order.id}/report/versions/${version}/pdf`);
+      const signed = new URL(ticket.url);
+      const result = await customer.fetchRaw(signed.pathname.slice("/api/v1".length)+signed.search);
+      assert.equal(result.status,proof==="approved"?200:502,proof);
+      if (proof==="approved") assert(Buffer.from(await result.arrayBuffer()).equals(pdfBytes));
+      else {
+        const failure = await result.json();
+        assert.equal(failure.error.code,"ARTIFACT_INTEGRITY_MISMATCH",proof);
+        assert(!JSON.stringify(failure).includes(pdfSha) && !JSON.stringify(failure).includes(key));
+      }
+    }
   });
 
   await t.test("M06: Conservation Reconciliation & Backup-Restore Revocation Tombstone Replay (CAP28, ST-04)", async () => {

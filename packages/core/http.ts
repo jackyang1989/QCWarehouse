@@ -7,7 +7,8 @@ import addFormats from "ajv-formats";
 import { parse } from "yaml";
 import { z } from "zod";
 import { transaction, pool, type DB } from "../db";
-import { actorFrom, appOrigin, closeCustomerAccount, completeRegistration, confirmBackupEmail, confirmEmailChange, cookie, csrfCookie, csrfTokenFor, currentTerms, customerPreferences, decideAccountRecovery, demoSwitchAccount, executeAccountRecovery, finishProvider, getCookie, linkProviderIdentity, listIdentities, listSessions, pendingProvider, publicPolicy, readAccountRecoveryStatus, readRecoveryProgress, reportDownloadSignature, reportShareToken, requestAccountRecovery, requestBackupEmail, requestEmailChange, requestIdentityRemoval, requireStaffMfa, revokeOtherSessions, revokeSession, runOtpVerification, staffSignIn, staffUpdateUserRoles, staffUpdateUserStatus, startCustomerReauth, startOtp, startProvider, startProviderAccountRefresh, unlinkIdentity, updateCustomerPreferences, verifyCsrfToken, verifyCustomerReauth, verifyOtp, verifyReportDownload } from "./auth";
+import { actorFrom, appOrigin, closeCustomerAccount, completeRegistration, confirmBackupEmail, confirmEmailChange, cookie, csrfCookie, csrfTokenFor, currentTerms, customerPreferences, decideAccountRecovery, demoSwitchAccount, executeAccountRecovery, finishProvider, getCookie, linkProviderIdentity, listIdentities, listSessions, pendingProvider, publicPolicy, readAccountRecoveryStatus, readRecoveryProgress, reportDownloadSignature, reportShareToken, requestAccountRecovery, requestBackupEmail, requestEmailChange, requestIdentityRemoval, requireStaffMfa, revokeOtherSessions, revokeSession, runOtpVerification, staffSignIn, staffUpdateUserRoles, staffUpdateUserStatus, startCustomerReauth, startOtp, startProvider, startProviderAccountRefresh, unlinkIdentity, updateCustomerPreferences, verifyCsrfToken, verifyCustomerReauth, verifyOtp } from "./auth";
+import { readSignedLegacyPdf, requirePublishedPdf } from "./legacy-report-delivery";
 import { Problem, audit, guard, hash, idempotent, isDemo, lock, one, organization, role, uuid, type Actor } from "./common";
 import { integrationPreflight, signInMethods } from "./integrations";
 import { failedJobs, retryFailedJob, triggerScheduledJobNow } from "./worker";
@@ -39,7 +40,7 @@ import {
 import { abortStorageUpload, authorizePrivateObjectRead, authorizePublicAssetUpload, authorizeStorageUpload, authorizeStorageUploadSchema, completeStorageUpload, completeStorageUploadSchema, deleteStorageObjectControlled, deleteStorageObjectSchema, issueMultipartPartUrl, listProviderCapabilities, multipartPartUrlSchema, recordBlockedDeletionAudit, streamPrivateObjectResponse, streamPublicAssetResponse } from "./storage-service";
 import { createStorageInstance, createStorageMigrationJob, deleteStorageInstance, getStorageInstanceDetail, getStorageMigrationJob, getStorageUsageMetrics, listStorageInstances, listStorageMigrationJobs, pauseStorageMigrationJob, probeStorageInstance, resumeStorageMigrationJob, retryFailedMigrationItems, revokeStorageInstanceSecret, rollbackStorageInstanceSecret, rollbackStorageMigrationJob, runStorageMigrationBatch, saveStorageInstanceSecret, saveStorageSecretSchema, revokeStorageSecretSchema, rollbackStorageSecretSchema, switchPrimaryStorageInstance, transitionStorageInstanceState, updateStorageInstance } from "./storage-hub";
 import { authorizeEvidenceUpload, authorizeEvidenceUploadSchema, cancelCaptureCommand, cancelCaptureCommandSchema, cleanupExpiredUnfinishedUploads, completeEvidenceUpload, getEvidenceDetail, issueCaptureCommand, issueCaptureCommandSchema, linkEvidenceSchema, linkEvidenceToEntity, listEvidenceSyncQueue, resolveQuarantinedEvidenceRecord, resolveQuarantineEvidenceSchema, retryMediaProcessingJob } from "./capture-evidence";
-import { cancelMediaExportJob, createCostRateCardSchema, createExportJobSchema, createMediaExportJob, createMediaRetentionRequest, createRetentionRequestSchema, createStorageCostRateCard, decideMediaRetentionRequest, decideRetentionRequestSchema, getAdminMediaDetail, getAdminMediaStats, getDeviceMediaHistory, getEmployeeMediaHistory, getMediaExportJob, listAdminMediaCenter, listMediaExportJobs, listMediaReconciliationAnomalies, listMediaRetentionRequests, listRevocationTombstones, readLegacyCompatibleBinary, replayRevocationTombstones, resolveMediaReconciliationAnomaly, rollbackLegacyMigrationPointers, runMediaReconciliation, streamAdminMediaObject, switchVerifiedLegacyMigrationPointers } from "./media-center";
+import { cancelMediaExportJob, createCostRateCardSchema, createExportJobSchema, createMediaExportJob, createMediaRetentionRequest, createRetentionRequestSchema, createStorageCostRateCard, decideMediaRetentionRequest, decideRetentionRequestSchema, getAdminMediaDetail, getAdminMediaStats, getDeviceMediaHistory, getEmployeeMediaHistory, getMediaExportJob, listAdminMediaCenter, listMediaExportJobs, listMediaReconciliationAnomalies, listMediaRetentionRequests, listRevocationTombstones, replayRevocationTombstones, resolveMediaReconciliationAnomaly, rollbackLegacyMigrationPointers, runMediaReconciliation, streamAdminMediaObject, switchVerifiedLegacyMigrationPointers } from "./media-center";
 import { createImmutableLocaleSnapshot, createLocaleSnapshotSchema, decideDynamicTranslation, decideDynamicTranslationSchema, getAdminI18nOverview, getLocalePreferencesForActor, listDynamicTranslations, listRegisteredLocales, markEntityTranslationsStale, markTranslationsStaleSchema, publicLocaleSelectionSchema, setPublicLocalePreference, toggleLocaleStatusSchema, toggleRegisteredLocale, updateActorLocalePreferences, updateLocalePreferencesSchema, upsertDynamicTranslation, upsertDynamicTranslationSchema } from "./i18n-service";
 import { applyCandidateSchema, applyTranslationCandidate, cancelTranslationBatch, createBatchSchema, createTranslationBatch, exportTranslationBatchCsv, getTranslationBatchDetail, getTranslationDiff, listTranslationBatches, pauseTranslationBatch, previewBatchSchema, previewTranslationBatch, publishCheckSchema, publishEntityTranslations, publishEntityTranslationsSchema, assertRequiredLocalesReadyForPublish, rejectTranslationCandidate, requestFieldOrFormTranslation, requestTranslationSchema, resumeTranslationBatch, retryFailedBatchItems } from "./translation-workflow";
 import { appendAiModelRateVersion, appendAiRateSchema, approveAiModel, approveAiProviderInstance, createAiInstanceSchema, createAiProviderInstance, deprecateAiModel, getAdminAiCostLedger, getAdminAiOverview, listAiInvocations, manualAiModelSchema, probeAiProviderInstance, recordAiCostReconciliation, registerAiModelManual, revokeAiInstanceSecret, revokeAiSecretSchema, runSyntheticTranslationTest, saveAiInstanceSecret, saveAiSecretSchema, syncAiProviderModels, syntheticTestSchema, transitionAiInstanceLifecycle, updateAiInstanceSchema, updateAiProviderInstance, upsertAiBudgetPolicy, upsertBudgetPolicySchema } from "./ai-service";
@@ -1774,19 +1775,21 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     seconds:z.number().int().min(1).max(86400).optional(),
   }),(db,a,b)=>recordTaskStep(db,a,idSchema.parse(taskSteps[1]),b));
   const report=path.match(/^\/orders\/([a-f0-9-]{36})\/report(?:\/versions\/(\d+)(\/file)?)?$/i);
-  if(method==="GET" && report) return transaction(async db=>{
+  if(method==="GET" && report) {
     const a=actorRequired(actor);
+    const orderId=idSchema.parse(report[1]);
     const version=report[2]?z.coerce.number().int().min(1).max(2147483647).parse(report[2]):undefined;
-    const r=await readReport(db,a,idSchema.parse(report[1]),version);
-    if(report[3]) {
-      verifyReportDownload(a.id,r.id,url.searchParams.get("expires")??"",url.searchParams.get("sig")??"");
-      const response=binary(await readLegacyCompatibleBinary(db,{legacyKey:r.pdf_key}));
-      const reportCode=String(r.snapshot.report_no??"").replace(/[^A-Z0-9-]/gi,"")||"inspection-report";
-      response.headers.set("content-disposition",`attachment; filename="${reportCode}-v${r.version}.pdf"`);
+    if(report[3] && version!==undefined) {
+      const file=await readSignedLegacyPdf(a,{orderId,version,
+        expires:url.searchParams.get("expires")??"",signature:url.searchParams.get("sig")??""},()=>actorFrom(req));
+      const response=binary(file);
+      const reportCode=String(file.reportCode??"").replace(/[^A-Z0-9-]/gi,"")||"inspection-report";
+      response.headers.set("content-disposition",`attachment; filename="${reportCode}-v${file.version}.pdf"`);
       return response;
     }
+    const r=await transaction(db=>readReport(db,a,orderId,version));
     return json({id:r.id,version:r.version,state:r.state,snapshot:r.snapshot,published_at:r.published_at,amend_reason:r.amend_reason,versions:r.versions});
-  });
+  }
   const reportDisputes=path.match(/^\/orders\/([a-f0-9-]{36})\/report\/disputes$/i);
   if(method==="POST" && reportDisputes) {
     return extraWrite(req,path,actor,z.object({
@@ -6639,6 +6642,7 @@ async function dispatch(db:DB,actor:Actor,id:string,op:string,b:Record<string,an
     case "reportPDF": {
       const n=Number(new URL(req.url).pathname.match(/\/versions\/(\d+)\/pdf$/)?.[1]);
       const r=await readReport(db,actor,id,n);
+      requirePublishedPdf(r.pdf_key,r.pdf_sha256);
       const expires=Date.now()+300000;
       const query=new URLSearchParams({expires:String(expires),sig:reportDownloadSignature(actor.id,r.id,expires)});
       return {version:r.version,url:`${appOrigin()}/api/v1/orders/${id}/report/versions/${n}/file?${query}`,expires_at:new Date(expires)};
