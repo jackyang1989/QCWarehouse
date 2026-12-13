@@ -72,6 +72,7 @@ function mockBalance(source: string, amount: number) {
     type: amount < 0 ? "refund" : "charge", status: "available", available_on: Math.floor(Date.now() / 1000) };
 }
 const providerEvents = new Map<string, Record<string, unknown>[]>();
+const unavailableDisputes = new Set<string>();
 const disputeSnapshots = new Map<string,Record<string,unknown>>();
 let merchantEventPage: ((params: Stripe.EventListParams) => {
   data: Record<string, unknown>[]; has_more?: boolean;
@@ -93,6 +94,7 @@ registerStripeClientFactory((apiKey) => {
     disputes: {
       async retrieve(id:string) {
         assert.equal(apiKey,KEY_B);
+        if(unavailableDisputes.has(id))throw new Error("Fixture: original dispute temporarily unavailable");
         const snapshot=disputeSnapshots.get(id);
         assert(snapshot,"Original account has no such dispute");
         return snapshot;
@@ -1693,6 +1695,20 @@ test("T58-45: contradictory refund snapshots hold only the affected receipt and 
     const blocked=await supportStaff.client.fetch(`/staff/billing/intents/${item.intent.id}/refunds`,
       {amount_cents:31,reason:"Original merchant review pending"},"POST",409);
     assert.equal(blocked.body.error.code,"REFUND_NOT_ALLOWED");
+    const returned={...event("failed"),type:"refund.failed"};
+    for(let i=0;i<2;i++)assert.equal((await sendSignedWebhook(returned,WHSEC_B)).status,200);
+    const posted=!before&&successFirst;
+    const reconciled=(await pool.query(`SELECT o.state,o.refunded_cents,r.state AS refund,
+        t.state AS ticket,pe.processed_at IS NOT NULL AS processed
+      FROM receivable_obligations o JOIN billing_refunds r ON r.payment_intent_id=o.applied_payment_intent_id
+      JOIN tickets t ON t.details->>'payment_intent_id'=o.applied_payment_intent_id::text
+        AND t.details->>'provider_object_id'=r.provider_ref AND t.details->>'reason'='stripe_adjustment_conflict'
+      JOIN payment_events pe ON pe.event_id=$3 WHERE o.id=$1 AND r.provider_ref=$2`,[item.obligation,ref,returned.id])).rows;
+    assert.deepEqual(reconciled,posted?
+      [{state:"disputed",refunded_cents:113,refund:"succeeded",ticket:"open",processed:false}]:
+      [{state:"paid",refunded_cents:0,refund:"failed",ticket:"resolved",processed:true}]);
+    assert.equal((await pool.query(`SELECT 1 FROM audit_events WHERE action='stripe_refund_return_pending_balance'
+        AND after->>'provider_ref'=$1`,[ref])).rowCount,posted?1:0);
   }
   assert.deepEqual((await pool.query("SELECT state,refunded_cents FROM receivable_obligations WHERE id=$1",
     [unaffected.obligation])).rows,[{state:"paid",refunded_cents:0}]);
@@ -1746,6 +1762,104 @@ test("T58-46: close/appeal and lost/won require original-merchant proof; late wi
       await sendSignedWebhook(second,WHSEC_B);
       assert.equal((await state())[0].state,"resolved_by_staff");
     } finally {disputeSnapshots.delete(ref);}
+  }
+});
+
+async function holdSiblingDisputes(count:number) {
+  const item=await openBillingCheckout(528);
+  const created=Math.floor(Date.now()/1000);
+  const fact=(id:string,status:string)=>({id,status,payment_intent:item.session.payment_intent,
+    amount:528,currency:"usd",livemode:false});
+  for(let i=0;i<count;i++) {
+    const id="dp_sibling_"+randomUUID();
+    for(const status of ["lost","won"]) {
+      const event={id:"evt_sibling_"+randomUUID(),type:"charge.dispute.closed",created,livemode:false,
+        account:ACCT_B,data:{object:fact(id,status)}};
+      assert.equal((await sendSignedWebhook(event,WHSEC_B)).status,200);
+    }
+  }
+  assert.equal((await sendBillingCash(item,created)).status,200);
+  const cases=(await pool.query<{id:string;ref:string}>(`SELECT t.id,t.details->>'provider_object_id' AS ref
+    FROM tickets t JOIN audit_events a ON a.after->>'ticket_id'=t.id::text AND a.action='stripe_adjustment_conflict'
+    WHERE t.details->>'payment_intent_id'=$1 AND t.details->>'reason'='stripe_adjustment_conflict'
+    GROUP BY t.id HAVING count(*)=2 ORDER BY min(a.id)`,[item.intent.id])).rows;
+  assert.equal(cases.length,count);
+  const release=async(ref:string)=>{
+    const rows=(await pool.query("SELECT id,state FROM billing_disputes WHERE provider_dispute_id=$1 AND payment_intent_id=$2",
+      [ref,item.intent.id])).rows;
+    assert.equal(rows.length,1);
+    assert.equal(rows[0].state,"won");
+    const path=`/staff/billing/disputes/${rows[0].id}/resolve`;
+    const body={decision:"release_freeze",reason:"Verify just this original merchant dispute"};
+    await noMfaSuperAdmin.client.fetch(path,body,"POST",403);
+    await financeStaff.client.fetch(path,body);
+  };
+  const check=async(expected:string[])=>{
+    const rows=(await pool.query(`SELECT t.id,t.state,count(*) FILTER(WHERE pe.processed_at IS NULL)::int AS pending
+      FROM tickets t JOIN audit_events a ON a.after->>'ticket_id'=t.id::text AND a.action='stripe_adjustment_conflict'
+      JOIN payment_events pe ON pe.id=a.entity_id
+      WHERE t.id=ANY($1::uuid[]) GROUP BY t.id ORDER BY min(a.id)`,[cases.map(c=>c.id)])).rows;
+    assert.deepEqual(rows,expected.map((state,i)=>({id:cases[i].id,state,pending:state==="open"?2:0})));
+    const state=expected.includes("open")?"disputed":"paid";
+    assert.deepEqual((await pool.query(`SELECT s.state AS statement,o.state AS obligation FROM billing_statements s
+      JOIN receivable_obligations o ON o.applied_payment_intent_id=s.applied_payment_intent_id
+      WHERE o.id=$1 AND s.id=$2 AND s.applied_payment_intent_id=$3`,[item.obligation,item.statement.id,item.intent.id])).rows,
+      [{statement:state,obligation:state}]);
+  };
+  return {item,cases,fact,release,check};
+}
+
+test("T58-47: resolving one verified dispute cannot release another on the same receipt",async()=>{
+  const {item,cases,fact,release,check}=await holdSiblingDisputes(2);
+  await check(["open","open"]);
+  try {
+    for(const c of cases)disputeSnapshots.set(c.ref,fact(c.ref,"won"));
+    const {body}=await financeStaff.client.fetch("/staff/finance/stripe/reconcile",{});
+    assert.equal(body.adjustments.verified_now,2);
+    assert.equal(body.adjustments.awaiting_release,2);
+    assert.equal(body.ok,false);
+    for(const state of ["won","lost","resolved_by_staff"]) {
+      const denied=await financeStaff.client.fetch(`/staff/billing/intents/${item.intent.id}/disputes`,
+        {provider_dispute_id:cases[1].ref,state,amount_cents:528},"POST",409);
+      assert.equal(denied.body.error.code,"DISPUTE_STILL_OPEN");
+    }
+    await release(cases[0].ref);
+    await check(["resolved","open"]);
+    const blocked=await supportStaff.client.fetch(`/staff/billing/intents/${item.intent.id}/refunds`,
+      {amount_cents:31,reason:"Another dispute still holds this receipt"},"POST",409);
+    assert.equal(blocked.body.error.code,"REFUND_NOT_ALLOWED");
+    await release(cases[1].ref);
+    await check(["resolved","resolved"]);
+  } finally {for(const c of cases)disputeSnapshots.delete(c.ref);}
+});
+
+test("T58-48: five unavailable original disputes cannot starve a sixth or free its siblings",async()=>{
+  const {cases,fact,release,check}=await holdSiblingDisputes(6);
+  const ready=cases[5];
+  try {
+    for(const c of cases.slice(0,5))unavailableDisputes.add(c.ref);
+    disputeSnapshots.set(ready.ref,fact(ready.ref,"won"));
+    const lookup=async()=>(await financeStaff.client.fetch("/staff/finance/stripe/reconcile",{})).body;
+    const first=await lookup();
+    assert.equal(first.ok,false);
+    assert.equal(first.adjustments.checked_now,5);
+    assert.equal(first.adjustments.unverified,6);
+    assert.equal(first.adjustments.verified_now,0);
+    const second=await lookup();
+    assert.equal(second.ok,false);
+    assert.equal(second.adjustments.checked_now,1);
+    assert.equal(second.adjustments.unverified,5);
+    assert.equal(second.adjustments.verified_now,1);
+    assert.equal(second.adjustments.awaiting_release,1);
+    assert.equal((await pool.query(`SELECT count(DISTINCT entity_id)::int AS attempted FROM audit_events
+      WHERE action='stripe_dispute_probe' AND entity_type='tickets' AND entity_id=ANY($1::uuid[])
+        AND after->>'attempt'='1' AND after->>'result'='transport' AND (after->>'backoff_seconds')::int>0
+        AND (after->>'retry_at')::timestamptz>at`,[cases.slice(0,5).map(c=>c.id)])).rows[0].attempted,5);
+    await release(ready.ref);
+    await check(["open","open","open","open","open","resolved"]);
+  } finally {
+    disputeSnapshots.delete(ready.ref);
+    for(const c of cases)unavailableDisputes.delete(c.ref);
   }
 });
 

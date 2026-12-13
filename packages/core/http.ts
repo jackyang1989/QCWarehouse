@@ -197,7 +197,7 @@ import {
 } from "./notifications-center";
 import { acceptQuote, amendDispatchBatch, calculateShippingPreview, cancelDisposition, checkStorageReminders, closeCompletedOrder, confirmBatch, handover, instruct, LegacyCustodyHold, packShipment, planBatch, publishShippingRate, quoteBatch, readDispatchBatch, receiveReturn, releaseReferenceSample, storageQuote } from "./dispatch";
 import { archiveCustomerAddress, archiveCustomerAddressSchema, createCustomerAddress, getCustomerAddressDetail, listCustomerAddresses, listStaffOrgAddressSnapshots, parseCustomerAddress, setDefaultForwarderAddress, setDefaultForwarderSchema, staffCopyAddressSchema, staffCopyAddressSnapshot, updateCustomerAddress } from "./address-book";
-import { chargeReceipt, checkout, demoPay, orderPayment, orderRefundPayments, refundApprove, refundReject, refundRequest, resolvePaymentDispute, stripeEvent, verifyStripeWithContext } from "./payments";
+import { chargeReceipt, checkout, demoPay, disputeDecisionOnce, orderPayment, orderRefundPayments, refundApprove, refundReject, refundRequest, resolvePaymentDispute, stripeEvent, verifyStripeWithContext } from "./payments";
 import { getMerchantInstanceImpact, listMerchantInstanceObligations, listPaymentMerchantInstances, purgeExpiredRawWebhookPayloads, reconcileByMerchant, reconcileByMerchantCsv, reconcileByMerchantFilterSchema, revokeMerchantInstanceSecret, revokeMerchantSecretSchema, saveMerchantInstanceSecret, saveMerchantSecretSchema, switchPrimaryMerchantInstance, switchPrimaryMerchantSchema, testMerchantInstanceConnection, transitionPaymentMerchantSchema, transitionPaymentMerchantStatus } from "./payment-merchants";
 import { adminCustomerDetail, adminCustomerFilters, adminCustomersList, adminDisposalDetail, adminDispositionReview, adminDispositionsOverview, adminIncidentDetail, adminInspectionTaskDetail, adminInspectionsOverview, adminPaymentDetail, adminPaymentListFilters, adminPaymentsList, adminRefundDetail, adminRefundListFilters, adminRefundsList, adminStorageLocationDetail } from "./admin-reads";
 import { approveTrackingTranslation, correctCustomerParcelTracking, correctStaffTracking, reviewWaybillCorrection, customerParcelContext, providerCallback, refreshTracking, submitTrackingTranslation, tracking, trackingAdmin, trackingMonitor, updateTrackingAlert, verificationState, verifyTracking } from "./logistics";
@@ -2405,10 +2405,15 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   const staffResolveDispute=path.match(/^\/staff\/disputes\/([^/]+)\/resolve$/i);
   if(method==="POST" && staffResolveDispute) {
-    return extraWrite(req,path,actor,z.object({
+    csrf(req);
+    const a=actorRequired(actor), key=idSchema.parse(req.headers.get("idempotency-key"));
+    const id=decodeURIComponent(staffResolveDispute[1]),sessionHash=hash(getCookie(req,"session")??"");
+    const data=z.object({
       decision:z.enum(["release_freeze","maintain_hold"]),
       reason:z.string().trim().min(2).max(1000),
-    }),(db,a,b)=>resolvePaymentDispute(db,a,decodeURIComponent(staffResolveDispute[1]),b));
+    }).parse(await input(req));
+    return privateJson(await transaction(db=>disputeDecisionOnce(db,a,sessionHash,a.id+":"+path,key,data,id,false,
+      ()=>resolvePaymentDispute(db,a,id,data,sessionHash))));
   }
   const cancel=path.match(/^\/orders\/([a-f0-9-]{36})\/cancel$/i);
   if(method==="POST" && cancel) return extraWrite(req,path,actor,z.object({revision:revSchema}),(db,a,b)=>cancelOrder(db,a,idSchema.parse(cancel[1]),b.revision));
@@ -5724,7 +5729,12 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   const billDisputeResolveRoute=path.match(/^\/staff\/billing\/disputes\/([a-f0-9-]{36})\/resolve$/i);
   if(billDisputeResolveRoute && method==="POST") {
-    return extraWrite(req,path,actor,resolveDisputeSchema,(db,a,b)=>resolveSecondaryBillingDispute(db,a,idSchema.parse(billDisputeResolveRoute[1]),b,hash(getCookie(req,"session")??"")));
+    csrf(req);
+    const a=actorRequired(actor), key=idSchema.parse(req.headers.get("idempotency-key"));
+    const id=idSchema.parse(billDisputeResolveRoute[1]),sessionHash=hash(getCookie(req,"session")??"");
+    const data=resolveDisputeSchema.parse(await input(req));
+    return privateJson(await transaction(db=>disputeDecisionOnce(db,a,sessionHash,a.id+":"+path,key,data,id,true,
+      ()=>resolveSecondaryBillingDispute(db,a,id,data,sessionHash))));
   }
   if(path==="/staff/billing/reconciliation" && method==="GET") {
     return json(await transaction(db=>getUnifiedFinanceReconciliation(db,actorRequired(actor))));

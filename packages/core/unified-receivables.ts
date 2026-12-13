@@ -8,7 +8,7 @@ import { seal, unseal } from "./crypto";
 import { stripeCheckoutMode, stripeSettingsFromDb } from "./integrations";
 import {
   acceptStripeDisputeTransition, assertAdjustmentClear, claimStripeReceipt, finalizeDisputeReview, isProviderDisputeClosed,
-  resumeStripeAdjustments, secondaryAdjustmentTarget, stripePaymentIntentId,
+  lockDisputeDecision, receiptHasConflict, resumeStripeAdjustments, secondaryAdjustmentTarget, stripePaymentIntentId,
 } from "./payments";
 import {
   createStripeClient,
@@ -2965,6 +2965,7 @@ export async function openOrUpdateSecondaryBillingDispute(
   await lock(db, `org:${pre.org_id}`);
 
   const intent = await one<{
+    provider: string;
     id: string;
     statement_id: string;
     org_id: string;
@@ -2991,6 +2992,17 @@ export async function openOrUpdateSecondaryBillingDispute(
     previous.merchant_instance_id === intent.merchant_instance_id && previous.currency === intent.currency &&
     (!input.amount_cents || input.amount_cents === previous.amount_cents)),
     "PAYMENT_MISMATCH", "The dispute is already bound to another payment or amount.", 409);
+  guard(!(await db.query("SELECT 1 FROM payment_disputes WHERE provider_id=$1",[input.provider_dispute_id])).rowCount,
+    "PAYMENT_MISMATCH","Dispute is already bound to the primary ledger.",409);
+  // A manual risk report is not a provider snapshot. A free-text status
+  // must never replace a Stripe decision or supply a release credential.
+  if(actor && intent.provider==="stripe") {
+    guard(!previous && ["needs_response","under_review","lost"].includes(input.state),
+      "DISPUTE_STILL_OPEN","Only evidence from the original merchant can change a Stripe dispute.",409);
+    guard(!(await db.query(`SELECT 1 FROM payment_events WHERE provider='stripe'
+      AND type LIKE 'charge.dispute.%' AND payload#>>'{data,object,id}'=$1 LIMIT 1`,
+      [input.provider_dispute_id])).rowCount,"PAYMENT_MISMATCH","An original dispute already exists.",409);
+  }
   if (providerEvent) {
     const dispute = providerEvent.data.object as Stripe.Dispute;
     const transition = await acceptStripeDisputeTransition(db, providerEvent, dispute,
@@ -3119,6 +3131,47 @@ export async function openOrUpdateSecondaryBillingDispute(
   return disp;
 }
 
+// An individual decision is complete even when a sibling dispute or a
+// refund conflict still owns the financial hold on this same receipt.
+export async function restoreSecondaryIfUnblocked(db:DB,paymentIntentId:string,statementId:string) {
+  if(await receiptHasConflict(db,paymentIntentId,true))return;
+  await db.query(
+    `UPDATE billing_statements s
+     SET state = CASE
+           WHEN COALESCE((SELECT SUM(br.amount_cents) FROM billing_refunds br WHERE br.payment_intent_id = s.applied_payment_intent_id AND br.state = 'succeeded'), 0) >= s.total_cents
+             THEN 'refunded'
+           WHEN COALESCE((SELECT SUM(br.amount_cents) FROM billing_refunds br WHERE br.payment_intent_id = s.applied_payment_intent_id AND br.state = 'succeeded'), 0) > 0
+             THEN 'partially_refunded'
+           ELSE 'paid'
+         END,
+         updated_at = now()
+     WHERE s.id = $1 AND s.state = 'disputed' AND s.applied_payment_intent_id = $2`,
+    [statementId, paymentIntentId],
+  );
+  await db.query(
+    `UPDATE receivable_obligations o
+     SET state = CASE
+           WHEN o.refunded_cents >= o.paid_cents AND o.paid_cents > 0 THEN 'refunded'
+           WHEN o.refunded_cents > 0 THEN 'partially_refunded'
+           ELSE 'paid'
+         END,
+         updated_at = now()
+     FROM billing_payment_allocations bpa
+     WHERE bpa.payment_intent_id = $1 AND bpa.obligation_id = o.id AND o.applied_payment_intent_id=$1 AND o.state = 'disputed'`,
+    [paymentIntentId],
+  );
+  const disputeObIds = (
+    await db.query<{ obligation_id: string }>(
+      `SELECT a.obligation_id FROM billing_payment_allocations a JOIN receivable_obligations o ON o.id=a.obligation_id WHERE a.payment_intent_id=$1 AND o.applied_payment_intent_id=$1`,
+      [paymentIntentId],
+    )
+  ).rows.map((r) => r.obligation_id);
+  if (disputeObIds.length > 0) {
+    const { syncOutboundDispatchBatchReleaseFromObligations } = await import("./outbound-packing");
+    await syncOutboundDispatchBatchReleaseFromObligations(db, disputeObIds);
+  }
+}
+
 export async function resolveSecondaryBillingDispute(
   db: DB,
   actor: Actor,
@@ -3126,15 +3179,8 @@ export async function resolveSecondaryBillingDispute(
   rawInput: unknown,
   sessionHash: string,
 ) {
-  await requireStaffPermission(db, actor, "finance.dispute");
-  await requireStaffMfa(db, actor, sessionHash, 15);
   const input = resolveDisputeSchema.parse(rawInput ?? {});
-
-  const preDispute = (
-    await db.query<{ org_id: string }>(`SELECT org_id FROM billing_disputes WHERE id = $1`, [disputeId])
-  ).rows[0];
-  guard(preDispute, "NOT_FOUND", `Billing dispute '${disputeId}' not found.`, 404);
-  await lock(db, `org:${preDispute.org_id}`);
+  await lockDisputeDecision(db,actor,sessionHash,disputeId,true);
 
   const d = (
     await db.query<{
@@ -3172,44 +3218,15 @@ export async function resolveSecondaryBillingDispute(
   );
   if (input.decision === "release_freeze") {
     await db.query(
-      `UPDATE order_blocks SET resolved_at = now() WHERE reason = 'payment_dispute' AND object_key = $1 AND resolved_at IS NULL`,
-      [d.provider_dispute_id],
+      `UPDATE order_blocks SET resolved_at = now() WHERE reason = 'payment_dispute' AND object_key = $1
+        AND resolved_at IS NULL AND order_id IN (SELECT id FROM orders WHERE org_id=$2)`,
+      [d.provider_dispute_id,d.org_id],
     );
-    await db.query(
-      `UPDATE billing_statements s
-       SET state = CASE
-             WHEN COALESCE((SELECT SUM(br.amount_cents) FROM billing_refunds br WHERE br.payment_intent_id = s.applied_payment_intent_id AND br.state = 'succeeded'), 0) >= s.total_cents
-               THEN 'refunded'
-             WHEN COALESCE((SELECT SUM(br.amount_cents) FROM billing_refunds br WHERE br.payment_intent_id = s.applied_payment_intent_id AND br.state = 'succeeded'), 0) > 0
-               THEN 'partially_refunded'
-             ELSE 'paid'
-           END,
-           updated_at = now()
-       WHERE s.id = $1 AND s.state = 'disputed' AND s.applied_payment_intent_id = $2`,
-      [d.statement_id, d.payment_intent_id],
-    );
-    await db.query(
-      `UPDATE receivable_obligations o
-       SET state = CASE
-             WHEN o.refunded_cents >= o.paid_cents AND o.paid_cents > 0 THEN 'refunded'
-             WHEN o.refunded_cents > 0 THEN 'partially_refunded'
-             ELSE 'paid'
-           END,
-           updated_at = now()
-       FROM billing_payment_allocations bpa
-       WHERE bpa.payment_intent_id = $1 AND bpa.obligation_id = o.id AND o.state = 'disputed'`,
-      [d.payment_intent_id],
-    );
-    const disputeObIds = (
-      await db.query<{ obligation_id: string }>(
-        `SELECT obligation_id FROM billing_payment_allocations WHERE payment_intent_id = $1`,
-        [d.payment_intent_id],
-      )
-    ).rows.map((r) => r.obligation_id);
-    if (disputeObIds.length > 0) {
-      const { syncOutboundDispatchBatchReleaseFromObligations } = await import("./outbound-packing");
-      await syncOutboundDispatchBatchReleaseFromObligations(db, disputeObIds);
-    }
+    await db.query(`UPDATE tickets SET state='resolved',resolved_at=clock_timestamp(),next_action_at=NULL,revision=revision+1
+        WHERE org_id=$1 AND category='payment_refund' AND details->>'provider_dispute_id'=$2
+          AND details->>'payment_intent_id'=$3 AND state NOT IN ('resolved','closed') AND merged_into_ticket_id IS NULL`,
+      [d.org_id,d.provider_dispute_id,d.payment_intent_id]);
+    await restoreSecondaryIfUnblocked(db,d.payment_intent_id,d.statement_id);
   }
   await audit(db, actor, "resolve_secondary_billing_dispute", "billing_dispute", d.id, {
     decision: input.decision,

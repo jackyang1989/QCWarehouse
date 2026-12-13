@@ -811,6 +811,7 @@ test("PKG-6 Wave 36 (TASK-207A · E313–E318): Multi-Merchant Stripe Governance
   });
 
   await t.test("T36-4c: same-second refund disagreement is held; an explicit bank return cannot be resurrected",async()=>{
+    const review=await createIsolatedStaff(`w36-review-${randomUUID().slice(0,6)}@qcw.test`,["finance"]);
     for(const explicitReturn of [false,true]) {
       const order=await createSubmittedOpenOrder(customer,2);
       await pool.query("UPDATE orders SET is_test=false WHERE id=$1",[order.orderId]);
@@ -846,7 +847,76 @@ test("PKG-6 Wave 36 (TASK-207A · E313–E318): Multi-Merchant Stripe Governance
           const denied=await support.fetch(`/staff/payments/${attempt.attempt_id}/refunds`,
             {amount_cents:30,reason:"Resolve contradictory snapshots first"},"POST",409);
           assert.equal(denied.error.code,"REFUND_NOT_ALLOWED");
+          const sibling="dp_return_"+randomUUID();
+          const dispute=(status:string,type:string)=>postSignedWebhook("/webhooks/stripe/stripe-hk-b",{
+            id:"evt_sibling_"+randomUUID(),type,account:ACCT_B,livemode:false,created:cash.created,
+            data:{object:{id:sibling,payment_intent:sess.payment_intent,status,amount:sess.amount_total,currency:"usd"}},
+          } as unknown as Stripe.Event,WHSEC_B1);
+          await dispute("needs_response","charge.dispute.created");
+          await send("failed","refund.failed");
+          assert.deepEqual((await pool.query("SELECT state,amount_cents FROM refunds WHERE payment_id=$1",
+            [attempt.attempt_id])).rows,[{state:"failed",amount_cents:95}]);
+          assert.equal((await pool.query(`SELECT 1 FROM tickets WHERE details->>'provider_object_id'=$1
+            AND details->>'payment_id'=$2 AND state='resolved' AND resolved_at IS NOT NULL`,
+            [ref,attempt.attempt_id])).rowCount,1);
+          assert.equal((await pool.query(`SELECT 1 FROM payment_events WHERE payload#>>'{data,object,id}'=$1
+            AND processed_at IS NOT NULL`,[ref])).rowCount,4);
+          const blocks=async()=>(await pool.query(`SELECT object_key FROM order_blocks WHERE order_id=$1
+            AND reason='payment_dispute' AND resolved_at IS NULL`,[order.orderId])).rows;
+          assert.deepEqual(await blocks(),[{object_key:sibling}]);
+          await dispute("won","charge.dispute.closed");
+          const path=`/staff/disputes/${sibling}/resolve`;
+          const body={decision:"release_freeze",reason:"Release this dispute only with current finance authorization"};
+          const key=randomUUID();
+          const reviewer=review.client;
+          // Expiry while blocked is not visible to an authorization check at
+          // request start. Revalidate it after the actual organization lock.
+          const holder=await pool.connect();
+          let pending:ReturnType<Client["fetch"]>|undefined;
+          let committed=false;
+          try {
+            await holder.query("BEGIN");
+            const pid=(await holder.query("SELECT pg_backend_pid() AS pid,pg_advisory_xact_lock(hashtextextended($1,0))",
+              ["org:"+custOrgId])).rows[0].pid;
+            pending=reviewer.fetch(path,body,"POST",403,key);
+            let blocked=false;
+            for(let i=0;i<150 && !blocked;i++) {
+              blocked=!!(await holder.query(`SELECT 1 FROM pg_stat_activity
+                WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid))`,[pid])).rowCount;
+              if(!blocked)await new Promise(resolve=>setTimeout(resolve,10));
+            }
+            assert(blocked,"Expected the finance decision to wait for the organization lock");
+            await holder.query("UPDATE sessions SET mfa_at=now()-interval '16 minutes' WHERE user_id=$1 AND kind='staff'",[review.userId]);
+            await holder.query("COMMIT");
+            committed=true;
+          } finally {
+            if(!committed)await holder.query("ROLLBACK");
+            holder.release();
+          }
+          assert.equal((await pending).error.code,"STAFF_REAUTH_REQUIRED");
+          assert.deepEqual(await blocks(),[{object_key:sibling}]);
+          await pool.query("UPDATE sessions SET mfa_at=now() WHERE user_id=$1 AND kind='staff'",[review.userId]);
+          const released=await reviewer.fetch(path,body,"POST",200,key);
+          assert.equal(released.state,"resolved_by_staff");
+          assert.deepEqual(await blocks(),[]);
+          assert.deepEqual(await reviewer.fetch(path,body,"POST",200,key),released);
+          await pool.query("UPDATE sessions SET mfa_at=now()-interval '16 minutes' WHERE user_id=$1 AND kind='staff'",[review.userId]);
+          assert.equal((await reviewer.fetch(path,body,"POST",403,key)).error.code,"STAFF_REAUTH_REQUIRED");
+          assert.equal((await pool.query(`SELECT 1 FROM audit_events WHERE action='resolve_payment_dispute'
+            AND entity_id=$1 AND after->>'provider_id'=$2`,[attempt.attempt_id,sibling])).rowCount,1);
         }
+        for(const patch of [{amount:96},{currency:"cny"},{metadata:{refund_id:randomUUID()}}]) {
+          const id="evt_mismatch_"+randomUUID();
+          const rejected=await postSignedWebhook("/webhooks/stripe/stripe-hk-b",{
+            id,type:"refund.updated",created:cash.created,account:ACCT_B,livemode:false,
+            data:{object:{id:ref,payment_intent:sess.payment_intent,status:"succeeded",amount:95,currency:"usd",...patch}},
+          } as unknown as Stripe.Event,WHSEC_B1,409);
+          assert.equal(rejected.error.code,"REFUND_MISMATCH");
+          assert.equal((await pool.query("SELECT 1 FROM payment_events WHERE event_id=$1 AND processed_at IS NOT NULL",[id])).rowCount,0);
+        }
+        await send("succeeded");
+        assert.deepEqual((await pool.query("SELECT state,amount_cents FROM refunds WHERE payment_id=$1",
+          [attempt.attempt_id])).rows,[{state:"failed",amount_cents:95}]);
       } finally {process.env.QCW_DEMO="1";}
     }
   });
