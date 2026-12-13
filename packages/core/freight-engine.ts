@@ -4,7 +4,7 @@ import { audit, event, guard, lock, one, organization, revision, uuid, type Acto
 import { requireCustomerActive, requireStaffMfa } from "./auth";
 import { computeEffectiveStaffPermissions, requireStaffPermission } from "./rbac-admin";
 import { validateRegionPath } from "./regions";
-import { sameItems } from "./dispatch";
+import { assertCarrierQuoteBatch, sameItems } from "./dispatch";
 
 export const FREIGHT_BILLING_MODES = [
   "actual_weight_kg",
@@ -1607,6 +1607,7 @@ export async function issueFormalDispatchFreightQuote(
     destination_snapshot: unknown;
   }>(db, `select * from dispatch_batches where id = $1 for update`, [batchId]);
   revision(batch.revision, input.revision);
+  await assertCarrierQuoteBatch(db,batchId,batch.org_id);
 
   const prev =
     batch.state === "quoted"

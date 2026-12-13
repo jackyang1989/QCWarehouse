@@ -9,6 +9,7 @@ import { validCarrier, waybill } from "./intake";
 import { assertItemNotFrozen, assertItemsOutsideQuarantine } from "./storage";
 import { recordAddressUsage, resolveAddressForDispatch } from "./address-book";
 import { newQuoteValidity } from "./quote-policy";
+import { pickupChannels } from "./pickup-authorization";
 
 type Destination={recipient:string;phone:string;address:string;member_code?:string;address_book_id?:string|null;address_snapshot_id?:string|null};
 type InstructionInput={action:string;item_id?:string;destination?:Destination;address_book_id?:string;address_snapshot_id?:string;return_info?:Record<string,unknown>;terms_version_id:string;condition_note?:string;days?:number};
@@ -421,6 +422,14 @@ export const customerDispatchQuoteSnapshot=`q.snapshot-'prepaid_label_info'`;
 export const pendingDispatchQuote=`b.state='quoted' and q.accepted_at is null and q.expires_at>now() and ${latestDispatchQuote}
   and not exists(select 1 from outbound_pick_pack_jobs j where j.dispatch_batch_id=b.id)`;
 export const pendingStorageQuote=`d.state='requested' and q.accepted_at is null and q.expires_at>now() and ${latestStorageQuote}`;
+// Called under the batch's organization lock. A reserved pickup must use
+// its audited packing quote, not a stand-alone carrier freight quote.
+export async function assertCarrierQuoteBatch(db:DB,batchId:string,orgId:string) {
+  const pickup=await db.query(`SELECT 1 FROM outbound_pick_pack_jobs
+    WHERE dispatch_batch_id=$1 AND org_id=$2 AND exit_channel=ANY($3::text[])
+      AND status NOT IN ('cancelled','superseded') LIMIT 1`,[batchId,orgId,pickupChannels]);
+  guard(!pickup.rowCount,"PICKUP_AUTHORIZATION_REQUIRED","Use the packing quote for this customer-arranged pickup.",409);
+}
 export async function quoteBatch(
   db:DB,
   actor:Actor,
@@ -435,6 +444,7 @@ export async function quoteBatch(
   await lock(db,"org:"+owner.org_id);
   const b=await lockBatch(db,id);
   revision(b.revision,rev);
+  await assertCarrierQuoteBatch(db,id,b.org_id);
   const previous=b.state==="quoted"?await one<{renewable:boolean;charge_id:string|null}>(db,`select ${renewableFulfillmentQuote} renewable,c.id charge_id
     from dispatch_quote_versions q left join charge_items c on c.dispatch_quote_id=q.id
     where q.batch_id=$1 order by q.revision desc limit 1`,[id]):null;
