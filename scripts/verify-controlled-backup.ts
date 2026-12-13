@@ -134,6 +134,42 @@ function verificationFailure(error: unknown, authenticatedManifest: boolean) {
   return { terminal: false, code: "BACKUP_VERIFICATION_INTERRUPTED" };
 }
 
+export const legacyVerificationIntent = "legacy_backup_verification_intent";
+
+// A legacy registration has no controlled upload receipt. Pin only the expected
+// input, never a verified/observed digest. The caller holds backup:verify:<id>
+// on this same session, serializing both retries and competing manual capture.
+async function bindLegacyVerification(source: pg.Client, id: string, expected: string) {
+  const intent = { verification_only: true, expected_manifest_sha256: expected };
+  const values = [id, legacyVerificationIntent, intent];
+  try {
+    await source.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+    await source.query("SET LOCAL synchronous_commit = on");
+    await one(source, `SELECT id FROM backup_runs WHERE id=$1 AND status='queued'
+      AND execution_format IS NULL FOR UPDATE`, [id]);
+    const prior = await source.query<{ matches: boolean }>(
+      `SELECT actor_type='system' AND actor_id IS NULL AND after=$3::jsonb AS matches FROM audit_events
+       WHERE entity_type='backup_runs' AND entity_id=$1 AND action=$2 LIMIT 2`, values);
+    if (prior.rows.length) {
+      guard(prior.rows.length === 1 && prior.rows[0].matches,
+        "BACKUP_VERIFICATION_INTENT_CONFLICT", "Expected manifest differs from the original verification.", 409);
+    } else {
+      const marker = await one<{ matches: boolean }>(source,
+        `INSERT INTO audit_events(actor_type, action, entity_type, entity_id, after)
+         VALUES ('system',$2,'backup_runs',$1,$3::jsonb)
+         RETURNING actor_type='system' AND actor_id IS NULL AND entity_type='backup_runs'
+           AND entity_id=$1 AND action=$2 AND after=$3::jsonb AS matches`, values);
+      guard(marker.matches, "BACKUP_VERIFICATION_INTENT_UNCONFIRMED", "Verification intent not confirmed.", 409);
+    }
+    const ack = await source.query("COMMIT");
+    guard(ack.command === "COMMIT", "BACKUP_VERIFICATION_INTENT_UNCONFIRMED", "Verification intent not confirmed.", 409);
+  } catch (error) {
+    await source.query("ROLLBACK").catch(() => undefined);
+    if (error instanceof Problem && error.code === "BACKUP_VERIFICATION_INTENT_CONFLICT") throw new Error(error.code);
+    throw new Error("BACKUP_VERIFICATION_INTENT_UNCONFIRMED");
+  }
+}
+
 export async function verifyControlledBackup(runId: string, expectedManifestSha256: string | undefined) {
   const id = z.string().uuid().parse(runId).toLowerCase();
   const manifestSha256 = sha256.parse(expectedManifestSha256);
@@ -159,6 +195,7 @@ export async function verifyControlledBackup(runId: string, expectedManifestSha2
       `SELECT status, git_sha, independent_copy_storage_instance_id, encryption_key_version, execution_format, manifest_sha256 FROM backup_runs WHERE id = $1`, [id]);
     guard(run.status === "queued", "BACKUP_NOT_QUEUED", "This backup registration is not queued for verification.", 409);
     guard(!run.execution_format || run.manifest_sha256 === manifestSha256, "BACKUP_INTEGRITY_MISMATCH", "Controlled upload is not complete or hash differs.", 409);
+    if (!run.execution_format) await bindLegacyVerification(source, id, manifestSha256);
     registered = true;
 
     const resolved = await resolveConfiguredReadProvider(source, {

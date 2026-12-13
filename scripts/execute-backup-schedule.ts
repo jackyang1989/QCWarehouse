@@ -10,7 +10,7 @@ import { recordBackupProbe } from "../packages/core/monitoring-center";
 import { resolveConfiguredReadProvider } from "../packages/core/storage-hub";
 import type { DB } from "../packages/db";
 import { archiveLimit, backupEnvelope, readBounded } from "./backup-envelope";
-import { verifyControlledBackup } from "./verify-controlled-backup";
+import { legacyVerificationIntent, verifyControlledBackup } from "./verify-controlled-backup";
 
 type Policy = {
   policy_key: string; enabled: boolean; schedule_cron: string; timezone: string; db_backup_mode: string;
@@ -99,10 +99,13 @@ async function claimRun(db: DB, policy: Policy, requestedRunId?: string) {
     const verify = await one<{ acquired: boolean }>(db,
       "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS acquired", [`backup:verify:${requestedRunId}`]);
     guard(verify.acquired, "BACKUP_VERIFICATION_BUSY", "The backup is already being verified.", 409);
-    // A deferred legacy read also owns its original object path, even without execution_format.
-    const pending = await one<{ error_code: string | null }>(db,
-      "SELECT error_code FROM backup_runs WHERE id=$1 AND status='queued' FOR UPDATE", [requestedRunId]);
-    guard(pending.error_code !== "BACKUP_VERIFICATION_INTERRUPTED", "BACKUP_RETRY_VERIFICATION_ONLY",
+    // A verifier can lose its source session before persisting an error. The
+    // durable intent still reserves that archive for verification only.
+    const pending = await one<{ error_code: string | null; bound: boolean }>(db,
+      `SELECT error_code, EXISTS (SELECT 1 FROM audit_events WHERE entity_type='backup_runs'
+         AND entity_id=$1 AND action=$2) AS bound
+       FROM backup_runs WHERE id=$1 AND status='queued' FOR UPDATE`, [requestedRunId, legacyVerificationIntent]);
+    guard(!pending.bound && pending.error_code !== "BACKUP_VERIFICATION_INTERRUPTED", "BACKUP_RETRY_VERIFICATION_ONLY",
       "Resume isolated verification of the original batch; do not overwrite its archive.", 409);
     return one<Registration>(db,
       `UPDATE backup_runs SET execution_format = 'aes256gcm-v1', started_at = now()
@@ -228,7 +231,8 @@ export async function runDueBackup(requestedRunId?: string) {
     const recoveryAck = await db.query("COMMIT");
     guard(recoveryAck.command === "COMMIT", "BACKUP_RECOVERY_UNCONFIRMED", "Reconciliation not confirmed.", 409);
     if (interrupted && requestedRunId) throw new Error("BACKUP_CAPTURE_INTERRUPTED");
-    await db.query("BEGIN");
+    // The read after acquiring the verifier lock must see its last commit.
+    await db.query(requestedRunId ? "BEGIN ISOLATION LEVEL READ COMMITTED" : "BEGIN");
     const run = await claimRun(db, await getPolicy(db), requestedRunId);
     if (run) {
       await db.query("SET LOCAL synchronous_commit = on");

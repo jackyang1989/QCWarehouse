@@ -307,7 +307,9 @@ test("T74-2 (OPS-02 / CAP28 / F08 / AT-80 / T145): Corrupt dump rejection, isola
   );
 
   const store = new Map<string, Buffer>();
+  let legacyRequests = 0;
   const s3 = createServer((req, res) => {
+    legacyRequests++;
     const data = store.get(decodeURIComponent(req.url?.split("?")[0] ?? ""));
     if (req.method !== "GET" || !req.headers.authorization || !data) return res.writeHead(404).end();
     res.writeHead(200, { "content-length": data.length, "x-amz-version-id": "verified-fixture-version" }).end(data);
@@ -359,6 +361,44 @@ test("T74-2 (OPS-02 / CAP28 / F08 / AT-80 / T145): Corrupt dump rejection, isola
       const bad = (await pool.query("SELECT status,error_code,independent_copy_verified FROM backup_runs WHERE id=$1", [id])).rows[0];
       assert.deepEqual(bad, { status: "failed", error_code: code, independent_copy_verified: false });
     }
+    // Drop only this verifier's source session after a real COMMIT but before
+    // the caller sees the acknowledgement. No catch marker or upload proof
+    // should be needed to reserve the original legacy path.
+    const { runDueBackup } = await import("../scripts/execute-backup-schedule");
+    const { default: pg } = await import("pg");
+    const originalQuery = pg.Client.prototype.query;
+    const beforeIntent = legacyRequests;
+    const expected = manifestDigests.get(verifiedBackupRunId)!;
+    let intentOwner: InstanceType<typeof pg.Client> | undefined;
+    let disconnected = false;
+    try {
+      pg.Client.prototype.query = function (this: InstanceType<typeof pg.Client>, ...args: unknown[]) {
+        const result = Reflect.apply(originalQuery, this, args);
+        if (Array.isArray(args[1]) && args[1][0] === verifiedBackupRunId && args[1][1] === "legacy_backup_verification_intent") intentOwner = this;
+        if (this === intentOwner && args[0] === "COMMIT") return Promise.resolve(result).then(async () => {
+          await this.end();
+          disconnected = true;
+          throw new Error("lost legacy intent acknowledgement");
+        });
+        return result;
+      } as typeof originalQuery;
+      await assert.rejects(verifyControlledBackup(verifiedBackupRunId.toUpperCase(), expected), /BACKUP_VERIFICATION_INTENT_UNCONFIRMED/);
+    } finally {
+      pg.Client.prototype.query = originalQuery;
+    }
+    assert(disconnected);
+    const bindings = async () => (await pool.query(`SELECT after FROM audit_events WHERE actor_type='system' AND actor_id IS NULL
+      AND entity_type='backup_runs' AND entity_id=$1 AND action='legacy_backup_verification_intent'`, [verifiedBackupRunId])).rows;
+    const intent = [{ after: { verification_only: true, expected_manifest_sha256: expected } }];
+    assert.deepEqual(await bindings(), intent);
+    await assert.rejects(runDueBackup(verifiedBackupRunId), /BACKUP_RETRY_VERIFICATION_ONLY/);
+    await assert.rejects(verifyControlledBackup(verifiedBackupRunId, sha256("changed expected digest")), /BACKUP_VERIFICATION_INTENT_CONFLICT/);
+    assert.equal(legacyRequests, beforeIntent, "no ambiguous or conflicting intent may start object I/O");
+    const untouched = (await pool.query(`SELECT status,execution_format,error_code,manifest_sha256,independent_copy_verified
+      FROM backup_runs WHERE id=$1`, [verifiedBackupRunId])).rows[0];
+    assert.deepEqual(untouched, { status: "queued", execution_format: null, error_code: null, manifest_sha256: null, independent_copy_verified: false });
+    assert.equal((await pool.query("SELECT id FROM restore_verification_runs WHERE backup_run_id=$1", [verifiedBackupRunId])).rowCount, 0);
+
     // Only the existing test cluster: a random, uncreated DB makes admin.connect
     // fail before any restore starts. Do not recapture this legacy object path.
     const unavailable = new URL(admin.href);
@@ -369,13 +409,13 @@ test("T74-2 (OPS-02 / CAP28 / F08 / AT-80 / T145): Corrupt dump rejection, isola
     } finally {
       process.env.RECOVERY_ISOLATED_ADMIN_URL = admin.href;
     }
-    const { runDueBackup } = await import("../scripts/execute-backup-schedule");
     await assert.rejects(runDueBackup(verifiedBackupRunId), /BACKUP_RETRY_VERIFICATION_ONLY/);
     const deferred = (await pool.query("SELECT status,execution_format,error_code FROM backup_runs WHERE id=$1", [verifiedBackupRunId])).rows[0];
     assert.deepEqual(deferred, { status: "queued", execution_format: null, error_code: "BACKUP_VERIFICATION_INTERRUPTED" });
     // The actual object keys and manifest identify the canonical lowercase UUID.
     const verification = await verifyControlledBackup(verifiedBackupRunId.toUpperCase(), manifestDigests.get(verifiedBackupRunId));
     assert.equal(verification.backup_run_id, verifiedBackupRunId);
+    assert.deepEqual(await bindings(), intent, "same-digest retries must not duplicate or replace the intent");
     verifiedRestoreRunId = verification.restore_verification_run_id;
   } finally {
     registerTestAllowedStorageEndpointOrigin(null);
