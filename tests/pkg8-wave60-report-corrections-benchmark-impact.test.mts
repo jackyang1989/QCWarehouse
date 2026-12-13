@@ -849,6 +849,15 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
     subject:"Please check the chest width", message:"Could the original sample be measured again?",
   },"POST",201)).body;
   const originalDesk="/staff/support/tickets/"+originalTicket.id;
+  const ticketEvents="/staff/tickets/"+originalTicket.id+"/events";
+  const active=async()=>(await support.fetch(originalDesk)).body;
+  await support.fetch(ticketEvents,{kind:"claim",revision:(await active()).revision});
+  const resultInput={source_locale:"en-US",target_locale:"en-US",confirm_high_risk:true,review_result:true};
+  const priorResult=(await support.fetch(originalDesk+"/reply-translated",{
+    ...resultInput,revision:(await active()).revision,
+    source_body:"We verified the original report entry. No repeat measurement has been taken yet.",
+  },"POST",201)).body;
+  assert.equal((await active()).review_result_event_id,priorResult.event_id);
   const requested=(await support.fetch(originalDesk+"/collaborations",{
     collab_type:"reinspection_retest",business_report_id:revOrd.reportId,affected_release_id:revOrd.v1ReleaseId,
     correction_kind:"major_factual_error",severity:"major",responsibility:"platform_error",
@@ -859,10 +868,6 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
   const caseId=String(requested.linked_entity_id);
   const workProgress=async()=>(await support.fetch(originalDesk)).body.collaborations.find((c:any)=>c.id===requested.id).reinspection;
   assert.equal((await workProgress()).stage,"approval_required");
-  const ticketEvents="/staff/tickets/"+originalTicket.id+"/events";
-  const active=async()=>(await support.fetch(originalDesk)).body;
-  await support.fetch(ticketEvents,{kind:"claim",revision:(await active()).revision});
-  const resultInput={source_locale:"en-US",target_locale:"en-US",confirm_high_risk:true,review_result:true};
   const earlyResult=async()=>{
     const pending=await active();
     assert.equal(pending.review_result_pending,true);
@@ -1345,6 +1350,11 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
   const readyCase=await active();
   assert.equal(readyCase.review_result_required,true);
   assert(!readyCase.review_result_pending);
+  // Same round, no new public messages: the earlier result does not cover
+  // the newly completed correction. A fresh public decision is mandatory.
+  assert.equal(readyCase.review_result_event_id,null);
+  await support.fetch(ticketEvents,{kind:"resolve",revision:readyCase.revision,
+    body:"The earlier answer covered only the original report."},"POST",409);
   const replyBody=`The independent review confirmed a chest width of 54.8 cm. The corrected edition is ${v2ReleaseCode}.`;
   const sentResult=(await support.fetch(originalDesk+"/reply-translated",{
     ...resultInput,revision:readyCase.revision,source_body:replyBody,

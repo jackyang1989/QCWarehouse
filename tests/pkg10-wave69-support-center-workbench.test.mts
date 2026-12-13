@@ -783,6 +783,30 @@ test("T69-4 (COM20 / F01): Real retest collaboration, outbound limitation honest
   assert.equal((await visible()).events.at(-1).body, progress.delivered_body_snapshot);
   await admin.fetch("/staff/tickets/" + tStored.body.id + "/events", { ...resolve, revision: progress.revision }, "POST", 409);
 
+  // Historical fixture: the previous resolver could mark a ticket resolved
+  // after a progress message. Do not create a second correction or change it.
+  const old = await pool.query(
+    `UPDATE tickets SET state='resolved',resolved_at=now(),revision=revision+1
+       WHERE id=$1 AND revision=$2 RETURNING revision`, [tStored.body.id, progress.revision],
+  );
+  assert.equal(old.rowCount, 1);
+  const legacy = await visible();
+  assert.equal(legacy.state, "resolved");
+  assert.equal(legacy.review_result_required, true);
+  assert.equal(legacy.review_result_event_id, null);
+  const confirmPath = "/cases/" + tStored.body.id + "/confirm-or-reopen";
+  const refused = await custA.client.fetch(confirmPath, { action: "confirm_resolved", revision: legacy.revision }, "POST", 409);
+  assert.equal(refused.body.error.code, "INVALID_STATE");
+  assert.equal((await visible()).revision, old.rows[0].revision);
+  const reopened = (await custA.client.fetch(confirmPath, {
+    action: "reopen", revision: legacy.revision, reason: "Please finish the pending visit.",
+  })).body;
+  assert.equal(reopened.id, tStored.body.id);
+  const continued = (await admin.fetch(desk)).body;
+  assert.equal(continued.review_result_pending, true);
+  assert.equal(continued.collaborations.filter((job: {linked_entity_type:string}) =>
+    job.linked_entity_type === "report_correction_cases").length, 1);
+
   // A real limitation is a valid decision, not a retest. The customer still
   // needs a confirmed public result before they can close this ticket.
   const outboundDesk = "/staff/support/tickets/" + tOut.body.id;
