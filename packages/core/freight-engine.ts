@@ -962,6 +962,11 @@ export async function runFreightQuoteEngine(
   },
   input: z.infer<typeof calculateFreightInputSchema>,
 ) {
+  // A template capability is an internal pricing input, not proof of a
+  // warehouse's current policy or a customer's accepted appointment.
+  if(opts.quote_kind!=="staff_preview")guard(!input.pickup_requested && !input.self_pickup_requested,
+    "DISPATCH_CHANNEL_DISABLED","Customer-arranged pickup requires an eligible warehouse and an appointment, not a carrier estimate.",409);
+
   // 1. Resolve template version
   let versionRow:
     | {
@@ -1525,7 +1530,8 @@ export async function listPublicFreightTemplates(db: Pick<DB, "query">, includeP
     `select t.id as template_id, t.code, t.name_zh, t.name_en, t.carrier_code, t.carrier_name_zh, t.carrier_name_en,
             t.service_tier, t.public_visible, t.is_default,
             v.id as template_version_id, v.version, v.billing_mode, v.parcel_scope, v.volumetric_divisor,
-            v.volumetric_weight_policy, v.supports_pickup, v.supports_self_pickup,
+            v.volumetric_weight_policy,
+            ${includePrivateOrCost ? "v.supports_pickup,v.supports_self_pickup" : "false AS supports_pickup,false AS supports_self_pickup"},
             v.handling_fee_sell_cny_cents, v.min_charge_sell_cny_cents, v.pickup_fee_sell_cny_cents,
             v.pickup_fee_mode, v.self_pickup_discount_cny_cents, v.max_weight_kg_micro::text,
             v.max_volume_cbm_micro::text, v.max_single_edge_mm, v.note_zh, v.note_en, v.effective_at

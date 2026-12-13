@@ -49,8 +49,6 @@ export function PublicShippingCalculator() {
   const [heightCm, setHeightCm] = useState("25");
   const [volumeCbm, setVolumeCbm] = useState("");
   const [parcelCount, setParcelCount] = useState("1");
-  const [pickupRequested, setPickupRequested] = useState(false);
-  const [selfPickupRequested, setSelfPickupRequested] = useState(false);
 
   const [result, setResult] = useState<Row | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -82,8 +80,6 @@ export function PublicShippingCalculator() {
         province_id: provinceId || undefined,
         prefecture_id: prefectureId || undefined,
         county_id: countyId || undefined,
-        pickup_requested: activeTemplate.supports_pickup ? pickupRequested : false,
-        self_pickup_requested: activeTemplate.supports_self_pickup ? selfPickupRequested : false,
         parcels,
       });
       setResult(out);
@@ -120,8 +116,6 @@ export function PublicShippingCalculator() {
               value={activeTemplate?.template_id ?? ""}
               onChange={(e) => {
                 setSelectedTemplateId(e.target.value);
-                setPickupRequested(false);
-                setSelfPickupRequested(false);
                 setResult(null);
               }}
             >
@@ -220,32 +214,6 @@ export function PublicShippingCalculator() {
         )}
 
         <div className="actions">
-          {activeTemplate?.supports_pickup && (
-            <label className="check">
-              <input
-                type="checkbox"
-                checked={pickupRequested}
-                onChange={(e) => {
-                  setPickupRequested(e.target.checked);
-                  if (e.target.checked) setSelfPickupRequested(false);
-                }}
-              />
-              <span>{isZh ? "上门取件 (+取件费)" : "Carrier Pickup (+fee)"}</span>
-            </label>
-          )}
-          {activeTemplate?.supports_self_pickup && (
-            <label className="check">
-              <input
-                type="checkbox"
-                checked={selfPickupRequested}
-                onChange={(e) => {
-                  setSelfPickupRequested(e.target.checked);
-                  if (e.target.checked) setPickupRequested(false);
-                }}
-              />
-              <span>{isZh ? "仓库自提 (-自提减免)" : "Self-Pickup (-discount)"}</span>
-            </label>
-          )}
           <Action run={runPreview} primary>
             {isZh ? "立即试算运费" : "Calculate Shipping Preview"}
           </Action>

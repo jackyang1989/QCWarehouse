@@ -672,17 +672,31 @@ test("T48-3 (§62.2 / T50 / Fail-Closed): missing dims, over-limit, pickup/self-
     },
   });
 
-  // Verify supports_pickup=true works & supports_self_pickup=false fails
+  // Public and generic customer estimates have no eligible warehouse or
+  // appointment; published template capabilities do not open these channels.
+  const exposed = await anonClient.fetch("/public/shipping-rates/templates");
+  const capabilities = exposed.body.templates.find((v:{template_id:string})=>v.template_id===tplSwitches.template.id);
+  assert.equal(capabilities.supports_pickup,false);
+  assert.equal(capabilities.supports_self_pickup,false);
+  for (const [client,url] of [[anonClient,"/public/shipping-rates/calculate"],[custA.client,"/me/shipping-rates/calculate"]] as const) {
+    for (const requested of [{pickup_requested:true},{self_pickup_requested:true}]) {
+      const out=await client.fetch(url,{template_id:tplSwitches.template.id,...szBaoan,...requested,parcels:[{weight_kg:1}]},"POST",409);
+      assert.equal(out.body.error.code,"DISPATCH_CHANNEL_DISABLED");
+    }
+  }
+
+  // Internal pricing previews still exercise both real template switches and
+  // the same exact fee/discount arithmetic, but confer no custody authority.
   assert.equal(tplSwitches.template.supports_self_pickup, false);
-  const selfPickupFail = await anonClient.fetch(
-    "/public/shipping-rates/calculate",
+  const selfPickupFail = await financeStaff.client.fetch(
+    "/staff/admin/freight/calculate",
     { template_id: tplSwitches.template.id, ...szBaoan, self_pickup_requested: true, parcels: [{ weight_kg: 1 }] },
     "POST",
     422,
   );
   assert.equal(selfPickupFail.body.error.code, "FREIGHT_SELF_PICKUP_UNSUPPORTED");
 
-  const pickupOk = await anonClient.fetch("/public/shipping-rates/calculate", {
+  const pickupOk = await financeStaff.client.fetch("/staff/admin/freight/calculate", {
     template_id: tplSwitches.template.id,
     ...szBaoan,
     pickup_requested: true,
@@ -726,15 +740,15 @@ test("T48-3 (§62.2 / T50 / Fail-Closed): missing dims, over-limit, pickup/self-
       rules: [{ match_scope: "default", rule_kind: "rate", first_unit: 1, extra_step: 1, first_sell_cny_cents: 1000, extra_sell_cny_cents: 200, first_cost_cny_cents: 500, extra_cost_cny_cents: 100 }],
     },
   });
-  const pickupFail = await anonClient.fetch(
-    "/public/shipping-rates/calculate",
+  const pickupFail = await financeStaff.client.fetch(
+    "/staff/admin/freight/calculate",
     { template_id: selfPickTpl.template.id, ...szBaoan, pickup_requested: true, parcels: [{ weight_kg: 1 }] },
     "POST",
     422,
   );
   assert.equal(pickupFail.body.error.code, "FREIGHT_PICKUP_UNSUPPORTED");
 
-  const spRes = await anonClient.fetch("/public/shipping-rates/calculate", {
+  const spRes = await financeStaff.client.fetch("/staff/admin/freight/calculate", {
     template_id: selfPickTpl.template.id,
     ...szBaoan,
     self_pickup_requested: true,
