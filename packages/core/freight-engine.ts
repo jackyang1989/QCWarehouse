@@ -1596,6 +1596,8 @@ export async function issueFormalDispatchFreightQuote(
     effective.permissions.includes("logistics.cost_read") ||
     effective.permissions.includes("finance.read_cost_profit");
 
+  const owner = await one<{org_id:string}>(db,"SELECT org_id FROM dispatch_batches WHERE id=$1",[batchId]);
+  await lock(db, "org:" + owner.org_id);
   const batch = await one<{
     id: string;
     org_id: string;
@@ -1604,7 +1606,6 @@ export async function issueFormalDispatchFreightQuote(
     address_snapshot_id: string | null;
     destination_snapshot: unknown;
   }>(db, `select * from dispatch_batches where id = $1 for update`, [batchId]);
-  await lock(db, `org:${batch.org_id}`);
   revision(batch.revision, input.revision);
 
   const prev =
@@ -1738,6 +1739,8 @@ export async function issueFormalDispatchFreightQuote(
     sell_cny_cents: quoteResult.sell_cny_cents,
     sell_usd_cents: quoteResult.sell_usd_cents,
   });
+  const {continueLegacyStorage} = await import("./dispatch");
+  await continueLegacyStorage(db,batchId,"customer",actor.id);
   await event(db, "dispatch.quoted", { batch_id: batchId, quote_id: dq.quote_id });
 
   return stripSensitiveFreightCostFields(

@@ -825,6 +825,16 @@ test("T66-2 (SHP-03 / UX-W10): Per-carton scan handover, partial batch handover,
   const hoEvidence1 = await createReadyMedia("dispatch", whAdmin1.userId);
   const hoEvidence2 = await createReadyMedia("dispatch", whAdmin1.userId);
 
+  const early = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/handover`, {
+      scanned_carton_code:packed.cartons[0]!.internal_label_code, carrier_code:"zto",tracking_no:wbCarton1,
+      evidence_ids:[hoEvidence1],handed_at:new Date(Date.now()-86400000).toISOString(),
+    },"POST",422);
+  assert.equal(early.body.error.code,"HANDOVER_TIME_INVALID");
+  assert.equal((await pool.query("SELECT 1 FROM shipments WHERE batch_id=$1",[packed.dispatchBatchId])).rowCount,0);
+  assert.equal((await pool.query("SELECT 1 FROM storage_custody_clocks WHERE id=ANY($1::uuid[]) AND stopped_at IS NOT NULL",
+    [liveClocks.map(c=>c.id)])).rowCount,0);
+
   // 1. Wrong carton barcode scan -> 409 CARTON_SCAN_MISMATCH + persisted scan log
   const wrongBarcode = await whAdmin1.client.fetch(
     `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/handover`,

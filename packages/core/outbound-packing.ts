@@ -786,6 +786,20 @@ export async function createCrossOrderConsolidationPlan(db: DB, actor: Actor, ra
     await assertWarehouseAccess(db, actor, warehouseId);
   }
 
+  if (actor.kind === "customer") {
+    if (!input.pre_report_exit_reason) {
+      guard(lockedItems.every(it=>it.identity_state === "identified"),"ITEM_FROZEN_OR_BLOCKED",
+        "Confirm item identity before requesting ordinary dispatch.",409);
+    }
+    if (input.address_book_id && input.address_snapshot_id) {
+      const entry = (await db.query<{ current: boolean }>(
+        `SELECT latest_snapshot_id=$3 AS current FROM customer_address_book
+          WHERE id=$1 AND org_id=$2 AND status='active' FOR SHARE`,
+        [input.address_book_id,orgId,input.address_snapshot_id],
+      )).rows[0];
+      guard(entry?.current,"ADDRESS_SNAPSHOT_MISMATCH","Select the latest snapshot of the current address.",409);
+    }
+  }
   const channelPolicy = await readWarehouseChannelPolicyInternal(db, warehouseId);
   const channelEnabled = Boolean(channelPolicy[input.exit_channel]);
   if (!channelEnabled) {
@@ -805,6 +819,8 @@ export async function createCrossOrderConsolidationPlan(db: DB, actor: Actor, ra
       "Prepaid seller label metadata is only valid for 'return_to_seller'.",
       422,
     );
+    guard(input.prepaid_label_info.return_deadline_at, "PREPAID_LABEL_REVIEW_REQUIRED",
+      "Provide the seller's actual deadline before requesting a prepaid return.", 422);
     if (input.prepaid_label_info.return_deadline_at) {
       guard(
         new Date(input.prepaid_label_info.return_deadline_at).getTime() > Date.now(),
@@ -1184,6 +1200,7 @@ async function loadJobFullDetail(db: DB, jobRow: Record<string, unknown>, includ
   }
   return {
     job: customer ? jobRow : packingSummary(jobRow),
+    ...(customer ? {} : { prepaid_label_review: await prepaidLabelReview(db,jobRow) }),
     pick_list: items.map((it, idx) => ({
       ...it,
       pick_sequence: idx + 1,
@@ -1402,6 +1419,10 @@ export async function recordPickScanIsolated(actor: Actor, jobId: string, rawInp
 async function prepaidScope(db: DB, jobId: string, info: Record<string, unknown>) {
   if (!info.verified_by || !info.verified_at || info.verified !== true ||
       !(Date.parse(String(info.return_deadline_at)) > Date.now())) return null;
+  return prepaidParcelBinding(db,jobId,info);
+}
+
+async function prepaidParcelBinding(db: DB, jobId: string, info: Record<string,unknown>) {
   const rows = (await db.query<{ scope: Record<string, unknown> }>(
     `SELECT jsonb_build_object('job',j.id,'revision',j.revision,'org',j.org_id,'batch',b.id,
               'address_id',b.address_snapshot_id,'destination',b.destination_snapshot,
@@ -1425,6 +1446,40 @@ async function prepaidScope(db: DB, jobId: string, info: Record<string, unknown>
   return createHash("sha256").update(canonicalJson({ label, scope: rows[0]!.scope })).digest("hex");
 }
 
+async function prepaidLabelReview(db: DB, job: Record<string, unknown>) {
+  const info = job.prepaid_label_info as Record<string,unknown> | null;
+  if (!info || job.exit_channel !== "return_to_seller") return null;
+  const checked = new Date();
+  const result = (state: string, can_verify=false, can_reject=false) =>
+    ({state,can_verify,can_reject,checked_at:checked.toISOString()});
+  const jobId = String(job.id);
+  if (["cancelled","superseded"].includes(String(job.status)) || !(await db.query(
+      "SELECT 1 FROM dispatch_batch_items WHERE batch_id=$1 AND released_at IS NULL LIMIT 1",
+      [job.dispatch_batch_id])).rowCount) return result("closed");
+  const deadline = Date.parse(String(info.return_deadline_at));
+  if (!Number.isFinite(deadline)) return result("missing_deadline");
+  if (deadline <= checked.getTime()) return result("seller_expired");
+  const scope = await prepaidParcelBinding(db,jobId,info);
+  const verified = scope && scope === info.verified_scope_sha256 && info.verified === true && info.verified_by && info.verified_at;
+  if (job.status !== "quoted_pending_payment") {
+    if (!scope) return result("awaiting_seal");
+    return result(verified ? "verified" : "review_required",true,true);
+  }
+  if (!verified || !job.active_quote_version_id) return result("not_releasable");
+  const verdict = await evaluateOutboundJobReleaseEligibility(db,jobId);
+  if (!verdict.blockers.some(b=>b.code === "PREPAID_LABEL_REVIEW_REQUIRED")) return result("verified");
+  if (verdict.blockers.every(b=>b.code === "PREPAID_LABEL_REVIEW_REQUIRED") &&
+      await sameExpiredPrepaidQuote(db,job,info)) return result("reverify_paid",true);
+  return result("not_releasable");
+}
+
+async function sameExpiredPrepaidQuote(db: DB, job: Record<string,unknown>, info: Record<string,unknown>) {
+  return Boolean((await db.query(`SELECT 1 FROM dispatch_quote_versions
+     WHERE id=$1 AND batch_id=$2 AND expires_at<=clock_timestamp()
+       AND snapshot->>'billing_mode'='prepaid_seller_label' AND snapshot->'prepaid_label_info'=$3::jsonb`,
+    [job.active_quote_version_id,job.dispatch_batch_id,info])).rowCount);
+}
+
 export async function verifyPrepaidSellerLabel(
   db: DB,
   actor: Actor,
@@ -1444,7 +1499,7 @@ export async function verifyPrepaidSellerLabel(
   await assertWarehouseAccess(db, actor, String(job.warehouse_id));
   guard(job.exit_channel === "return_to_seller", "INVALID_STATE", "Prepaid label verification only applies to return_to_seller jobs.", 409);
   guard(
-    !["cancelled", "superseded", "quoted_pending_payment"].includes(String(job.status)),
+    !["cancelled", "superseded"].includes(String(job.status)),
     "INVALID_STATE",
     `Cannot verify prepaid label in job status '${job.status}'.`,
     409,
@@ -1454,6 +1509,25 @@ export async function verifyPrepaidSellerLabel(
 
   if (existingInfo.return_deadline_at && new Date(String(existingInfo.return_deadline_at)).getTime() <= Date.now()) {
     throw new Problem("RETURN_DEADLINE_EXPIRED", "Seller return deadline has expired; obtain an updated seller authorization.", 409);
+  }
+  if (job.status === "quoted_pending_payment") {
+    // After payment only a review of the SAME seller authorization is legal.
+    // Never mutate the original quote, extend the seller's expiry, change the
+    // package/address or create another charge for an internal quote timeout.
+    const scope = await prepaidScope(db,jobId,existingInfo);
+    const verdict = await evaluateOutboundJobReleaseEligibility(db,jobId,{lockRows:true});
+    guard(input.verified && scope && scope === existingInfo.verified_scope_sha256 &&
+      (!input.prepaid_label_media_id || input.prepaid_label_media_id === existingInfo.prepaid_label_media_id) &&
+      (!input.seller_address_text || input.seller_address_text === existingInfo.seller_address_text) &&
+      verdict.blockers.length > 0 && verdict.blockers.every(b => b.code === "PREPAID_LABEL_REVIEW_REQUIRED") &&
+      await sameExpiredPrepaidQuote(db,job,existingInfo),
+      "PREPAID_LABEL_REVIEW_REQUIRED","Review the original paid quote, carton, seller label and deadline.",409);
+    await audit(db,actor,"revalidate_prepaid_for_handover","outbound_pick_pack_job",jobId,{
+      quote_id:job.active_quote_version_id,scope,note:input.note,
+    });
+    const restored = await syncOutboundJobRelease(db,{job_id:jobId,org_id:String(job.org_id)},actor);
+    guard(restored.eligible,"PREPAID_LABEL_REVIEW_REQUIRED","Reconfirm the current release conditions.",409);
+    return loadJobFullDetail(db,job,await resolveCanReadCost(db,actor));
   }
   const mediaId = input.prepaid_label_media_id ?? (existingInfo.prepaid_label_media_id as string | undefined);
   if (mediaId) {
@@ -2584,16 +2658,25 @@ export async function evaluateOutboundJobReleaseEligibility(
   if (job.active_quote_version_id && remainingItemIds.length) {
     const q = (await db.query<{ amount_cents: number; mode: string; current_label: boolean; valid: boolean }>(
       `SELECT amount_cents, snapshot->>'billing_mode' AS mode,
-         (snapshot->'prepaid_label_info')=$3::jsonb AS current_label, expires_at>clock_timestamp() AS valid
-         FROM dispatch_quote_versions WHERE id=$1 AND batch_id=$2`,
-      [job.active_quote_version_id,job.dispatch_batch_id,job.prepaid_label_info],
+         (snapshot->'prepaid_label_info')=$3::jsonb AS current_label,
+         (expires_at>clock_timestamp() OR EXISTS (
+           SELECT 1 FROM audit_events e WHERE e.entity_id=$4 AND e.actor_type='staff'
+             AND e.action='revalidate_prepaid_for_handover' AND e.at>=q.expires_at
+             AND e.after->>'quote_id'=q.id::text AND e.after->>'scope'=q.snapshot->'prepaid_label_info'->>'verified_scope_sha256'
+         )) AS valid
+         FROM dispatch_quote_versions q WHERE id=$1 AND batch_id=$2`,
+      [job.active_quote_version_id,job.dispatch_batch_id,job.prepaid_label_info,job.id],
     )).rows[0];
     if (q?.mode === "prepaid_seller_label" || job.prepaid_label_info) {
       const scope = job.prepaid_label_info && await prepaidScope(db,job.id,job.prepaid_label_info);
+      // Expiry blocks physical release, not a second bill or resumption of
+      // customer time on a previously verified zero-price shipment.
+      validZeroPrepaid = Boolean(q?.mode === "prepaid_seller_label" && q.current_label &&
+        Number(q.amount_cents) === 0 && job.prepaid_label_info?.verified && job.prepaid_label_info.verified_scope_sha256);
       if (!(scope && scope === job.prepaid_label_info?.verified_scope_sha256 &&
             q?.mode === "prepaid_seller_label" && q.current_label && q.valid)) {
         blockers.push({code:"PREPAID_LABEL_REVIEW_REQUIRED",message:"Check the current seller label, carton, quote and deadline."});
-      } else validZeroPrepaid = Number(q.amount_cents) === 0;
+      }
     }
   }
   if (reqObIds.length === 0) {
@@ -2905,7 +2988,8 @@ export async function syncOutboundJobRelease(
   if (boundary && verdict.remaining_item_count > 0) {
     // A warehouse freeze isn't an unpaid customer balance. Keep paid time
     // stopped while operations resolves it, but do relock physical release.
-    const settled = verdict.blockers.every(b => b.code === "ITEM_FROZEN_OR_BLOCKED" || b.code === "PACKING_INCOMPLETE");
+    const settled = verdict.blockers.every(b =>
+      ["ITEM_FROZEN_OR_BLOCKED","PACKING_INCOMPLETE","PREPAID_LABEL_REVIEW_REQUIRED"].includes(b.code));
     await setOutboundStoragePhase(db,boundary,settled ? "handover" : "customer",actor?.id ?? null);
   }
   return verdict;

@@ -1177,6 +1177,141 @@ type HandoverOutcome =
   | { ok: true; data: Record<string, unknown> }
   | { ok: false; code: string; message: string; status: number; detail?: Record<string, unknown> };
 
+// Backfill is allowed, but only within the chronology of the same batch,
+// physical item, parcel and actual authorization. A request timestamp, state
+// flag, or the last update time of a mutable row is not a payment receipt.
+export async function assertHandoverFacts(db: DB, params: {
+  batchId: string; orgId: string; itemIds: string[]; handed: Date; obligationIds: string[];
+  parcel: { jobId: string; cartonId: string; quoteId: string } |
+          { shipmentId: string; paidAt: Date; acceptedAt: Date; quoteId: string };
+}) {
+  const p = params.parcel;
+  const times: (Date | null)[] = [];
+  const items = (await db.query<{
+    received_at: Date | null; authorized_at: Date | null; returned_at: Date | null; started_at: Date | null;
+  }>(
+    `SELECT w.received_at,
+      CASE WHEN pg_input_is_valid(d.authorization_snapshot->>'authorized_at','timestamptz')
+        THEN (d.authorization_snapshot->>'authorized_at')::timestamptz END AS authorized_at,
+      (SELECT max(r.received_at) FROM outbound_shipment_return_receipts r
+        WHERE r.org_id=w.org_id AND w.id=ANY(r.returned_item_ids)) AS returned_at,
+      (SELECT max(c.free_started_at) FROM storage_custody_clocks c WHERE c.warehouse_item_id=w.id
+        AND c.status NOT IN ('dispatched_stopped','cancelled_stopped')) AS started_at
+     FROM dispatch_batch_items bi JOIN warehouse_items w ON w.id=bi.item_id AND w.org_id=bi.org_id
+     JOIN disposition_requests d ON d.id=bi.disposition_id AND d.item_id=w.id AND d.org_id=w.org_id
+     WHERE bi.batch_id=$1 AND bi.org_id=$2 AND bi.released_at IS NULL AND bi.item_id=ANY($3::uuid[])`,
+    [params.batchId,params.orgId,params.itemIds],
+  )).rows;
+  guard(items.length === params.itemIds.length && items.length > 0,"PACK_MISMATCH","Check the physical shipment membership.",409);
+  for (const it of items) {
+    times.push(it.received_at,it.authorized_at);
+    if (it.returned_at) times.push(it.returned_at);
+    if (it.started_at) times.push(it.started_at);
+  }
+  if ("jobId" in p) {
+    const t = await one<{ sealed: Date | null; quoted: Date | null; reviewed: Date | null }>(db,
+      `SELECT (SELECT max(created_at) FROM outbound_pick_scan_events
+          WHERE job_id=$1 AND carton_id=$2 AND event_type='carton_sealed') AS sealed,
+         max(at) FILTER (WHERE action='issue_actual_pack_formal_quote') AS quoted,
+         max(at) FILTER (WHERE action='revalidate_prepaid_for_handover') AS reviewed
+       FROM audit_events WHERE entity_id=$1 AND actor_type='staff' AND after->>'quote_id'=$3`,
+      [p.jobId,p.cartonId,p.quoteId]);
+    times.push(t.sealed,t.quoted);
+    if (t.reviewed) times.push(t.reviewed);
+  } else {
+    const t = await one<{ packed: Date | null; quoted: Date | null }>(db,
+      `SELECT max(at) FILTER (WHERE action='pack_shipment' AND entity_id=$1) AS packed,
+              max(at) FILTER (WHERE action IN ('quote_batch','quote_batch_five_mode_freight')
+               AND entity_id=$2 AND after->>'quote_id'=$3) AS quoted
+       FROM audit_events WHERE actor_type='staff' AND entity_id IN ($1,$2)`, [p.shipmentId,params.batchId,p.quoteId]);
+    times.push(t.packed,t.quoted,p.paidAt,p.acceptedAt);
+  }
+  if (params.obligationIds.length) {
+    const receipts = (await db.query<{ settled: Date | null }>(
+      `SELECT CASE WHEN o.applied_payment_intent_id IS NOT NULL THEN (
+           SELECT s.paid_at FROM billing_payment_allocations a
+             JOIN billing_statements s ON s.id=a.statement_id AND s.applied_payment_intent_id=a.payment_intent_id
+            WHERE a.payment_intent_id=o.applied_payment_intent_id AND a.obligation_id=o.id AND a.org_id=o.org_id
+              AND a.currency=o.currency AND a.allocated_cents=o.amount_cents
+         ) WHEN pg_input_is_valid(o.free_authorization->>'authorized_at','timestamptz')
+           THEN (o.free_authorization->>'authorized_at')::timestamptz END AS settled
+       FROM receivable_obligations o WHERE o.org_id=$1 AND o.id=ANY($2::uuid[])
+         AND o.state='paid' AND o.voided_at IS NULL`,
+      [params.orgId,params.obligationIds],
+    )).rows;
+    if (receipts.length !== params.obligationIds.length) times.push(null);
+    times.push(...receipts.map(r=>r.settled));
+  }
+  guard(times.every(t=>t && Number.isFinite(t.getTime())),"HANDOVER_EVIDENCE_REQUIRED",
+    "Verify the receipt, authorization, packing, quote and settlement times before physical handover.",409);
+  const at = params.handed.getTime();
+  guard(Number.isFinite(at) && at<=Date.now()+300000 && times.every(t=>at>=t!.getTime()),
+    "HANDOVER_TIME_INVALID","Handover cannot precede receipt, packing, approval or settlement, or be in the future.",422);
+}
+
+export async function stopHandedClock(
+  db: DB, actor: Actor, orgId: string, itemId: string, handedIso: string, reference: string,
+) {
+  // Stop any live storage custody clock for this item (dispatched_stopped)
+  const liveClock = (
+    await db.query<{ id: string; status: string; free_until_at: string }>(
+      `SELECT id, status, free_until_at::text
+       FROM storage_custody_clocks
+       WHERE warehouse_item_id = $1
+         AND status NOT IN ('dispatched_stopped', 'cancelled_stopped')
+       FOR UPDATE`,
+      [itemId],
+    )
+  ).rows[0];
+  if (liveClock) {
+    await db.query(
+      `UPDATE storage_billing_segments
+       SET effective_to = GREATEST(effective_from, $2::timestamptz)
+       WHERE clock_id = $1 AND effective_to IS NULL`,
+      [liveClock.id, handedIso],
+    );
+    const stopped = await one<{deadline: string}>(db,
+      `WITH hold AS (
+         SELECT id, CASE WHEN paused_started_at IS NULL THEN interval '0'
+                   ELSE greatest(interval '0',$2::timestamptz-paused_started_at) END AS delta
+           FROM storage_custody_clocks WHERE id=$1
+       ) UPDATE storage_custody_clocks sc
+       SET status = 'dispatched_stopped',
+           free_until_at = free_until_at + delta,
+           accumulated_platform_paused_seconds = accumulated_platform_paused_seconds + floor(extract(epoch FROM delta))::bigint,
+           paused_started_at = NULL,
+           paused_responsibility = NULL,
+           stopped_at = $2::timestamptz,
+           stop_reason = $3,
+           updated_at = now()
+       FROM hold WHERE sc.id = hold.id RETURNING sc.free_until_at::text AS deadline`,
+      [liveClock.id, handedIso, `outbound_carton_handover:${reference}`],
+    );
+    await db.query(
+      `INSERT INTO storage_clock_events (
+         clock_id, org_id, warehouse_item_id, event_type, previous_status, new_status,
+         responsibility, effective_at, free_until_before, free_until_after, actor_id, reason
+       ) VALUES (
+         $1, $2, $3, 'stop_dispatched', $4, 'dispatched_stopped',
+         'system', $5::timestamptz, $6::timestamptz, $9::timestamptz, $7, $8
+       )`,
+      [
+        liveClock.id,
+        orgId,
+        itemId,
+        liveClock.status,
+        handedIso,
+        liveClock.free_until_at,
+        actor.id,
+        `Physical handover of carton ${reference}`,
+        stopped.deadline,
+      ],
+    );
+    return liveClock.id;
+  }
+  return null;
+}
+
 async function executeHandoverCartonByScan(
   db: DB,
   actor: Actor,
@@ -1384,6 +1519,11 @@ async function executeHandoverCartonByScan(
     }
   }
 
+  await assertHandoverFacts(db,{
+    batchId:batch.id,orgId:job.org_id,itemIds:carton.item_ids,handed:handedDate,
+    obligationIds:eligibility.required_obligation_ids,
+    parcel:{jobId,cartonId,quoteId:eligibility.active_quote_version_id!},
+  });
   const resolvedCarrierRaw = parsed.carrier_code ?? existingDispatch?.carrier_code ?? undefined;
   // A booking is not evidence that the carrier label on this carton was scanned.
   const resolvedTrackingRaw = parsed.tracking_no;
@@ -1628,63 +1768,8 @@ async function executeHandoverCartonByScan(
       actor.id,
     ]);
 
-    // Stop any live storage custody clock for this item (dispatched_stopped)
-    const liveClock = (
-      await db.query<{ id: string; status: string; free_until_at: string }>(
-        `SELECT id, status, free_until_at::text
-         FROM storage_custody_clocks
-         WHERE warehouse_item_id = $1
-           AND status NOT IN ('dispatched_stopped', 'cancelled_stopped')
-         FOR UPDATE`,
-        [it.item_id],
-      )
-    ).rows[0];
-    if (liveClock) {
-      await db.query(
-        `UPDATE storage_billing_segments
-         SET effective_to = GREATEST(effective_from, $2::timestamptz)
-         WHERE clock_id = $1 AND effective_to IS NULL`,
-        [liveClock.id, handedIso],
-      );
-      const stopped = await one<{deadline: string}>(db,
-        `WITH hold AS (
-           SELECT id, CASE WHEN paused_started_at IS NULL THEN interval '0'
-                     ELSE greatest(interval '0',$2::timestamptz-paused_started_at) END AS delta
-             FROM storage_custody_clocks WHERE id=$1
-         ) UPDATE storage_custody_clocks sc
-         SET status = 'dispatched_stopped',
-             free_until_at = free_until_at + delta,
-             accumulated_platform_paused_seconds = accumulated_platform_paused_seconds + floor(extract(epoch FROM delta))::bigint,
-             paused_started_at = NULL,
-             paused_responsibility = NULL,
-             stopped_at = $2::timestamptz,
-             stop_reason = $3,
-             updated_at = now()
-         FROM hold WHERE sc.id = hold.id RETURNING sc.free_until_at::text AS deadline`,
-        [liveClock.id, handedIso, `outbound_carton_handover:${carton.carton_no}`],
-      );
-      await db.query(
-        `INSERT INTO storage_clock_events (
-           clock_id, org_id, warehouse_item_id, event_type, previous_status, new_status,
-           responsibility, effective_at, free_until_before, free_until_after, actor_id, reason
-         ) VALUES (
-           $1, $2, $3, 'stop_dispatched', $4, 'dispatched_stopped',
-           'system', $5::timestamptz, $6::timestamptz, $9::timestamptz, $7, $8
-         )`,
-        [
-          liveClock.id,
-          job.org_id,
-          it.item_id,
-          liveClock.status,
-          handedIso,
-          liveClock.free_until_at,
-          actor.id,
-          `Physical handover of carton ${carton.carton_no}`,
-          stopped.deadline,
-        ],
-      );
-      stoppedClockIds.push(liveClock.id);
-    }
+    const clockId = await stopHandedClock(db,actor,job.org_id,it.item_id,handedIso,carton.carton_no);
+    if (clockId) stoppedClockIds.push(clockId);
   }
 
   const remainingUnreleased = await one<{ cnt: number }>(

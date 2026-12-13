@@ -485,6 +485,21 @@ test("T61-1 (SHP-01 / T79): Cross-order 17-item consolidation, 18th seller retur
     [randomUUID(), `GSB-61-${randomUUID().slice(0, 5)}`, custA.orgId, gsbOrd.itemIds[0], gsbOrd.orderId, wh1Id, sha256("gsb61"), superAdmin.userId],
   );
 
+  for (const state of ["pending","mismatch"]) {
+    await pool.query("UPDATE warehouse_items SET identity_state=$2 WHERE id=$1",[o1.itemIds[0],state]);
+    const badIdentity = await custA.client.fetch("/me/dispatch/consolidate",{
+      item_ids:[o1.itemIds[0]],exit_channel:"to_forwarder",address_book_id:forwarderBookId,
+    },"POST",409);
+    assert.equal(badIdentity.body.error.code,"ITEM_FROZEN_OR_BLOCKED");
+  }
+  await pool.query("UPDATE warehouse_items SET identity_state='identified' WHERE id=$1",[o1.itemIds[0]]);
+  const sellerSnapshot = (await pool.query("SELECT latest_snapshot_id FROM customer_address_book WHERE id=$1",[sellerBookId])).rows[0];
+  const mismatch = await custA.client.fetch("/me/dispatch/consolidate",{
+    item_ids:[o1.itemIds[0]],exit_channel:"to_forwarder",address_book_id:forwarderBookId,
+    address_snapshot_id:sellerSnapshot.latest_snapshot_id,
+  },"POST",409);
+  assert.equal(mismatch.body.error.code,"ADDRESS_SNAPSHOT_MISMATCH");
+
   // Reject cross-org mix
   const crossOrgFail = await custA.client.fetch(
     "/me/dispatch/consolidate",
@@ -719,6 +734,21 @@ test("T61-3 (R07 / §62.1 Prepaid Label & Switches): Channel defaults/MFA toggle
   );
   assert.equal(pickupDisabled.body.error.code, "DISPATCH_CHANNEL_DISABLED");
 
+  const waiting = (await whAdmin1.client.fetch(`/staff/warehouse/items/${uninspOrd.itemIds[0]}/waiting-clock`,{
+    reason:"Warehouse seller return waiting fixture",free_days_override:15,
+  },"POST",201)).body;
+  const readClock = async () => (await pool.query("SELECT * FROM storage_custody_clocks WHERE id=$1",[waiting.id])).rows[0];
+  for (const deadline of [undefined,new Date(Date.now()-60000).toISOString()]) {
+    const denied = await custA.client.fetch("/me/dispatch/consolidate",{
+      item_ids:uninspOrd.itemIds,exit_channel:"return_to_seller",pre_report_exit_reason:"wrong_item_received",
+      address_book_id:sellerBookId,prepaid_label_info:{
+        carrier_code:"sf_express",waybill_no:"SF999888777666",return_deadline_at:deadline,
+      },
+    },"POST",deadline ? 409 : 422);
+    assert.equal(denied.body.error.code,deadline?"RETURN_DEADLINE_EXPIRED":"PREPAID_LABEL_REVIEW_REQUIRED");
+    assert.equal((await readClock()).status,"waiting_free");
+  }
+
   // Customer submitting prepaid_label_info with verified:true is FORCED to verified:false until staff verifies!
   const prepaidPlan = await custA.client.fetch(
     "/me/dispatch/consolidate",
@@ -740,6 +770,8 @@ test("T61-3 (R07 / §62.1 Prepaid Label & Switches): Channel defaults/MFA toggle
   );
   assert.equal(prepaidPlan.body.job.prepaid_label_info.verified, false, "Customer must never self-verify prepaid labels");
   const preJobId = String(prepaidPlan.body.job.id);
+  const review = async () => (await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}`)).body.prepaid_label_review;
+  assert.equal((await review()).state,"awaiting_seal");
   await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/pick-scan`, { scanned_code: uninspOrd.itemCodes[0] }, "POST", 200);
   const cPre = await whAdmin1.client.fetch(
     `/staff/packing/jobs/${preJobId}/cartons`,
@@ -749,6 +781,7 @@ test("T61-3 (R07 / §62.1 Prepaid Label & Switches): Channel defaults/MFA toggle
   );
   await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/cartons/${cPre.body.carton.id}/seal`, {}, "POST", 200);
 
+  assert.equal((await review()).state,"review_required");
   const notVerified = await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/formal-quote`,{},"POST",409);
   assert.equal(notVerified.body.error.code,"PREPAID_LABEL_REVIEW_REQUIRED");
   // Staff verifies prepaid seller label
@@ -759,6 +792,7 @@ test("T61-3 (R07 / §62.1 Prepaid Label & Switches): Channel defaults/MFA toggle
     200,
   );
   assert.equal(verifiedJob.body.job.prepaid_label_info.verified, true);
+  assert.equal(verifiedJob.body.prepaid_label_review.state,"verified");
 
   // Expired FX rate MUST be rejected with 422 FREIGHT_FX_UNAVAILABLE (no hardcoded fallback)
   await pool.query(`UPDATE freight_fx_rates SET effective_at = effective_at - interval '2 days', expires_at = now() - interval '1 hour'`);
@@ -783,6 +817,10 @@ test("T61-3 (R07 / §62.1 Prepaid Label & Switches): Channel defaults/MFA toggle
   await pool.query("UPDATE dispatch_quote_versions SET expires_at=now()-interval '1 minute' WHERE id=$1",
     [preQuoted.body.quote.quote_id]);
   assert((await verdict()).body.blockers.some((b:{code:string})=>b.code==="PREPAID_LABEL_REVIEW_REQUIRED"));
+  assert.equal((await review()).state,"not_releasable");
+  await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/verify-prepaid-label`,{
+    verified:true,note:"Cannot bypass the outstanding handling obligation",
+  },"POST",409);
   const reopened = await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/reopen-repack`,{
     reason:"New box and destination require a fresh seller label decision",
     new_destination:{recipient:"Seller",phone:"13800138061",address:"Confirmed new seller address"},
@@ -800,6 +838,33 @@ test("T61-3 (R07 / §62.1 Prepaid Label & Switches): Channel defaults/MFA toggle
   const requote = await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/formal-quote`,{},"POST",201);
   assert.equal(requote.body.quote.carrier_freight_usd_cents,0);
   assert.notEqual(requote.body.quote.quote_id,preQuoted.body.quote.quote_id);
+
+  assert.equal((await readClock()).status,"waiting_free");
+  await superAdmin.client.fetch(`/staff/billing/obligations/${requote.body.receivables[0].id}/free-authorization`,
+    {kind:"goodwill_waiver",reason:"Approved packaging fee waiver after platform delay"});
+  const settled = await readClock();
+  assert.equal(settled.status,"paused_platform");
+  await pool.query("UPDATE dispatch_quote_versions SET expires_at=now()-interval '1 minute' WHERE id=$1",
+    [requote.body.quote.quote_id]);
+  const locked = await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/verify-release`,{},"POST",409);
+  assert.equal(locked.body.error.code,"PREPAID_LABEL_REVIEW_REQUIRED");
+  const pending = await review();
+  assert.equal(pending.state,"reverify_paid");
+  assert.equal(pending.can_verify,true);
+  assert.equal(pending.can_reject,false);
+  assert.deepEqual(await readClock(),settled);
+  const renewed = await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/verify-prepaid-label`,{
+    verified:true,note:"Original seller label, same carton and destination, deadline remains in force",
+  });
+  assert.equal(renewed.body.prepaid_label_review.state,"verified");
+  assert.deepEqual(await readClock(),settled);
+  assert.deepEqual(renewed.body.job.active_receivable_ids,[requote.body.receivables[0].id]);
+  assert.equal(renewed.body.job.active_quote_version_id,requote.body.quote.quote_id);
+  assert.equal((await verdict()).body.eligible,true);
+  const wrongWaybill = await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/cartons/${redone.body.carton.id}/waybill`,{
+    external_channel:"seller_prepaid_label",carrier_code:"yto",tracking_no:"YTO999887766",
+  },"POST",409);
+  assert.equal(wrongWaybill.body.error.code,"PREPAID_LABEL_REVIEW_REQUIRED");
 
   // MFA check on channel switch update + toggle customer_self_pickup ON
   await noMfaWhAdmin1.client.fetch(

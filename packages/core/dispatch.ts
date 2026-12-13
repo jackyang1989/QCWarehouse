@@ -317,6 +317,7 @@ export async function confirmBatch(db:DB,actor:Actor,id:string,rev:number) {
   revision(b.revision,rev);guard(b.state==="draft","BATCH_UNAVAILABLE","The batch was already confirmed.");
   await db.query("update dispatch_batches set state='confirmed',revision=revision+1 where id=$1",[id]);
   await audit(db,actor,"confirm_dispatch","dispatch_batches",id);
+  await continueLegacyStorage(db,id,"packing",actor.id);
   return {batch_id:id,revision:rev+1};
 }
 const rateSchema=z.object({
@@ -432,6 +433,7 @@ export async function quoteBatch(
     [id,nextBatchRev,rateId,{parcels:planned,handling_cents:r.handling_cents,destination:b.destination_snapshot,quote_validity:validity.snapshot,...(manualReason?{manual_reason:manualReason.trim()}:{})},total,validity.expires_at]);
   await db.query("update dispatch_batches set state='quoted',revision=$2 where id=$1",[id,nextBatchRev]);
   await audit(db,actor,"quote_batch","dispatch_batches",id,{quote_id:q.quote_id,revision:q.revision});
+  await continueLegacyStorage(db,id,"customer",actor.id);
   await event(db,"dispatch.quoted",{batch_id:id,quote_id:q.quote_id});
   return q;
 }
@@ -589,6 +591,8 @@ export async function amendDispatchBatch(
       remove:[...removeSet],destination:nextDestination,snapshotId:nextSnapshotId,reason:input.reason,
       cancelled:members.every(m=>removeSet.has(m.item_id)),
     });
+  } else if (b.state!=="draft") {
+    await continueLegacyStorage(db,id,"customer",actor.id);
   }
 
   // Unpack any unshipped packed shipments if items or destination change
@@ -726,12 +730,89 @@ export const effectiveDispatchCharge=`c.voided_at is null and (c.free_authorizat
       join charge_items ic on ic.inspection_quote_id=iq.id join payments ip on ip.charge_item_id=ic.id
       join payment_disputes idisp on idisp.payment_id=ip.id where ca.charge_id=c.id and idisp.state<>'resolved_by_staff')`;
 async function paidBatch(db:DB,b:{id:string}) {
-  const q=(await db.query(`select q.*,c.id charge_id from dispatch_quote_versions q join charge_items c on c.dispatch_quote_id=q.id
-    where q.batch_id=$1 and ${effectiveDispatchCharge}
+  const q=(await db.query(`select q.*,c.id charge_id,
+       case when p.funds_received_at is not null then greatest(q.accepted_at,p.funds_received_at)
+            when pg_input_is_valid(c.free_authorization->>'authorized_at','timestamptz')
+              then (c.free_authorization->>'authorized_at')::timestamptz
+            when c.applied_payment_id is not null then
+             (select max(at) from audit_events where entity_id=c.id and action='payment_confirmed') end settled_at
+    from dispatch_quote_versions q join charge_items c on c.dispatch_quote_id=q.id
+    left join payments p on p.id=c.applied_payment_id and p.charge_item_id=c.id
+    where q.batch_id=$1 and q.revision=(select max(revision) from dispatch_quote_versions where batch_id=$1)
+      and ${effectiveDispatchCharge}
     order by q.revision desc limit 1`,[b.id])).rows[0];
   guard(q,"SHIPMENT_BLOCKED","The dispatch payment has an active dispute or refund block.");
   return q;
 }
+// A legacy batch carries an accepted charge rather than a pick-pack job.
+// Five-mode quoting also serves modern jobs: never apply both lifecycles.
+async function hasPackingJob(db:DB,batchId:string) {
+  return Boolean((await db.query("SELECT 1 FROM outbound_pick_pack_jobs WHERE dispatch_batch_id=$1 LIMIT 1",[batchId])).rowCount);
+}
+
+export async function continueLegacyStorage(db:DB,batchId:string,phase:"packing"|"customer"|"handover",actorId:string|null) {
+  const batch=await lockBatch(db,batchId);
+  if(await hasPackingJob(db,batchId)) return;
+  const {prepareOutboundStorage,setOutboundStoragePhase}=await import("./ordinary-storage");
+  let effectiveAt:Date|undefined;
+  if(phase==="handover") {
+    guard(batch.state==="paid","SHIPMENT_BLOCKED","Verify this dispatch payment before handover.");
+    const q=await paidBatch(db,{id:batchId});
+    effectiveAt=q.settled_at;
+    guard(effectiveAt && q.accepted_at && Number.isFinite(effectiveAt.getTime()),"HANDOVER_EVIDENCE_REQUIRED",
+      "Verify the accepted quote and payment or approved exemption timestamp before dispatch.",409);
+    // Pre-upgrade paid batches may have no custody marker. Only replay the
+    // provable initial pause on an unambiguous, single-quote history. Never
+    // bill at today's date for a warehouse wait after payment.
+    const older=(await db.query<{id:string; free_started_at:Date}>(
+      `SELECT c.warehouse_item_id AS id,c.free_started_at FROM storage_custody_clocks c
+        JOIN dispatch_batch_items bi ON bi.item_id=c.warehouse_item_id AND bi.org_id=c.org_id
+        WHERE bi.batch_id=$1 AND bi.released_at IS NULL
+          AND c.status IN ('free_active','waiting_free','overdue_accruing')
+          AND NOT EXISTS (SELECT 1 FROM storage_clock_events e WHERE e.clock_id=c.id
+            AND e.metadata->>'source'='outbound_dispatch' AND e.metadata->>'batch_id'=$1::text)`,
+      [batchId])).rows;
+    if(older.length) {
+      const proof=await one<{confirmed:Date|null;quoted:Date|null;ambiguous:boolean}>(db,
+        `SELECT max(at) FILTER (WHERE action='confirm_dispatch') AS confirmed,
+          max(at) FILTER (WHERE action IN ('quote_batch','quote_batch_five_mode_freight') AND after->>'quote_id'=$2) AS quoted,
+          count(*) FILTER (WHERE action='amend_dispatch_batch')>0 OR
+          count(*) FILTER (WHERE action IN ('quote_batch','quote_batch_five_mode_freight'))<>1 AS ambiguous
+         FROM audit_events WHERE entity_id=$1`,[batchId,q.id]);
+      guard(!proof.ambiguous && proof.confirmed && proof.quoted && proof.confirmed<=proof.quoted &&
+        proof.quoted<=effectiveAt && older.every(c=>c.free_started_at<=proof.confirmed!),
+        "HANDOVER_EVIDENCE_REQUIRED","Verify the historical request, quote and paid custody intervals before release.",409);
+      const ids=older.map(c=>c.id);
+      await setOutboundStoragePhase(db,await prepareOutboundStorage(db,batch.org_id,batchId,ids,proof.confirmed),"packing",null);
+      await setOutboundStoragePhase(db,await prepareOutboundStorage(db,batch.org_id,batchId,ids,proof.quoted),"customer",null);
+    }
+  }
+  const boundary=await prepareOutboundStorage(db,batch.org_id,batchId,undefined,effectiveAt);
+  await setOutboundStoragePhase(db,boundary,phase,actorId);
+}
+
+async function legacyReleaseObligations(db:DB,batchId:string,orgId:string,itemIds:string[]) {
+  const rows=(await db.query<{id:string;settled:boolean}>(
+    `SELECT o.id, (o.state='paid' AND (o.applied_payment_intent_id IS NOT NULL OR o.free_authorization IS NOT NULL)
+         AND NOT EXISTS (SELECT 1 FROM billing_refund_allocations a JOIN billing_refunds r ON r.id=a.refund_id
+           WHERE a.obligation_id=o.id AND r.state='approved')
+         AND NOT EXISTS (SELECT 1 FROM billing_payment_allocations a JOIN billing_disputes d ON d.payment_intent_id=a.payment_intent_id
+           WHERE a.obligation_id=o.id AND d.state NOT IN ('won','warning_closed','resolved_by_staff'))) AS settled
+       FROM receivable_obligations o WHERE o.org_id=$1 AND (o.dispatch_batch_id=$2 OR o.warehouse_item_id=ANY($3::uuid[]))
+         AND o.voided_at IS NULL AND o.state NOT IN ('cancelled','superseded')
+       ORDER BY o.id FOR UPDATE`,[orgId,batchId,itemIds])).rows;
+  guard(rows.every(r=>r.settled),"UNPAID_NEW_OBLIGATIONS_BLOCK_DISPATCH",
+    "Resolve outstanding, disputed or refunded item and batch charges before handover.",409);
+  const overdue=await db.query(
+    `SELECT a.clock_id FROM storage_fee_accruals a
+      WHERE a.org_id=$1 AND a.warehouse_item_id=ANY($2::uuid[])
+        AND NOT EXISTS (SELECT 1 FROM receivable_obligation_sources s WHERE s.source_kind='storage_fee_accrual' AND s.source_id=a.id)
+      GROUP BY a.clock_id,a.currency HAVING SUM(a.amount_cents)>0`,[orgId,itemIds]);
+  guard(!overdue.rowCount,"OVERDUE_STORAGE_UNPAID_BLOCKS_DISPATCH",
+    "Bill and settle or approve a waiver for outstanding storage entries before release.",409);
+  return rows.map(r=>r.id);
+}
+
 async function assertItemsNotBlockedByOrderOrDispute(db:DB,itemIds:string[]) {
   await assertItemsOutsideQuarantine(db,itemIds,"SHIPMENT_BLOCKED");
   await assertItemNotFrozen(db,itemIds,"SHIPMENT_BLOCKED");
@@ -754,10 +835,12 @@ export async function packShipment(db:DB,actor:Actor,id:string,input:{revision:n
   role(actor,"warehouse_admin","super_admin");
   const b=await lockBatch(db,id);revision(b.revision,input.revision);
   guard(b.state==="paid","BATCH_UNAVAILABLE","Confirm payment before packing.");
+  guard(!await hasPackingJob(db,id),"SHIPMENT_BLOCKED","Use the existing sealed-carton dispatch path.");
   const q=await paidBatch(db,b as {id:string});
   guard(q.id===input.quote_id && q.snapshot.parcels.some((p:ParcelPlan)=>sameItems(p.item_ids,input.item_ids) && p.weight_g===input.weight_g),
     "PACK_MISMATCH","Match the quoted parcel contents and weight.");
   await assertItemsNotBlockedByOrderOrDispute(db,input.item_ids);
+  await continueLegacyStorage(db,id,"handover",actor.id);
   const sh=await one<{id:string;revision:number}>(db,`insert into shipments(batch_id,weight_g,state,packed_media_ids) values($1,$2,'packed',$3) returning id,revision`,[id,input.weight_g,input.packed_media_ids]);
   await shipEvidence(db,actor,sh.id,b.org_id,input.packed_media_ids);
   for(const item of input.item_ids) {
@@ -775,26 +858,32 @@ export async function handover(db:DB,actor:Actor,id:string,input:{revision:numbe
   const sh=await one(db,"select * from shipments where id=$1 for update",[id]);
   revision(sh.revision,input.revision);
   guard(sh.state==="packed" && b.state==="paid","SHIPMENT_UNAVAILABLE","This shipment has already been handed over or is blocked.");
-  await paidBatch(db,b as {id:string});
+  guard(!await hasPackingJob(db,b.id),"SHIPMENT_BLOCKED","Use the existing sealed-carton dispatch path.");
+  const q=await paidBatch(db,b as {id:string});
   const list=(await db.query(`select si.item_id,w.custody_state,bi.disposition_id,d.return_info
     from shipment_items si join warehouse_items w on w.id=si.item_id
     join dispatch_batch_items bi on bi.batch_id=si.batch_id and bi.item_id=si.item_id and bi.released_at is null
-    join disposition_requests d on d.id=bi.disposition_id where si.shipment_id=$1 and d.state='requested' for update of w,d`,[id])).rows;
+    join disposition_requests d on d.id=bi.disposition_id where si.shipment_id=$1 and d.state='requested' order by w.id for update of w,d`,[id])).rows;
   guard(sameItems(input.item_ids,list.map(r=>r.item_id)) && list.every(r=>["received","stored"].includes(r.custody_state) &&
     (!r.return_info?.deadline || new Date(r.return_info.deadline)>new Date())),"PACK_MISMATCH","Verify the authorized items and deadline.");
   await assertItemsNotBlockedByOrderOrDispute(db,input.item_ids);
+  const handed=new Date(input.handed_at);
+  await continueLegacyStorage(db,b.id,"handover",actor.id);
+  const obligationIds=await legacyReleaseObligations(db,b.id,b.org_id,input.item_ids);
+  const {assertHandoverFacts,stopHandedClock}=await import("./outbound-handover");
+  await assertHandoverFacts(db,{batchId:b.id,orgId:b.org_id,itemIds:input.item_ids,handed,obligationIds,
+    parcel:{shipmentId:id,quoteId:q.id,paidAt:q.settled_at,acceptedAt:q.accepted_at}});
   const carrier=await validCarrier(db,input.carrier_code),tracking=waybill(input.tracking_no);
   await lock(db,"waybill:"+tracking);
   guard(!(await db.query("select 1 from tracking_records where carrier_code=$1 and tracking_norm=$2 and closed_at is null",[carrier,tracking])).rowCount,
     "TRACKING_REVIEW_REQUIRED","The tracking number is already in use.");
   await shipEvidence(db,actor,id,b.org_id,input.evidence_ids);
-  const handed=new Date(input.handed_at);
-  guard(handed<=new Date(Date.now()+300000),"HANDOVER_TIME_INVALID","Handover time cannot be in the future.",422);
   await db.query("update shipments set state='shipped',shipped_at=$2,handed_by=$3,carrier_code=$4,tracking_norm=$5,revision=revision+1 where id=$1",[id,handed,actor.id,carrier,tracking]);
   for(const item of list) {
-    await db.query("update warehouse_items set custody_state='outbound',location_id=null,revision=revision+1 where id=$1",[item.item_id]);
+    await db.query("update warehouse_items set custody_state='outbound',location_id=null,storage_until=null,revision=revision+1 where id=$1",[item.item_id]);
     await db.query("update disposition_requests set state='completed',revision=revision+1 where id=$1",[item.disposition_id]);
-    await db.query("update dispatch_batch_items set released_at=now() where batch_id=$1 and item_id=$2",[b.id,item.item_id]);
+    await db.query("update dispatch_batch_items set released_at=$3 where batch_id=$1 and item_id=$2",[b.id,item.item_id,handed]);
+    await stopHandedClock(db,actor,b.org_id,item.item_id,handed.toISOString(),id);
     await db.query("insert into storage_events(item_id,action,operator_id) values($1,'handover',$2)",[item.item_id,actor.id]);
   }
   if(!(await db.query("select 1 from dispatch_batch_items where batch_id=$1 and released_at is null",[b.id])).rowCount)

@@ -609,6 +609,12 @@ export async function applyPayment(db:DB,pid:string,providerRef:string,details:o
     chargeSnapshot:(charge.snapshot??null) as Record<string,any>|null,
   });
   await audit(db,null,"payment_confirmed","charge_items",charge.id);
+  if (charge.purpose==="dispatch") {
+    const {continueLegacyStorage}=await import("./dispatch");
+    const {batch_id}=await one<{batch_id:string}>(db,
+      "SELECT batch_id FROM dispatch_quote_versions WHERE id=$1",[charge.dispatch_quote_id]);
+    await continueLegacyStorage(db,batch_id,"handover",null);
+  }
   await event(db,"payment.confirmed",{charge_id:charge.id,...(confirmedOrderId?{order_id:confirmedOrderId}:{})});
 }
 

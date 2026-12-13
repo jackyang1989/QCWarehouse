@@ -1095,6 +1095,13 @@ test("T65-6: original clock → missed worker → quote storage once → consoli
   assert.deepEqual(quoted.locked_policy_snapshot,clock.locked_policy_snapshot);
   assert.equal(quoted.accrued_cycles,1);
   assert.equal(quoted.accrued_gross_cents,25);
+  for (const action of ["stop_cancelled","stop_dispatched"]) {
+    const fake = await whAdmin1.client.fetch(`/staff/storage/clocks/${clock.id}/transition`,{
+      action,reason:"Quoted but still in warehouse custody",
+    },"POST",409);
+    assert.equal(fake.body.error.code,"STORAGE_CLOCK_INVALID_STATE");
+  }
+  assert.deepEqual(await read(),quoted);
   const storagePath = `/staff/billing/clocks/${clock.id}/materialize-storage`;
   const repeat = await Promise.all([0,1].map(()=>superAdmin.client.fetch(storagePath,{},"POST",201)));
   assert(repeat.every(r=>!r.body.created));
@@ -1161,4 +1168,72 @@ test("T65-7: customer withdrawal releases real item locks, preserves manual dela
     assert.equal(resumed.free_until_at.getTime()-e[1].effective_at.getTime(),held.free_until_at.getTime()-e[0].effective_at.getTime());
     assert.equal((await pool.query("SELECT status FROM outbound_pick_pack_jobs WHERE id=$1",[plan.job.id])).rows[0].status,"cancelled");
   }
+});
+
+test("T65-8: legacy quote and payment freeze at verified receipt; unpaid storage and impossible history block custody release", async () => {
+  const o = await createOrderWithItems({orgId:custA.orgId,userId:custA.userId,count:1,orderState:"report_ready",tag:"T8W"});
+  const [item] = o.itemIds;
+  const clock = (await whAdmin1.client.fetch(`/staff/warehouse/items/${item}/waiting-clock`,{
+    order_id:o.orderId,order_line_id:o.lineId,free_days_override:15,
+    reason:"Accepted supplier delay",started_at:new Date(Date.now()-15.5*86400000).toISOString(),
+  },"POST",201)).body;
+  const read = async () => (await pool.query("SELECT * FROM storage_custody_clocks WHERE id=$1",[clock.id])).rows[0];
+  const terms = (await pool.query("SELECT id FROM terms_versions WHERE kind='terms' AND effective_at<=now() ORDER BY effective_at DESC,id LIMIT 1")).rows[0];
+  const disp = (await custA.client.fetch("/me/dispositions",{
+    item_id:item,order_id:o.orderId,action:"to_forwarder",address_book_id:forwarderBookId,terms_version_id:terms.id,
+  },"POST",201)).body;
+  const b = (await custA.client.fetch("/dispatch-batches",{disposition_ids:[disp.id]},"POST",201)).body;
+  const confirmed = (await custA.client.fetch(`/dispatch-batches/${b.batch_id}/confirm`,{revision:b.revision})).body;
+  assert.equal((await read()).status,"paused_platform");
+  const quote = (await whAdmin1.client.fetch(`/staff/freight/batches/${b.batch_id}/quote`,{
+    revision:confirmed.revision,template_id:freightTemplateId,parcels:[{item_ids:[item],weight_kg:"1.51"}],
+    address_snapshot_id:(await pool.query("SELECT address_snapshot_id FROM dispatch_batches WHERE id=$1",[b.batch_id])).rows[0].address_snapshot_id,
+  },"POST",201)).body;
+  assert.equal((await read()).status,"overdue_accruing");
+  const charge = (await custA.client.fetch(`/quotes/${quote.quote_id}/accept`,{revision:quote.revision})).body;
+  const pay = (await custA.client.fetch(`/charges/${charge.charge_item_id}/checkout`,{quote_revision:quote.revision})).body;
+  await custA.client.fetch(`/checkout/demo/${pay.attempt_id}`,{});
+  const paid = await read();
+  assert.equal(paid.status,"paused_platform");
+  assert.equal(paid.accrued_gross_cents,25);
+  const run = await transaction(db=>runStorageAccrualAndReminderCycle(db,{
+    clockIds:[clock.id],asOf:new Date(Date.now()+60*86400000),
+  }));
+  assert.equal(run.accrued_entries_created,0);
+  const [packPhoto,evidence] = [randomUUID(),randomUUID()];
+  for(const id of [packPhoto,evidence]) {
+    await pool.query(
+      `INSERT INTO media_assets (id,org_id,uploaded_by,kind,status,object_key,mime,size_bytes,sha256)
+       VALUES ($1,$2,$3,'dispatch','ready',$4,'image/jpeg',1024,$5)`,
+      [id,custA.orgId,whAdmin1.userId,"dispatch/"+id+".jpg",sha256(id)]);
+  }
+  const sh = (await whAdmin1.client.fetch(`/staff/dispatch-batches/${b.batch_id}/parcels`,{
+    revision:quote.revision+1,quote_id:quote.quote_id,item_ids:[item],weight_g:1510,packed_media_ids:[packPhoto],
+  },"POST",201)).body;
+  const path = `/staff/shipments/${sh.shipment_id}/handover`;
+  const scan = {revision:sh.revision,item_ids:[item],carrier_code:"yto",tracking_no:"YTO650000123456",
+    evidence_ids:[evidence],handed_at:new Date().toISOString()};
+  const raw = await whAdmin1.client.fetch(path,scan,"POST",409);
+  assert.equal(raw.body.error.code,"OVERDUE_STORAGE_UNPAID_BLOCKS_DISPATCH");
+  const mat = await superAdmin.client.fetch(`/staff/billing/clocks/${clock.id}/materialize-storage`,{},"POST",201);
+  const unpaid = await whAdmin1.client.fetch(path,scan,"POST",409);
+  assert.equal(unpaid.body.error.code,"UNPAID_NEW_OBLIGATIONS_BLOCK_DISPATCH");
+  await financeStaff.client.fetch(`/staff/billing/obligations/${mat.body.obligation.id}/free-authorization`,
+    {kind:"goodwill_waiver",reason:"Approved storage service exemption"});
+  const tooEarly = await whAdmin1.client.fetch(path,{...scan,handed_at:new Date(Date.now()-86400000).toISOString()},"POST",422);
+  assert.equal(tooEarly.body.error.code,"HANDOVER_TIME_INVALID");
+  const beforeWaiver = await whAdmin1.client.fetch(path,scan,"POST",422);
+  assert.equal(beforeWaiver.body.error.code,"HANDOVER_TIME_INVALID");
+  assert.deepEqual(await read(),paid);
+  const actual = new Date().toISOString();
+  const key = randomUUID();
+  await whAdmin1.client.fetch(path,{...scan,handed_at:actual},"POST",200,key);
+  await whAdmin1.client.fetch(path,{...scan,handed_at:actual},"POST",200,key);
+  const final = await read();
+  assert.equal(final.status,"dispatched_stopped");
+  assert.equal(final.stopped_at.toISOString(),actual);
+  assert.equal(final.accrued_gross_cents,25);
+  assert.equal((await pool.query("SELECT 1 FROM storage_clock_events WHERE clock_id=$1 AND event_type='stop_dispatched'",[clock.id])).rowCount,1);
+  assert.equal((await pool.query("SELECT 1 FROM storage_billing_segments WHERE clock_id=$1 AND effective_to IS NULL",[clock.id])).rowCount,0);
+  assert.equal((await pool.query("SELECT 1 FROM warehouse_items WHERE id=$1 AND storage_until IS NULL AND custody_state='outbound'",[item])).rowCount,1);
 });

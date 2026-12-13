@@ -1066,7 +1066,7 @@ const correctionOwnsPause = `EXISTS (SELECT 1 FROM report_correction_cases c
  * callback: the caller decides after seeing the committed-in-this-TX entries.
  */
 export async function prepareOutboundStorage(
-  db: DB, orgId: string, batchId: string, itemIds?: string[],
+  db: DB, orgId: string, batchId: string, itemIds?: string[], effectiveAt?: Date,
 ) {
   await lock(db, "org:" + orgId);
   const items = (await db.query<{ id: string }>(
@@ -1081,7 +1081,7 @@ export async function prepareOutboundStorage(
       ORDER BY id FOR UPDATE`, [items.map(i => i.id)],
   )).rows;
   guard(clocks.every(c => c.org_id === orgId), "STORAGE_CLOCK_INVALID_STATE", "Custody organization mismatch.", 409);
-  const at = (await one<{ at: Date }>(db, "SELECT clock_timestamp() AS at")).at;
+  const at = effectiveAt ?? (await one<{ at: Date }>(db, "SELECT clock_timestamp() AS at")).at;
   const active = clocks.filter(c => c.status !== "paused_platform" && c.status !== "paused_manual_quote");
   if (active.length) await runStorageCycle(db, { clockIds: active.map(c => c.id), asOf: at }, false);
   return { at, batchId, orgId, clockIds: clocks.map(c => c.id), itemIds: items.map(i => i.id) };
@@ -1186,6 +1186,14 @@ export async function transitionStorageClockState(
     db, `SELECT (${lastOutboundMarker}) AS marker, ${correctionOwnsPause} AS correction
          FROM storage_custody_clocks sc WHERE sc.id=$1`, [clock.id]);
   const outbound = marker && marker.phase !== "customer";
+  if (input.action.startsWith("stop_")) {
+    const allocated = await db.query(
+      `SELECT 1 FROM warehouse_items w JOIN dispatch_batch_items bi ON bi.item_id=w.id AND bi.org_id=w.org_id
+       WHERE w.id=$1 AND bi.released_at IS NULL AND w.custody_state IN ('received','stored')`,
+      [clock.warehouse_item_id]);
+    guard(!allocated.rowCount,"STORAGE_CLOCK_INVALID_STATE",
+      "This item is still in dispatch custody. Cancel the request or scan the physical handover.",409);
+  }
   // A generic transition cannot release an automatic hold, stop the clock
   // ahead of an actual scan, or erase another still-active responsibility.
   if (outbound || correction) {
@@ -1705,8 +1713,15 @@ async function runStorageCycle(db: DB, opts: { asOf?: Date; clockIds?: string[] 
        FROM storage_custody_clocks
        WHERE id=ANY($1::uuid[]) AND warehouse_item_id=ANY($2::uuid[])
          AND status NOT IN ('dispatched_stopped', 'cancelled_stopped')
+         -- A pre-upgrade paid shipment without a custody marker must be
+         -- reconciled at the verified payment instant, not at worker time.
+         AND (NOT $3::boolean OR NOT EXISTS (
+           SELECT 1 FROM dispatch_batch_items bi JOIN dispatch_batches b ON b.id=bi.batch_id
+           WHERE bi.item_id=storage_custody_clocks.warehouse_item_id AND bi.released_at IS NULL AND b.state='paid'
+             AND NOT EXISTS (SELECT 1 FROM outbound_pick_pack_jobs j WHERE j.dispatch_batch_id=b.id)
+         ))
        ORDER BY id FOR UPDATE ${opts?.clockIds ? "" : "SKIP LOCKED"}`,
-    [targets.map(c => c.id), available.map(w => w.id)],
+    [targets.map(c => c.id), available.map(w => w.id),syncJobs],
   )).rows;
 
   let accruedEntriesCreated = 0;
