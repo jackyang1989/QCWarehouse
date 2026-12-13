@@ -33,6 +33,7 @@ const jobSafetyNotes:Record<string,string>={
   "payment.stripe_settlement":"按原环境只读查询 Stripe 流水，已导入的渠道流水不会重复入账。",
 };
 export function OperationsDesk() {
+  const zh = useLocale().locale === "zh-CN";
   const {data,error,reload}=useLoad("/staff/admin/jobs");
   const [emailState,setEmailState]=useState("");
   const email=useLoad("/staff/admin/email-deliveries"+(emailState?"?state="+encodeURIComponent(emailState):""));
@@ -51,16 +52,24 @@ export function OperationsDesk() {
       {!data.rows.length&&<Empty>当前没有可重排的失败作业。</Empty>}
       {data.rows.map((job:Row)=>{
         const maxAtt=job.max_attempts??data.max_attempts;
+        const categoryTranslation = job.translation_entity_type === "category_label_draft";
+        const categoryRetryBlocked = categoryTranslation && (job.outcome_state === "unknown_outcome" ||
+          job.translation_status === "running" || job.translation_status === "unknown_outcome");
         return <details className="card" key={job.id+"-"+job.attempts}>
         <summary><span className="code">#{job.id}</span> · {jobNames[job.type]??job.type} · <Tag>
-          {job.attempts>=maxAtt?"自动重试已耗尽":"等待自动重试"}
+          {categoryRetryBlocked ? (zh ? "类目翻译：待核对" : "Category translation: needs review")
+            : job.attempts>=maxAtt?"自动重试已耗尽":"等待自动重试"}
         </Tag></summary>
-        <p className="small muted" style={{margin:"8px 0"}}>{jobSafetyNotes[job.type]??"幂等通知作业：若目标邮箱处于硬退信/投诉抑制状态将自动拦截外发。"}</p>
+        <p className="small muted" style={{margin:"8px 0"}}>{categoryTranslation
+          ? (zh ? "类目翻译可能已发往供应商。正在处理或结果不明时，不可从通用队列重排。"
+            : "The translation may already have reached the provider. The standard queue cannot reschedule an active or unverified delivery.")
+          : jobSafetyNotes[job.type]??"幂等通知作业：若目标邮箱处于硬退信/投诉抑制状态将自动拦截外发。"}</p>
         <Table headers={["已尝试","最近错误码","下一自动重试","关联订单"]} rows={[[
-          `${job.attempts} / ${maxAtt}`,job.last_error??"—",job.attempts>=maxAtt?"等待人工恢复":stamp(job.next_attempt_at),
+          `${job.attempts} / ${maxAtt}`,job.last_error??"—",categoryRetryBlocked
+            ? (zh ? "不安排重发" : "No resend scheduled") : job.attempts>=maxAtt?"等待人工恢复":stamp(job.next_attempt_at),
           job.order_number?<Link href={"/admin/orders/"+job.order_number}>{job.order_number}</Link>:"—",
         ]]}/>
-        <Form label="重新安排原作业" run={async fields=>{
+        {!categoryRetryBlocked && <Form label="重新安排原作业" run={async fields=>{
           if(!window.confirm("确认已核对失败原因，并重新安排这个原作业？"))return;
           try {
             await request("/staff/admin/jobs/"+job.id+"/retry","POST",{attempts:job.attempts,reason:text(fields,"reason")});
@@ -69,7 +78,7 @@ export function OperationsDesk() {
             if(e instanceof RequestError&&e.code==="STAFF_REAUTH_REQUIRED")setReauth(true);
             throw e;
           }
-        }}><label>修复内容与重排依据<textarea name="reason" required minLength={4} maxLength={1000}/></label></Form>
+        }}><label>修复内容与重排依据<textarea name="reason" required minLength={4} maxLength={1000}/></label></Form>}
       </details>;
       })}
     </Panel>}
@@ -480,8 +489,8 @@ function WorkerPoolRuntimePanel() {
               )}
               {categoryTranslation && j.outcome_state === "unknown_outcome" && (
                 <p className="small muted">{zh
-                  ? "核对供应商凭据后，只记录这条技术队列的外部结果。此操作不重发翻译、不补写译文，也不确认费用。供应商结果未明时，保留待核对状态。"
-                  : "Check provider evidence before recording the outcome of this queue entry. This does not resend the translation, create translated text, or reconcile charges. Leave it unresolved if the provider outcome is not known."}</p>
+                  ? "核对供应商凭据后，只记录这条技术队列的外部结果。此操作不重发翻译、不补写译文，也不确认费用。供应商结果未明时，请勿提交，保留待核对状态。"
+                  : "Check provider evidence before recording the outcome of this queue entry. This does not resend the translation, create translated text, or reconcile charges. Do not submit if the provider outcome is still unknown."}</p>
               )}
               {j.outcome_state === "unknown_outcome" ? (
                 <Form label={categoryTranslation
@@ -499,7 +508,7 @@ function WorkerPoolRuntimePanel() {
                       {categoryTranslation && <option value="" disabled>{zh ? "请选择已核对的状态" : "Select the verified outcome"}</option>}
                       <option value="confirmed_applied">{!categoryTranslation || zh ? "外部已确认完成（confirmed_applied）" : "Provider confirmed completion"}</option>
                       <option value="confirmed_not_sent">{!categoryTranslation || zh ? "外部确认未执行（confirmed_not_sent）" : "Provider confirmed no execution"}</option>
-                      <option value="still_unknown">{!categoryTranslation || zh ? "仍未明（still_unknown）" : "Still unknown"}</option>
+                      {!categoryTranslation && <option value="still_unknown">仍未明（still_unknown）</option>}
                     </select>
                   </label>
                   {!categoryTranslation && <label><input type="checkbox" name="operator_approved_replay" /> 人工已复核并显式批准安全重放</label>}
