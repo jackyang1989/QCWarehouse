@@ -418,7 +418,7 @@ export async function exerciseArchivedVideo({newClient,customerB,tShirtId,admin,
     await admin.fetch(path,{...escalate,warehouse_id:wh.id},"POST",422);
     await admin.fetch(path,{...escalate,commercial_videos:clips},"POST",422);
     const tickets=async()=>(await pool.query(`SELECT id,public_no,warehouse_id,state FROM tickets
-      WHERE org_id=$1 AND order_id=$2 AND details->>'video_scope_plan_id'=$3`,[orgId,orderId,plan.id])).rows;
+      WHERE org_id=$1 AND order_id=$2`,[orgId,orderId])).rows;
     assert.deepEqual(await tickets(),[]);
     if(kind==="unallocated" || kind==="intact") {
       assert.equal((await admin.fetch(path,escalate,"POST",409)).body.error.code,
@@ -442,8 +442,14 @@ export async function exerciseArchivedVideo({newClient,customerB,tShirtId,admin,
       const {body:customerCase}=await customer.fetch("/cases/"+cases[0].id);
       assert.equal(customerCase.state,"waiting_internal");
       assert.deepEqual(customerCase.events,[]);
-      for(const hidden of [plan.id,lineId,notes[0],result.paid_scope_review.reason,"video_scope_"])
-        assert.ok(!JSON.stringify(customerCase).includes(hidden));
+      const {body:exception}=await customer.fetch("/orders/"+orderId+"/exceptions/"+cases[0].id);
+      assert.deepEqual(exception.exception,{id:cases[0].id,public_no:ticket_no,subject:"Review original video request",state:"waiting_internal"});
+      const audits=(await pool.query(`SELECT after FROM audit_events WHERE entity_id=$1 AND entity_type='sampling_plan_versions'
+        AND actor_type='staff' AND action='paid_video_scope_escalated'`,[plan.id])).rows;
+      assert.deepEqual(audits,[{after:{ticket_id:cases[0].id,order_line_id:lineId,warehouse_id:wh.id,
+        reason:result.paid_scope_review.reason}}]);
+      for(const hidden of [plan.id,lineId,wh.id,notes[0],result.paid_scope_review.reason,"video_scope_"])
+        assert.ok(!JSON.stringify([customerCase,exception]).includes(hidden));
     }
     assert.deepEqual(await before(),held);
     assert.equal((await pool.query("SELECT 1 FROM compiled_task_batches WHERE plan_version_id=$1",[plan.id])).rowCount,0);

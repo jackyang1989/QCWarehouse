@@ -81,8 +81,14 @@ export const queueStateSql=`t.paused_at,coalesce(t.pause_reason,dwi.pause_reason
     and (ob.reason<>'report_correction_freeze' or t.reinspection_case_id is null or ob.object_key is distinct from t.reinspection_case_id::text)
     order by ob.opened_at) order_blocks`;
 
+// Full-quantity legacy intake can create a READY task before a plan exists.
+// An empty module list is not permission to start past a missing video scope.
+export function blocksPaidWork(compiled:string[]|null|undefined,gaps:string[]=[]) {
+  return gaps.some(code=>compiled?.includes(code) || (code==="M10" && compiled?.length===0));
+}
+
 export function queueAction(task:Record<string,any>,actor:Actor,gaps:string[]=task.line_attributes?.paid_scope_blocked??[]) {
-  const paidScopeBlocked=gaps.some(code=>task.compiled_modules?.includes(code));
+  const paidScopeBlocked=blocksPaidWork(task.compiled_modules,gaps);
   const assignedElsewhere=Boolean([task.assignee_id,task.dispatch_assignee_id].some(id=>id&&id!==actor.id));
   const paused=Boolean(task.paused_at||["paused","handover_pending","cancelled","completed"].includes(task.dispatch_status));
   const available=task.reinspection?Boolean(task.reinspection.active):["queued","inspecting"].includes(task.order_state)||

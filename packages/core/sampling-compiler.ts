@@ -2736,7 +2736,15 @@ export async function getCustomerOrderExceptionDetail(
     )
   ).rows;
 
-  const mediaIds: string[] = [...(recExc?.evidence_media_ids ?? ticketExc?.details?.evidence_ids ?? [])].filter(
+  // The customer exception endpoint predates these internal cases. Never
+  // forward a review's assignment, warehouse, evidence or future staff notes.
+  const privateReview = ticketExc && (await db.query(`SELECT 1 FROM audit_events
+      WHERE action='paid_video_scope_escalated' AND actor_type='staff' AND entity_type='sampling_plan_versions'
+        AND after->>'ticket_id'=$1 LIMIT 1`,[ticketExc.id])).rowCount;
+  const customerTicket = privateReview ? {
+    id:ticketExc.id, public_no:ticketExc.public_no, subject:ticketExc.subject, state:ticketExc.state,
+  } : ticketExc;
+  const mediaIds: string[] = [...(recExc?.evidence_media_ids ?? customerTicket?.details?.evidence_ids ?? [])].filter(
     (x) => typeof x === "string",
   );
   const evidenceMedia =
@@ -2756,7 +2764,7 @@ export async function getCustomerOrderExceptionDetail(
       state: order.state,
       revision: order.revision,
     },
-    exception: recExc ?? ticketExc,
+    exception: recExc ?? customerTicket,
     kind: recExc ? "receiving_exception" : "ticket",
     order_blocks: blocks,
     evidence_media: evidenceMedia,

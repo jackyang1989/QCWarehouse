@@ -7,7 +7,7 @@ import { requireStaffPermission } from "./rbac-admin";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { frozenModuleCoverage } from "./measurement-execution";
 import { commercialVideoSpecSchema, requireVideoTaskRoute } from "./commercial-video";
-import { inspectionWarehouseJoin } from "./inspection-queue";
+import { blocksPaidWork, inspectionWarehouseJoin } from "./inspection-queue";
 
 const modules = ["M02", "M10"] as const;
 type Module = typeof modules[number];
@@ -272,26 +272,26 @@ export async function preflightArchivedVideo(db:DB,actor:Actor,origin:SaleOrigin
   }
   guard(reason,"PAID_SCOPE_REVIEW_CONFLICT",reviewProblem,409);
   const previous = (await db.query<{ticket_no:string;state:string;reason:string}>(`SELECT t.public_no ticket_no,t.state,
-      t.details->>'video_scope_reason' reason FROM tickets t
-     WHERE t.org_id=$1 AND t.order_id=$2 AND t.details->>'video_scope_plan_id'=$3
-       AND t.details->>'video_scope_line_id'=$4 AND t.details->>'video_scope_warehouse_id'=$5
-     ORDER BY t.created_at,t.id LIMIT 1 FOR UPDATE`,
+      a.after->>'reason' reason FROM audit_events a JOIN tickets t ON t.id::text=a.after->>'ticket_id'
+     WHERE a.action='paid_video_scope_escalated' AND a.actor_type='staff' AND a.entity_type='sampling_plan_versions'
+       AND t.org_id=$1 AND t.order_id=$2 AND a.entity_id=$3
+       AND a.after->>'order_line_id'=$4 AND a.after->>'warehouse_id'=$5
+     ORDER BY a.id LIMIT 1 FOR UPDATE OF t`,
     [origin.org_id,origin.order_id,planId,origin.order_line_id,origin.warehouse_id])).rows[0];
   const review = {plan_id:planId,module_code:"M10"};
   if (previous) return {paid_scope_review:{...review,...previous,reused:true}};
   const ticket = await one<{id:string;ticket_no:string;state:string}>(db,`INSERT INTO tickets
-      (id,public_no,org_id,order_id,category,subject,state,details,next_action_at,source_channel,taxonomy_code,support_team,warehouse_id)
-      VALUES(gen_random_uuid(),$1,$2,$3,'measurement_dispute','Review original video request','waiting_internal',$4,
-        now()+interval '24 hours','staff_portal','inspection_retest','qc_qa',$5)
+      (id,public_no,org_id,order_id,category,subject,state,next_action_at,source_channel,taxonomy_code,support_team,warehouse_id)
+      VALUES(gen_random_uuid(),$1,$2,$3,'measurement_dispute','Review original video request','waiting_internal',
+        now()+interval '24 hours','staff_portal','inspection_retest','qc_qa',$4)
       RETURNING id,public_no ticket_no,state`,
-    [publicCode("WEX-",8),origin.org_id,origin.order_id,{video_scope_plan_id:planId,video_scope_line_id:origin.order_line_id,
-      video_scope_warehouse_id:origin.warehouse_id,video_scope_reason:reason},origin.warehouse_id]);
+    [publicCode("WEX-",8),origin.org_id,origin.order_id,origin.warehouse_id]);
   await db.query(`INSERT INTO ticket_events(id,ticket_id,actor_type,actor_id,kind,visibility,source_channel,body,media_ids)
       VALUES(gen_random_uuid(),$1,'staff',$2,'internal_note','internal','staff_portal',$3,ARRAY[]::uuid[])`,
     [ticket.id,actor.id,"M10 · "+planId+" · "+(reason==="scope_unverified" ?
       "核查原已付录像逐段凭证及收货仓，不可按现行模板替代。" : "核查原收货仓获批录像工位资质，不可替换承诺仓。")]);
   await audit(db,actor,"paid_video_scope_escalated","sampling_plan_versions",planId,
-    {ticket_id:ticket.id,order_line_id:origin.order_line_id,reason});
+    {ticket_id:ticket.id,order_line_id:origin.order_line_id,warehouse_id:origin.warehouse_id,reason});
   return {paid_scope_review:{...review,reason,ticket_no:ticket.ticket_no,state:ticket.state,reused:false}};
 }
 
@@ -314,8 +314,8 @@ function validApproval(event: ApprovalRecord, lineId: string, attrs: Data, snaps
 // Queue callers supply only lines already visible in their warehouse scope.
 // Group by line, not task. Keep purchase records and approval proofs server-side.
 export async function queuePaidScopeGaps(db: DB, tasks: Data[]) {
-  const ids = [...new Set(tasks.filter(t => modules.some(code =>
-    t.compiled_modules?.includes(code))).map(t => t.order_line_id))];
+  const ids = [...new Set(tasks.filter(t => t.compiled_modules?.length===0 ||
+    modules.some(code => t.compiled_modules?.includes(code))).map(t => t.order_line_id))];
   const gaps = new Map<string, Module[]>();
   if (!ids.length) return gaps;
   const lines = (await db.query<Pick<Origin,"order_line_id"|"attributes"|"commercial_snapshot">>(
@@ -369,7 +369,7 @@ export async function applyPaidScope(db: DB, lineId: string, attrs: Data, snapsh
 export async function hydratePaidTask(db: DB, task: Data, forWork = false) {
   if (!task.commerce_cart_id || !task.paid_at || !task.order_line_id) return;
   task.line_attributes = await applyPaidScope(db,task.order_line_id,task.line_attributes,task.commercial_snapshot);
-  if (forWork) guard(!task.line_attributes?.paid_scope_blocked?.some((code: Module) => task.compiled_modules?.includes(code)),
+  if (forWork) guard(!blocksPaidWork(task.compiled_modules,task.line_attributes?.paid_scope_blocked),
     "PAID_SCOPE_EVIDENCE_REQUIRED",evidenceProblem,409);
 }
 

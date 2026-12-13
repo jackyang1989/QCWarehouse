@@ -231,7 +231,10 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
     }
   }, [activeViewKey, diagramViews]);
 
-  const paidScopeBlocked = data?.line_attributes?.paid_scope_blocked?.some((code:string) => data.compiled_modules?.includes(code));
+  const paidScopeBlocked = data?.paid_scope_blocked === true ||
+    data?.line_attributes?.paid_scope_blocked?.some((code:string) => data.compiled_modules?.includes(code));
+  const videoPlanPending = paidScopeBlocked && data?.compiled_modules?.length===0 &&
+    data.line_attributes?.paid_scope_blocked?.includes("M10");
   const writable = Boolean(data?.can_resume && !paidScopeBlocked && actor.roles?.includes("inspector"));
   const canStart = Boolean(data?.can_claim && actor.roles?.includes("inspector"));
 
@@ -900,7 +903,10 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
       {(data.skill_ready===false||data.calibration_ready===false)&&<p className="notice warning">
         {locale==="zh-CN"?"本批次编译时资质或设备校准未齐。正式现场开工前须核实，不得将任务领取当作资质批准。":"Batch qualifications or calibration were incomplete at compilation. Claiming does not approve on-site work."}
       </p>}
-      {paidScopeBlocked && <p role="alert" className="notice warning">{locale === "zh-CN"
+      {paidScopeBlocked && <p role="alert" className="notice warning">{videoPlanPending
+        ? say("原录像委托尚未核实，不能开检。请仓管在原包裹完成选样编译或转售后核查。",
+          "Inspection is on hold. A warehouse supervisor must compile the sampling plan on the original parcel or refer the video request for review.")
+        : locale === "zh-CN"
         ? "已付范围缺少原始凭证，暂停质检。请仓管核查原单，由另一位复核人审批。"
         : "Original paid scope is missing. Warehouse and independent review are required before inspection."}</p>}
       {statusMessage && <div className="notice">{statusMessage}</div>}
@@ -1824,7 +1830,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
             })}
           </Panel>
 
-          {canReviewScope && (paidScopeBlocked || Boolean(data.line_attributes?.paid_scope_proofs?.length)) &&
+          {canReviewScope && !videoPlanPending && (paidScopeBlocked || Boolean(data.line_attributes?.paid_scope_proofs?.length)) &&
             <PaidScopeRecovery key={id} taskId={id} refresh={reload}/>}
           {/* WK-02 Workbench Exception Drawer */}
           <Panel title={say("质检异常上报与阻断追踪", "Inspection exceptions and holds")} subtitle={say("无法检测、量具校验异常或破损阻塞需登记并解决后方可提交复核。", "Log checks that cannot proceed, calibration issues or damage. Resolve open exceptions before review.")}>
