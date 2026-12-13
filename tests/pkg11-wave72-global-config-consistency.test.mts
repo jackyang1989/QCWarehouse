@@ -615,16 +615,18 @@ test("T72-4 (§90.3 / §90.4): Cross-domain consumers — pricing publish/rollba
   await pool.query(`INSERT INTO warehouse_items (id, code, org_id, package_id, location_id, intake_batch_id, identity_state, condition_state, custody_state, received_at, item_kind, commission_state) VALUES ($1, $2, $3, $4, $5, $6, 'identified', 'good', 'stored', now(), 'physical_unit', 'assigned_to_order')`, [itemId, `S72CH-${itemId.slice(0, 4)}`, cust.orgId, pkgId, locId, randomUUID()]);
   await pool.query(`INSERT INTO order_line_item_links (id, org_id, order_line_id, expected_item_id, item_id, linked_at) VALUES ($1, $2, $3, $4, $5, now())`, [randomUUID(), cust.orgId, lineId, expId, itemId]);
 
-  await cust.client.fetch(
-    "/me/dispatch/consolidate",
-    { item_ids: [itemId], exit_channel: "customer_self_pickup", destination: { recipient: "Alice Pickup", phone: "+8613800138000", address: "Shenzhen 72 WH Counter" } },
-    "POST",
-    409,
-  );
+  const booking72={item_ids:[itemId],exit_channel:"customer_self_pickup",pickup_appointment:{
+    person_name:"Alice Pickup",phone:"+8613800138000",customer_arranged:true,
+    starts_at:new Date(Date.now()-60_000).toISOString(),expires_at:new Date(Date.now()+3_600_000).toISOString(),
+  }};
+  const defaultOff=await cust.client.fetch("/me/dispatch/consolidate",booking72,"POST",409);
+  assert.equal(defaultOff.body.error.code,"DISPATCH_CHANNEL_DISABLED");
   await whAdmin.client.fetch(`/staff/warehouses/${whId}/dispatch-channels`, { customer_self_pickup: true, reason: "Enable for test" }, "PUT", 200);
+  const addressOnly=await cust.client.fetch("/me/dispatch/consolidate",{ item_ids: [itemId], exit_channel: "customer_self_pickup", destination: { recipient: "Alice Pickup", phone: "+8613800138000", address: "Shenzhen 72 WH Counter" } },"POST",422);
+  assert.equal(addressOnly.body.error.code,"PICKUP_APPOINTMENT_INVALID");
   const selfPickupOk = await cust.client.fetch(
     "/me/dispatch/consolidate",
-    { item_ids: [itemId], exit_channel: "customer_self_pickup", destination: { recipient: "Alice Pickup", phone: "+8613800138000", address: "Shenzhen 72 WH Counter" } },
+    booking72,
     "POST",
     201,
   );
@@ -638,10 +640,16 @@ test("T72-4 (§90.3 / §90.4): Cross-domain consumers — pricing publish/rollba
   await pool.query(`INSERT INTO order_line_item_links (id, org_id, order_line_id, expected_item_id, item_id, linked_at) VALUES ($1, $2, $3, $4, $5, now())`, [randomUUID(), cust.orgId, lineId, expId2, itemId2]);
   await cust.client.fetch(
     "/me/dispatch/consolidate",
-    { item_ids: [itemId2], exit_channel: "customer_self_pickup", destination: { recipient: "Alice Pickup", phone: "+8613800138000", address: "Shenzhen 72 WH Counter" } },
+    {...booking72,item_ids:[itemId2]},
     "POST",
     409,
   );
+  const original=(await cust.client.fetch("/me/outbound-shipments")).body.items.find((i:any)=>i.job.id===selfPickupOk.body.job.id);
+  assert.equal(original.pickup.appointment_id,selfPickupOk.body.appointment_id);
+  assert.equal(original.pickup.channel,"customer_self_pickup");
+  const cancelled=await cust.client.fetch("/dispatch-batches/"+selfPickupOk.body.dispatch_batch_id+"/amend",{
+    revision:original.pickup.batch_revision,remove_item_ids:[itemId],reason:"Cancel accepted appointment after closing"});
+  assert.equal(cancelled.body.state,"cancelled");
 
   // 4) Freight engine: publish FX + actual_weight_kg template via SoD; public calculator vs formal staff preview produce exact same USD/CNY cents
   await superAdmin1.client.fetch(

@@ -987,6 +987,8 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.WAYBILL_SCAN_MISMATCH", "Scanned waybill does not match the registered carrier or tracking number for this carton.", "所扫承运商运单号与该纸箱已登记运单不一致，已拒绝误交接。"),
   entry("error.CARTON_ALREADY_HANDED_OVER", "This carton has already been physically handed over.", "该纸箱已完成实仓扫码交接出库，严禁重复扫描交接或重复扣减库存。"),
   entry("error.RETURN_WAYBILL_MUST_BE_INDEPENDENT", "Return-to-warehouse parcel must carry an independent return waybill distinct from the outbound waybill.", "拒收退件回库必须登记独立退回运单号，不得复用或覆盖原出库发运运单。"),
+  entry("error.PICKUP_APPOINTMENT_INVALID", "Check the pickup method, collector and appointment window.", "请核对取件方式、取件人及预约起止时间。"),
+  entry("error.PICKUP_NOT_READY", "Check the carton template, quote, current pickup window and authorization.", "请核对纸箱模板、报价、当前预约时段及取件授权。"),
   entry("error.PICKUP_AUTHORIZATION_REQUIRED", "Authorized pickup handover requires valid pickup authorization code and pickup person identity.", "自提或上门取件交接须提供有效取件授权码、取件人核验信息及交接留证。"),
   entry("error.EXTERNAL_BOOKING_CANNOT_CANCEL_AFTER_HANDOVER", "External booking cannot be cancelled after physical handover; process any carrier rejection via return-received intake.", "纸箱已完成物理交接出库，不可取消外部下单登记；如承运商退回请走拒收退件回库。"),
   entry("error.LOCATION_WAREHOUSE_MISMATCH", "Return putaway storage location must belong to the shipment's warehouse.", "退件回库目标库位必须属于原出库包裹所在的授权仓库，严禁跨仓误放。"),

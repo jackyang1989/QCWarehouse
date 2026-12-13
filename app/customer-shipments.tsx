@@ -2,7 +2,8 @@
 
 import Link from "next/link";
 import {deliveryNotes,SellerReturnInputs} from "./seller-return-inputs";
-import {commonChannels} from "./customer-delivery-options";
+import {availableDeliveryMethods,isPickupMethod,type PickupMethod} from "./customer-delivery-options";
+import {BookingPanel,CancelBooking,CartonPass,AppointmentFields,emptyAppointment,buildAppointment} from "./pickup-appointments";
 import { useState } from "react";
 import { localizeErrorCode } from "../packages/core/i18n/messages";
 import { useLocale } from "./i18n-client";
@@ -46,12 +47,13 @@ type Copy=(zh:string,en:string)=>string;
 const destinationTypes={
   to_forwarder:"freight_forwarder",to_domestic_address:"other_domestic",return_to_seller:"supplier_return",
 } as const;
-type DispatchRoute=keyof typeof destinationTypes;
+type DispatchRoute=keyof typeof destinationTypes|PickupMethod;
 const inventoryPath=(page:number)=>"/me/inventory?filter=in_warehouse&page="+page;
-const initialDelivery={route:"" as DispatchRoute|"",book:"",snapshot:"",prepaid:false,carrier:"",waybill:"",reference:"",deadline:"",note:""};
-type DispatchChoice={enabled_dispatch_channels:string[]|null;id:string;code:string;order:string;page:number;revision:number};
+const initialDelivery={...emptyAppointment,route:"" as DispatchRoute|"",book:"",snapshot:"",prepaid:false,carrier:"",waybill:"",reference:"",deadline:"",note:""};
+type DispatchChoice={enabled_pickup_channels:string[]|null;pickup_warehouse_id:string|null;enabled_dispatch_channels:string[]|null;id:string;code:string;order:string;page:number;revision:number};
 type ShipmentReceipt={id:string;code:string;prepaid:boolean};
-type Submission={key:string;body:{item_ids:string[];address_book_id:string;address_snapshot_id:string;exit_channel:DispatchRoute;
+type Submission={key:string;body:{item_ids:string[];address_book_id?:string;address_snapshot_id?:string;exit_channel:DispatchRoute;
+  pickup_appointment?:ReturnType<typeof buildAppointment>;
   customer_note?:string;prepaid_label_info?:{carrier_code:string;waybill_no:string;return_deadline_at:string;seller_return_ref?:string}}};
 
 // These are only visible prerequisites, never a release decision. The server
@@ -70,14 +72,15 @@ function dispatchBlock(item:Row,l:Copy) {
   return "";
 }
 function matchesDestination(a:Row,route:DispatchRoute|"") {
-  return !!route&&a.status==="active"&&a.address_type===destinationTypes[route]&&a.market_scope==="cn_mainland"&&
+  return !!route&&!isPickupMethod(route)&&a.status==="active"&&a.address_type===destinationTypes[route]&&a.market_scope==="cn_mainland"&&
     a.domestic_deliverable===true&&!!a.id&&!!a.latest_snapshot_id;
 }
 function buildSubmission(key:string,items:DispatchChoice[],draft:typeof initialDelivery,l:Copy):Submission {
   const {route,book,snapshot}=draft;
-  if(!route||!book||!snapshot||!items.length||items.length>100||new Set(items.map(i=>i.id)).size!==items.length)
+  if(!route||(!isPickupMethod(route)&&(!book||!snapshot))||!items.length||items.length>100||new Set(items.map(i=>i.id)).size!==items.length)
     throw new Error(l("请核对实物、寄送方式和地址。","Check the items, shipping method and address."));
-  const body:Submission["body"]={item_ids:items.map(i=>i.id),exit_channel:route,address_book_id:book,address_snapshot_id:snapshot};
+  const body:Submission["body"]={item_ids:items.map(i=>i.id),exit_channel:route,
+    ...(isPickupMethod(route)?{pickup_appointment:buildAppointment(route,draft,l)}:{address_book_id:book,address_snapshot_id:snapshot})};
   Object.assign(body,deliveryNotes(draft,route==="return_to_seller",l));
   return {key,body};
 }
@@ -106,15 +109,15 @@ function ShipmentRequest({accepted}:{accepted:(receipt:ShipmentReceipt)=>void}) 
   const [unresolved,setUnresolved]=useState<Submission|null>(null);
   const inventory=useLoad(inventoryPath(page));
   const addresses=useLoad("/me/addresses");
-  const methods=commonChannels(chosen);
+  const methods=availableDeliveryMethods(chosen);
   const activeRoute=(methods.includes(draft.route)?draft.route:"");
-  const seller=activeRoute==="return_to_seller";
+  const seller=activeRoute==="return_to_seller",pickup=isPickupMethod(activeRoute);
   const items:Row[]=inventory.error||inventory.denied?[]:inventory.data?.rows??[];
   const books:Row[]=addresses.error||addresses.denied?[]:addresses.data?.items??[];
   const addressesForRoute=books.filter(a=>matchesDestination(a,activeRoute));
   const destination=addressesForRoute.find(a=>a.id===draft.book&&a.latest_snapshot_id===draft.snapshot);
-  const failed=!!(inventory.error||addresses.error||inventory.denied||addresses.denied);
-  const loading=inventory.refreshing||addresses.refreshing;
+  const failed=!!(inventory.error||inventory.denied||(!pickup&&(addresses.error||addresses.denied)));
+  const loading=inventory.refreshing||(!pickup&&addresses.refreshing);
   const frozen=!!unresolved||busy;
   function change(update:Partial<typeof initialDelivery>={}) {
     setDraft(old=>({...old,...update}));
@@ -134,26 +137,27 @@ function ShipmentRequest({accepted}:{accepted:(receipt:ShipmentReceipt)=>void}) 
     try {
       let submission=unresolved;
       if(!submission) {
-        if(!confirmed||failed||loading||!destination)
+        if(!confirmed||failed||loading||(!pickup&&!destination))
           throw new Error(l("请先核对并确认实物和地址。","Check the items and address, then confirm."));
         submission=buildSubmission(key,chosen,draft,l);
         // Check the exact snapshot and each selected page again. Do not
         // silently drop a moved item, or replace its destination with a newer one.
         let freshBooks:Row[],freshItems:Row[];
         try {
-          freshBooks=(await request("/me/addresses")).items;
+          freshBooks=pickup?[]:(await request("/me/addresses")).items;
           const pages=[...new Set(chosen.map(c=>c.page))];
           freshItems=[];
           for(const n of pages)freshItems.push(...(await request(inventoryPath(n))).rows);
         } catch {
           throw new Error(l("未能复核库存或地址，尚未提交。请刷新后重试。","Could not recheck inventory or addresses. Nothing submitted. Refresh and retry."));
         }
-        if(!freshBooks?.some(a=>matchesDestination(a,draft.route)&&a.id===draft.book&&a.latest_snapshot_id===draft.snapshot)) {
+        if(!pickup&&!freshBooks?.some(a=>matchesDestination(a,draft.route)&&a.id===draft.book&&a.latest_snapshot_id===draft.snapshot)) {
           addresses.reload();setConfirmed(false);
           throw new Error(l("地址已变更或停用，尚未提交。请重新选择当前地址。","The address changed or is inactive. Nothing submitted. Select the current address."));
         }
         if(!chosen.every(i=>freshItems.some(r=>r.item_id===i.id&&r.code===i.code&&r.order_no===i.order&&
-          r.revision===i.revision&&!dispatchBlock(r,l)&&commonChannels([r]).includes(draft.route)))) {
+          r.revision===i.revision&&!dispatchBlock(r,l)&&(!pickup||r.pickup_warehouse_id===i.pickup_warehouse_id)&&
+          availableDeliveryMethods([r]).includes(draft.route)))) {
           inventory.reload();setConfirmed(false);
           throw new Error(l("库存或出库资格有变化，尚未提交。请移除并重新选择相关实物。","Inventory or eligibility changed. Nothing submitted. Remove and reselect the affected items."));
         }
@@ -163,7 +167,8 @@ function ShipmentRequest({accepted}:{accepted:(receipt:ShipmentReceipt)=>void}) 
       try {
         result=await request("/me/dispatch/consolidate","POST",body,requestKey);
         if(!result?.job?.id||!result.job.job_code||!result.dispatch_batch_id||result.job.exit_channel!==body.exit_channel||
-          result.job.address_snapshot_id!==body.address_snapshot_id||!Array.isArray(result.pick_list)||
+          (body.pickup_appointment ? !result.appointment_id || result.job.address_snapshot_id!==null :
+            result.job.address_snapshot_id!==body.address_snapshot_id)||!Array.isArray(result.pick_list)||
           result.pick_list.length!==body.item_ids.length||!body.item_ids.every(id=>result.pick_list.some((p:Row)=>p.item_id===id)))
           throw new Error("Incomplete receipt");
       } catch(error) {
@@ -204,8 +209,9 @@ function ShipmentRequest({accepted}:{accepted:(receipt:ShipmentReceipt)=>void}) 
                         if(!e.target.checked)return remove(row.item_id);
                         if(block||selected||chosen.length>=100)return;
                         const next=[...chosen,{id:row.item_id,code:row.code,order:row.order_no,page,revision:row.revision,
-                          enabled_dispatch_channels:row.enabled_dispatch_channels}];
-                        setChosen(next);change(commonChannels(next).includes(draft.route)?{}:{...initialDelivery,note:draft.note});
+                          enabled_dispatch_channels:row.enabled_dispatch_channels,enabled_pickup_channels:row.enabled_pickup_channels,
+                          pickup_warehouse_id:row.pickup_warehouse_id}];
+                        setChosen(next);change(availableDeliveryMethods(next).includes(draft.route)?{}:{...initialDelivery,note:draft.note});
                       }}/>
                     <span><strong>{row.code}</strong> · {row.order_no??l("未关联订单","No order")}</span>
                   </label>
@@ -228,6 +234,7 @@ function ShipmentRequest({accepted}:{accepted:(receipt:ShipmentReceipt)=>void}) 
               </select>
             </label>
             {chosen.length>0&&!methods.length&&<p className="notice">{l("所选实物没有共同可用的寄送方式，请核实收货仓或分开选择。","No shared shipping option. Check the warehouse or select items separately.")}</p>}
+            {pickup?<AppointmentFields method={activeRoute} draft={draft} change={change}/>:<>
             {addresses.error||addresses.denied?<ErrorBlock error={l("无法读取地址簿，请刷新后重试。","Could not load addresses. Refresh and try again.")}/>:
               addresses.refreshing?<p role="status">{l("正在读取地址簿…","Loading addresses…")}</p>:
               activeRoute&&<><label>{seller?l("商家退货地址","Seller return address"):l("收件地址","Destination")}
@@ -241,7 +248,7 @@ function ShipmentRequest({accepted}:{accepted:(receipt:ShipmentReceipt)=>void}) 
               </label>
               {destination?<p className="small">{destination.recipient_name} · {destination.phone_masked} · {destination.address_summary}</p>:
                 !addressesForRoute.length&&<p>{l("没有可用的同类型大陆地址，请先在地址簿添加并确认。","Add and confirm a matching mainland China address in your address book.")}</p>}</>}
-            <Link href="/addresses">{l("管理地址簿","Manage addresses")}</Link>
+            <Link href="/addresses">{l("管理地址簿","Manage addresses")}</Link></>}
 
             {seller&&<SellerReturnInputs draft={draft} change={change}/>}
             <label>{l("商品要求和客户备注（选填）","Item instructions and customer note (optional)")}
@@ -251,15 +258,16 @@ function ShipmentRequest({accepted}:{accepted:(receipt:ShipmentReceipt)=>void}) 
             {chosen.length>0&&<div className="actions">{chosen.map(item=><button type="button" className="button sm"
               key={item.id} onClick={()=>remove(item.id)} aria-label={l("移除 ","Remove ")+item.code}>{item.code} ×</button>)}</div>}
             <label className="check"><input type="checkbox" name="dispatch_confirmed" checked={confirmed}
-              disabled={!chosen.length||!destination||failed||loading} onChange={e=>setConfirmed(e.target.checked)}/>
-              {l("我已核对所选实物、寄送方式和收件地址，授权仓库拣货打包并报价。","I checked the items, method and address and authorize picking, packing and a quote.")}</label>
+              disabled={!chosen.length||(!pickup&&!destination)||failed||loading} onChange={e=>setConfirmed(e.target.checked)}/>
+              {pickup?l("我已核对实物、取件人和授权时段，授权仓库拣货打包并报价。","I checked the items, collector and appointment, and authorize packing and a quote."):
+                l("我已核对所选实物、寄送方式和收件地址，授权仓库拣货打包并报价。","I checked the items, method and address and authorize picking, packing and a quote.")}</label>
           </section>
         </div>
       </fieldset>
       {unresolved&&<p className="notice warning">{l("提交结果待确认。重试将原样提交同一申请，可能首次生效，请勿另建重复申请。",
         "The result is unknown. Retrying the same request may apply it for the first time. Do not create a duplicate.")}</p>}
       <div className="actions">
-        <Action primary idempotent key={edit} disabled={busy||(!unresolved&&(!confirmed||failed||loading||!chosen.length||!destination))}
+        <Action primary idempotent key={edit} disabled={busy||(!unresolved&&(!confirmed||failed||loading||!chosen.length||(!pickup&&!destination)))}
           run={submit}>{unresolved?l("重试原申请","Retry original request"):l("提交出库申请","Submit shipment request")}</Action>
       </div>
     </form>
@@ -279,7 +287,14 @@ export function CustomerShipmentsDesk() {
     return new Intl.NumberFormat(locale,{style:"currency",currency:currency==="CNY"?"CNY":"USD"}).format(cents/100);
   };
   const positive=(v:unknown)=>v!==null&&v!==undefined&&Number.isFinite(Number(v))&&Number(v)>0;
-  const { data,error,reload,refreshing,denied }=useLoad("/me/outbound-shipments");
+  const [pickupPage,setPage]=useState(0),[cancelMessage,setCancelled]=useState("");
+  const { data,error,reload,refreshing,denied }=useLoad("/me/outbound-shipments"+(pickupPage?"?tab=pickup&page="+pickupPage:""));
+  const cancelled=(result:Row)=>{
+    setCancelled(result.refund_ticket_no?l("未取件部分已取消，已提交费用复核，尚未退款。工单：",
+      "Uncollected items cancelled. Charges are under review, no refund issued. Ticket: ")+result.refund_ticket_no:
+      l("已取消未取件部分。","Uncollected items cancelled."));
+    setPage(0);reload();
+  };
   const [receipt,setReceipt]=useState<ShipmentReceipt|null>(null);
   const rows:Row[]=error||denied||refreshing?[]:data?.items??[];
 
@@ -292,7 +307,15 @@ export function CustomerShipmentsDesk() {
       </div>
       <div className="head-actions"><button type="button" className="button sm" onClick={reload}>{l("刷新","Refresh")}</button></div>
     </div>
-    {!denied&&<ShipmentRequest accepted={result=>{setReceipt(result);reload();}}/>}
+    {!denied&&!pickupPage&&<ShipmentRequest accepted={result=>{setCancelled("");setReceipt(result);reload();}}/>}
+    {!denied&&cancelMessage&&<p role="status">{cancelMessage}</p>}
+    {!denied&&!!(pickupPage||data?.has_active_pickups)&&<nav className="actions">
+      <button className="button sm" type="button" onClick={()=>{setPage(pickupPage?0:1);setReceipt(null);}}>
+        {pickupPage?l("返回所有发运记录","All shipments"):l("查看全部待取件预约","All active pickups")}
+      </button>
+      {pickupPage>1&&<button type="button" className="button sm" disabled={refreshing} onClick={()=>setPage(pickupPage-1)}>{l("上一页","Previous page")}</button>}
+      {pickupPage>0&&data?.has_more&&<button type="button" className="button sm" disabled={refreshing} onClick={()=>setPage(pickupPage+1)}>{l("下一页","Next page")}</button>}
+    </nav>}
     {!denied&&receipt&&<div className="notice success" role="status">
       <strong>{l("出库申请已受理","Shipment request accepted")} · {receipt.code}</strong>
       <p>{l("受理不代表已报价、付款或交寄。请查看下方进度。","Acceptance is not a quote, payment or handover. See current progress below.")}</p>
@@ -317,12 +340,17 @@ export function CustomerShipmentsDesk() {
       return <Panel key={entry.job.id} title={entry.job.job_code}
         subtitle={`${state(channels,entry.job.exit_channel)} · ${l("实物","Items")} ${entry.item_count??0}`}
         badge={<Tag tone={cartons.length>0&&handed===cartons.length?"green":"blue"}>
-          {cartons.length>0&&handed===cartons.length?l("本批已全部交寄","All cartons handed over"):state(jobs,entry.job.status)}
+          {entry.job.status==="cancelled"&&handed>0?l("部分签收，剩余已取消","Partly collected, remainder cancelled"):
+            cartons.length>0&&handed===cartons.length?l("本批已全部交寄","All cartons handed over"):state(jobs,entry.job.status)}
         </Tag>}>
         {sourceOrders.length>0&&<div className="actions" aria-label={l("关联原委托","Source orders")}>
           <span>{l("关联原委托","Source orders")}</span>
           {sourceOrders.map(number=><Link className="button sm" key={number} href={`/orders/${number}`}>{number}</Link>)}
         </div>}
+        {entry.pickup && <BookingPanel key={entry.pickup.appointment_id} entry={entry} reload={reload}/>}
+        {entry.legacy_pickup&&<p role="alert">{l("旧预约缺少当前取件授权，不能凭原资料提货。请取消未取件申请并复核费用；如资料不完整，请联系支持。",
+          "This older booking lacks current pickup authorization. Cancel the uncollected request for charge review. Contact support if the original records are incomplete.")}</p>}
+        {(entry.pickup||entry.legacy_pickup)&&<CancelBooking entry={entry} cancelled={cancelled}/>}
         <div className={styles.columns}>
           <section aria-label={l("箱件进度","Carton progress")}>
             <h3>{l("箱件进度","Carton progress")}</h3>
@@ -337,7 +365,11 @@ export function CustomerShipmentsDesk() {
                     {positive(c.actual_weight_g)?`${c.actual_weight_g} g`:"—"}{hasSize?` · ${c.length_cm} × ${c.width_cm} × ${c.height_cm} cm`:""}
                   </span>}
                   {d?.tracking_norm&&<span>{l("运单","Waybill")} · <strong>{d.tracking_norm}</strong></span>}
-                  {d?.shipment_id&&<Link href={`/shipments/${d.shipment_id}`}>{l("查看运输与退件","View tracking and returns")}</Link>}
+                  {entry.pickup&&c.status==="sealed"&&quote&&!d?.handed_over_at&&
+                    <CartonPass key={entry.pickup.appointment_id} jobId={entry.job.id} booking={entry.pickup} cartonId={c.id} reload={reload}/>}
+                  {d?.shipment_id&&!d.tracking_norm&&isPickupMethod(entry.job.exit_channel)&&d.handed_over_at&&
+                    <span>{l("现场已签收","Collected in person")} · {stamp(d.handed_over_at)}</span>}
+                  {d?.shipment_id&&<Link href={`/shipments/${d.shipment_id}`}>{d.tracking_norm?l("查看运输与退件","View tracking and returns"):l("查看交接与退件","View handover and returns")}</Link>}
                 </li>;
               })}</ul>}
             {returns.length>0&&<p>{l("仓库已登记退件","Warehouse returns recorded")}: {returns.length}</p>}

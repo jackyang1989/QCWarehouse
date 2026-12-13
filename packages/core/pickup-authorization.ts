@@ -109,7 +109,8 @@ export async function pickupProjection(db:DB,jobId:string,customer?:Actor) {
      FROM outbound_pickup_passes t WHERE t.job_id=$1 AND NOT EXISTS
        (SELECT 1 FROM outbound_pickup_handoffs h WHERE h.carton_id=t.carton_id)
      ORDER BY t.carton_id,t.revision DESC`,[a.job_id,a.id,a.quote_id])).rows;
-  return {...common,passes,batch_revision:a.batch_revision,batch_state:a.batch_state,item_ids:a.item_ids};
+  const pending=await db.query<{item_id:string}>("SELECT item_id FROM dispatch_batch_items WHERE batch_id=$1 AND released_at IS NULL ORDER BY item_id",[a.batch_id]);
+  return {...common,passes,batch_revision:a.batch_revision,batch_state:a.batch_state,item_ids:pending.rows.map(i=>i.item_id)};
 }
 
 async function customerBooking(db:DB,actor:Actor,sessionHash:string,jobId:string) {

@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { ErrorBlock, Form, request, stamp, text, upload, useLoad, type Row } from "./ui";
+import {PickupEvidenceFields,pickupEvidence} from "./warehouse-pickup";
 import { ReturnIntake } from "./warehouse-packing";
 import { WaybillImport, yuanToCents } from "./warehouse-waybill-import";
 import styles from "./warehouse-dispatch.module.css";
@@ -22,6 +23,7 @@ function useDispatchLabels(){
   };
   const blocked:Record<string,string> = {
     PACKING_OR_QUOTE_NOT_READY:tr("请先完成合箱、称重和正式报价。","Pack, weigh and issue a formal quote first."), PACKING_INCOMPLETE:tr("清点在仓实物并检查封箱状态。","Check items on hand and verify carton seals."),
+    PICKUP_AUTHORIZATION_REQUIRED:tr("请核实客户授权、预约时段与本箱签收证据。","Verify customer authorization, booking window and signed carton evidence."),
     MISSING_DISPATCH_OBLIGATIONS:tr("应收依据不完整，请核对报价和账单。","Receivables are missing. Check the quote and bill."),
     QUOTE_EXPIRED:tr("原报价已过期，请重新核价。","The quote has expired. Request a new one."), UNSETTLED_RECEIVABLE_BLOCKS_DISPATCH:tr("请等待客户完成实付或核准豁免。","Wait for payment or an approved waiver."),
     UNPAID_NEW_OBLIGATIONS_BLOCK_DISPATCH:tr("有关联新增未结费用，请核对账单。","New charges are outstanding. Review the bill."),
@@ -206,7 +208,7 @@ function CartonActions({sheet,carton,reload,notify}:{sheet:Row;carton:Row;reload
         ?tr("请先核实本箱是否封箱，再刷新放行结果。","Check the carton seal, then refresh the release decision.")
         :tr("本箱尚未放行。请先处理列出的阻断原因，再重新核验。","This carton is on hold. Resolve the listed issues and refresh checks.")}
     </p>}
-    {released&&<>
+    {released&&!pickup&&<>
       <h3>{tr("寄件资料","Shipping details")}</h3>
       {can.copy?<div className={styles.row}>
         <button className="button sm" type="button" disabled={!sheet.copy_blocks?.recipient_copy_text} onClick={()=>copy("copy_blocks","recipient_copy_text")}>{tr("复制完整收件资料","Copy recipient details")}</button>
@@ -247,17 +249,27 @@ function CartonActions({sheet,carton,reload,notify}:{sheet:Row;carton:Row;reload
         <label>{tr("承运商面单（图片或 PDF，可选）","Carrier label (image or PDF, optional)")}<input name="label" type="file" accept="image/*,application/pdf"/></label>
       </Form>
     </>}
-    {released&&tracking&&can.handover&&<>
+    {released&&pickup&&can.handover&&sheet.pickup&&<>
+      <Form idempotent label={tr("核验本箱授权并确认签收出库","Verify and release signed carton")}
+        run={async(f,key)=>send("handover",{
+          ...pickupEvidence(f,sheet.job.exit_channel),scanned_carton_code:text(f,"scan"),
+          expected_item_ids:carton.items.map((it:Row)=>it.id),evidence_ids:await file(f,"signed",key,"dispatch"),
+        },tr("本箱已核验签收，其他箱件须分别核验。","Collection verified. Verify each remaining carton separately."),key)}>
+        <label>{tr("扫描内部箱贴","Scan internal carton label")}<input required name="scan" autoComplete="off" maxLength={80}/></label>
+        <PickupEvidenceFields method={sheet.job.exit_channel} appointment={sheet.pickup}/>
+        <label>{tr("本箱签收底单（勿上传身份证件）","Signed proof for this carton (not an ID photo)")}
+          <input required type="file" name="signed" accept="image/*"/></label>
+      </Form>
+    </>}
+    {released&&!pickup&&tracking&&can.handover&&<>
       <h3>{tr("逐箱交接","Carton handover")} · {carrier} / {tracking}</h3>
       <Form idempotent label={tr("确认已交给承运商并出库","Confirm carrier handover and release stock")} run={async(f,key)=>send("handover",{
         scanned_carton_code:text(f,"scan"),tracking_no:text(f,"tracking"),carrier_code:carrier,
         phone:text(f,"phone")||undefined, expected_item_ids:carton.items.map((it:Row)=>it.id),evidence_ids:await file(f,"handover",key,"dispatch"),
-        ...(pickup?{pickup_person_name:text(f,"pickupName"),pickup_authorization_code:text(f,"pickupCode")}:{})
       },tr("本箱交接已保存，未交接箱仍在仓。","Handover saved. Other cartons stay in stock until handed over."),key)}>
         <label>{tr("扫描内部箱贴","Scan internal carton label")}<input required name="scan" autoComplete="off" maxLength={80}/></label>
         <label>{tr("再次扫描承运商运单","Rescan carrier waybill")}<input required name="tracking" autoComplete="off" maxLength={80}/></label>
         {phoneRule?.required&&<label>{phoneRule.format==="last4"?tr("面单手机号后四位","Last four phone digits on label"):tr("面单验证电话","Phone number on label")}<input required name="phone" inputMode="tel" autoComplete="off"/></label>}
-        {pickup&&<><label>{tr("授权取件人","Authorized collector")}<input required name="pickupName"/></label><label>{tr("提货授权码","Pickup authorization code")}<input required name="pickupCode" autoComplete="off"/></label></>}
         <label>{tr("本箱交接照片","Handover photo for this carton")}<input required type="file" name="handover" accept="image/*"/></label>
       </Form>
     </>}

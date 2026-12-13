@@ -586,8 +586,8 @@ export async function amendDispatchBatch(
   await requireCustomerActive(db,actor);
   const org=organization(actor);
   await lock(db,"org:"+org);
-  const job=(await db.query<{id:string; org_id:string; dispatch_batch_id:string; active_receivable_ids:string[]}>(
-    `SELECT id,org_id,dispatch_batch_id,active_receivable_ids FROM outbound_pick_pack_jobs
+  const job=(await db.query<{id:string; org_id:string; dispatch_batch_id:string; active_receivable_ids:string[];exit_channel:string}>(
+    `SELECT id,org_id,dispatch_batch_id,active_receivable_ids,exit_channel FROM outbound_pick_pack_jobs
        WHERE dispatch_batch_id=$1 AND org_id=$2 AND status NOT IN ('cancelled','superseded') FOR UPDATE`,
     [id,org])).rows[0];
   const b=await one(db,"select * from dispatch_batches where id=$1 and org_id=$2 for update",[id,org]);
@@ -639,6 +639,21 @@ export async function amendDispatchBatch(
   }
 
   if(job) {
+    const {isPickup}=await import("./pickup-authorization");
+    if(isPickup(job.exit_channel)) {
+      guard(!hasAddressUpdate && members.filter(m=>!m.shipped).every(m=>removeSet.has(m.item_id)),
+        "PICKUP_APPOINTMENT_INVALID","Cancel only the entire uncollected remainder.",409);
+      const unconfirmed=await db.query(`SELECT FROM receivable_obligations o
+        JOIN billing_statement_items line ON line.obligation_id=o.id
+        JOIN billing_payment_intents pi ON pi.statement_id=line.statement_id
+        WHERE o.dispatch_batch_id=$1 AND pi.state IN ('requires_payment','processing') LIMIT 1`,[id]);
+      guard(!unconfirmed.rowCount,"DISPATCH_PAYMENT_IN_PROGRESS_OR_PAID","Resolve the current pickup checkout first.",409);
+      if(b.state==="paid" || members.some(m=>m.shipped) ||
+        (await db.query("SELECT FROM receivable_obligations WHERE dispatch_batch_id=$1 AND paid_cents>0 LIMIT 1",[id])).rowCount){
+        const {cancelSettledPickup}=await import("./pickup-cancellation");
+        return cancelSettledPickup(db,actor,job,[...removeSet],input.reason);
+      }
+    }
     guard(!members.some(m=>m.shipped),"SHIPMENT_ALREADY_HANDED_OVER","Cannot change a partly shipped packing job.",409);
     guard(b.state!=="paid","DISPATCH_PAYMENT_IN_PROGRESS_OR_PAID","Resolve the settled dispatch before changing this request.",409);
     const {amendCustomerPacking}=await import("./outbound-packing");

@@ -3,6 +3,8 @@
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { ErrorBlock, Form, Panel, request, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
+import {PickupEvidenceFields,pickupEvidence} from "./warehouse-pickup";
+import {isPickupMethod} from "./customer-delivery-options";
 import { MobileBarcodeCamera } from "./mobile-barcode-camera";
 
 type OfflineDraft = {
@@ -21,6 +23,7 @@ type OfflineDraft = {
 
 export function WarehouseMobileDesk({ actor }: { actor: Row }) {
   const home = useLoad("/staff/mobile/home");
+  const [handoverMethod,setHandoverMethod]=useState("");
   const d = home.data;
   const isFixedStation = d?.active_session?.mode === "fixed_capture_station";
   const canLoadInbox = Boolean(d && !isFixedStation && d.capabilities?.inbox_notifications?.enabled);
@@ -452,26 +455,28 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                               <option value="cainiao_merchant">菜鸟裹裹商家版 (cainiao_merchant)</option>
                               <option value="external_other">其他外部快递打单 (external_other)</option>
                               <option value="seller_prepaid_label">卖家预付面单 (seller_prepaid_label)</option>
-                              <option value="authorized_pickup">授权自提 (authorized_pickup)</option>
                             </select>
                           </label>
                         </Form>
                       )}
                       {d.capabilities?.outbound_handover?.handover_scan_enabled && (
                         <Form
-                          label="扫描外箱与运单确认交接承运商"
-                          run={async (f) => {
+                          idempotent
+                          label={handoverMethod?"核验取件授权、签收并交接":"扫描外箱与运单确认交接承运商"}
+                          run={async (f,key) => {
                             setErr(undefined);
                             await request("/staff/mobile/inventory/handover", "POST", {
                               job_id: text(f, "job_id").trim(),
                               carton_id: text(f, "carton_id").trim(),
                               payload: {
                                 scanned_carton_code: text(f, "scanned_carton_code").trim(),
-                                tracking_no: text(f, "tracking_no").trim(),
-                                carrier_code: text(f, "carrier_code").trim() || undefined,
+                                ...(isPickupMethod(handoverMethod)?pickupEvidence(f,handoverMethod):{
+                                  tracking_no:text(f,"tracking_no"),carrier_code:text(f,"carrier_code")||undefined,
+                                }),
                                 evidence_ids: [text(f, "evidence_media_id").trim()],
                               },
-                            });
+                            },key);
+                            setHandoverMethod("");
                             setNotice("出库交接已通过付款/冻结守卫并正式扣减在库状态。");
                             home.reload();
                           }}
@@ -482,11 +487,19 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                           </div>
                           <div className="grid two">
                             <label>实扫箱号 / 内部箱标<input name="scanned_carton_code" placeholder="如 CTN-..." required /></label>
-                            <label>实扫运单号<input name="tracking_no" minLength={5} required /></label>
+                            <label>原作业单交接方式<select value={handoverMethod} onChange={e=>setHandoverMethod(e.target.value)}>
+                              <option value="">普通承运商寄件</option>
+                              <option value="customer_self_pickup">客户或授权人员自提</option>
+                              <option value="forwarder_pickup">集运商上门取件</option>
+                              <option value="customer_courier_pickup">客户安排快递取件</option>
+                            </select></label>
                           </div>
-                          <div className="grid two">
+                          {isPickupMethod(handoverMethod)?<PickupEvidenceFields method={handoverMethod}/>:<div className="grid two">
+                            <label>实扫运单号<input name="tracking_no" minLength={5} required /></label>
                             <label>承运商代码<input name="carrier_code" placeholder="如 sf / yto" /></label>
-                            <label>交接底单 Media UUID<input name="evidence_media_id" required /></label>
+                          </div>}
+                          <div className="grid two">
+                            <label>{handoverMethod?"本箱签收凭证 Media UUID":"交接底单 Media UUID"}<input name="evidence_media_id" required /></label>
                           </div>
                         </Form>
                       )}

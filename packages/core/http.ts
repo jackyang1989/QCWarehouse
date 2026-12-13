@@ -775,7 +775,9 @@ async function handleDispatchRequest(req:Request,path:string,actor:Actor|null) {
     return exitStaffWrite(req,path,actor,{operation:"pack"},createCrossOrderConsolidationPlan);
   }
   if(path==="/me/outbound-shipments" && method==="GET") {
-    return privateJson(await transaction(db=>listCustomerOutboundShipments(db,actorRequired(actor))));
+    const search=new URL(req.url).searchParams;
+    const page=search.get("tab")==="pickup"?z.coerce.number().int().min(1).max(1000000).parse(search.get("page")??"1"):undefined;
+    return privateJson(await transaction(db=>listCustomerOutboundShipments(db,actorRequired(actor),page)));
   }
   return null;
 }

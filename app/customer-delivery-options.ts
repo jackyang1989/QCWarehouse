@@ -6,6 +6,18 @@ export function commonChannels(items:Row[]) {
   return domestic.filter(channel=>items.every(row=>Array.isArray(row.enabled_dispatch_channels)&&
     row.enabled_dispatch_channels.includes(channel)));
 }
+export const pickupMethods=["customer_self_pickup","forwarder_pickup","customer_courier_pickup"] as const;
+export type PickupMethod=typeof pickupMethods[number];
+export function isPickupMethod(value:string):value is PickupMethod {
+  return pickupMethods.some(c=>c===value);
+}
+// Pickup requires a proven common physical warehouse, not just equal switches.
+export function availableDeliveryMethods(items:Row[]) {
+  const site=items[0]?.pickup_warehouse_id;
+  const pickup=site && items.every(i=>i.pickup_warehouse_id===site) ?
+    pickupMethods.filter(m=>items.every(i=>Array.isArray(i.enabled_pickup_channels)&&i.enabled_pickup_channels.includes(m))) : [];
+  return [...commonChannels(items),...pickup];
+}
 export function exitChannel(action:string) {
   return action==="forward_domestic"?"to_domestic_address":action;
 }

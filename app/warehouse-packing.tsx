@@ -1,6 +1,8 @@
 "use client";
 
 import Link from "next/link";
+import {PickupSettings} from "./warehouse-pickup";
+import {isPickupMethod} from "./customer-delivery-options";
 import { EarlyExitReviewQueue } from "./pre-report-exits";
 import { useEffect, useRef, useState } from "react";
 import { ErrorBlock, Panel, Table, Tag, request, stamp, upload, useLoad, type Row } from "./ui";
@@ -71,6 +73,7 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
 
   const jobDetail = detail.data;
   const activeJob: Row | null = jobDetail?.job ?? null;
+  const pickup=isPickupMethod(activeJob?.exit_channel);
   const dispatchNotes: string[] = !error && !detail.error && !detail.refreshing && activeJob?.id === selectedId &&
     Array.isArray(jobDetail?.customer_dispatch_notes)
     ? jobDetail.customer_dispatch_notes.filter((note: unknown) => typeof note === "string" && note.trim().length > 0)
@@ -125,6 +128,7 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
       {error && <ErrorBlock error={error} />}
       {actionError && <ErrorBlock error={actionError} />}
       {actionMsg && <Panel title={tr("操作结果","Result")}><p className="small">{actionMsg}</p></Panel>}
+      {canOperate&&<PickupSettings/>}
       {canOperate&&<EarlyExitReviewQueue/>}
       <Panel title={tr("待拣货 / 打包任务队列","Pick and pack queue")}>
         <Table
@@ -257,9 +261,9 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
               <div className="row flexwrap" style={{ gap: 8 }}>
                 <label>
                   {tr("标准纸箱模板","Carton template")}
-                  <select value={cartonTemplateId} onChange={(e) => setCartonTemplateId(e.target.value)}>
-                    <option value="">{tr("自定义纸箱","Custom carton")}</option>
-                    {tplRows.map((t: Row) => (
+                  <select required={pickup} value={cartonTemplateId} onChange={(e) => setCartonTemplateId(e.target.value)}>
+                    <option value="">{pickup?tr("按公示费用选择模板","Select a priced carton template"):tr("自定义纸箱","Custom carton")}</option>
+                    {tplRows.filter(t=>!t.warehouse_id||t.warehouse_id===activeJob.warehouse_id).map((t: Row) => (
                       <option key={t.id} value={t.id}>{t.code} ({t.length_cm}x{t.width_cm}x{t.height_cm}cm)</option>
                     ))}
                   </select>
@@ -318,7 +322,7 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
                       );
                     }}
                   >
-                    {tr("生成正式运费与包材报价","Quote shipping and packing")}
+                    {pickup?tr("报价包材及操作费，不收取运输费","Quote materials and handling only"):tr("生成正式运费与包材报价","Quote shipping and packing")}
                   </button>
                 )}
               </div>

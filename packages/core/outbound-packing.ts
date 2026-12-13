@@ -1,6 +1,7 @@
 import { acceptPickup, currentPickup, isPickup, pickupAppointment, pickupProjection } from "./pickup-authorization";
 import { newQuoteValidity } from "./quote-policy";
-import { domesticDefaults } from "./dispatch-availability";
+import { domesticDefaults, itemWarehouseSql } from "./dispatch-availability";
+import {requireLiveStaffSession} from "./staff-session-read";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { assertOrdinaryDispatch, bindExitToBatch, retireExitTicket, validBoundExit } from "./pre-report-exit";
@@ -108,6 +109,7 @@ export const verifyPrepaidLabelSchema = z.object({
 });
 
 export const updateChannelPolicySchema = z.object({
+  expected_updated_at:z.string().min(1).max(80).nullable().optional(),
   to_forwarder: z.boolean().optional(),
   return_to_seller: z.boolean().optional(),
   to_domestic_address: z.boolean().optional(),
@@ -259,7 +261,13 @@ export async function updateWarehouseDispatchChannelPolicy(
   rawInput: unknown,
 ) {
   await requireStaffPermission(db, actor, "logistics.quote");
-  await requireStaffMfa(db, actor, sessionHash, 15);
+  await assertWarehouseAccess(db, actor, warehouseId);
+  // A policy row might not exist yet. Serialize on the warehouse itself,
+  // then re-read administrator authority and all omitted switch values.
+  await one(db,"SELECT id FROM warehouses WHERE id=$1 FOR UPDATE",[warehouseId]);
+  actor=await requireLiveStaffSession(db,actor.id,sessionHash);
+  await requireStaffPermission(db,actor,"logistics.quote");
+  await requireStaffMfa(db, actor, sessionHash, 15,"statement");
   await assertWarehouseAccess(db, actor, warehouseId);
   const input = updateChannelPolicySchema.parse(rawInput ?? {});
 
@@ -272,6 +280,8 @@ export async function updateWarehouseDispatchChannelPolicy(
   }
 
   const prev = await readWarehouseChannelPolicyInternal(db, warehouseId);
+  guard(input.expected_updated_at===undefined || input.expected_updated_at===prev.updated_at,
+    "VERSION_CONFLICT","The dispatch policy changed. Reload the current settings.",409);
   const next = {
     to_forwarder: input.to_forwarder ?? Boolean(prev.to_forwarder),
     return_to_seller: input.return_to_seller ?? Boolean(prev.return_to_seller),
@@ -299,7 +309,7 @@ export async function updateWarehouseDispatchChannelPolicy(
          customer_self_pickup = EXCLUDED.customer_self_pickup,
          note = EXCLUDED.note,
          updated_by = EXCLUDED.updated_by,
-         updated_at = now()
+         updated_at = clock_timestamp()
        RETURNING *`,
       [
         warehouseId,
@@ -424,7 +434,7 @@ async function lockAndCheckItemsEligibility(
     }>(
       `SELECT w.id, w.org_id, w.code, w.package_id, w.location_id, w.parent_item_id,
               w.custody_state, w.identity_state, w.condition_state, w.commission_state,
-              COALESCE(sl.warehouse_id, p.warehouse_id) AS warehouse_id,
+              ${itemWarehouseSql("sl","p")} AS warehouse_id,
               sl.code AS location_code,
               ol.order_id, o.state AS order_state, o.public_no AS order_public_no,
               l.expected_item_id
@@ -2597,6 +2607,9 @@ export async function evaluateOutboundJobReleaseEligibility(
     await db.query<{ item_id: string; released_at: string | null; custody_state: string; identity_ok: boolean }>(
       `SELECT bi.item_id, bi.released_at::text, w.custody_state,
               (bi.org_id=j.org_id AND w.org_id=j.org_id AND d.org_id=j.org_id AND d.item_id=w.id
+               AND (j.exit_channel NOT IN ('forwarder_pickup','customer_courier_pickup','customer_self_pickup') OR
+                 (${itemWarehouseSql("sl","p")}=j.warehouse_id AND d.created_by=j.created_by
+                  AND d.authorization_snapshot->>'exit_channel'=j.exit_channel AND d.destination=j.destination_snapshot))
                AND d.state='requested' AND (w.identity_state='identified' OR (
                  w.identity_state<>'quarantined' AND j.pre_report_exit_reason=d.authorization_snapshot->>'pre_report_exit_reason'
                  AND j.exit_channel=d.authorization_snapshot->>'exit_channel'
@@ -2613,6 +2626,8 @@ export async function evaluateOutboundJobReleaseEligibility(
        JOIN outbound_pick_pack_jobs j ON j.dispatch_batch_id=bi.batch_id AND j.id=$2
        JOIN warehouse_items w ON w.id=bi.item_id
        JOIN disposition_requests d ON d.id=bi.disposition_id
+       LEFT JOIN packages p ON p.id=w.package_id
+       LEFT JOIN storage_locations sl ON sl.id=w.location_id
        WHERE bi.batch_id = $1 AND NOT (d.state='cancelled' AND bi.released_at IS NOT NULL)
        ORDER BY bi.item_id ASC${opts?.lockRows ? " FOR UPDATE OF w,d" : ""}`,
       [job.dispatch_batch_id,job.id],
@@ -2679,6 +2694,12 @@ export async function evaluateOutboundJobReleaseEligibility(
         parcels.success && parcels.data.length===sealedCartons.length && sealedCartons.every(c=>
           parcels.data.some(p=>p.carton_id===c.id && sameItems(p.item_ids,c.item_ids))));
       validZeroPickup=exact && Number(q?.amount_cents)===0 && s.packing_material_cny_cents===0 && s.carton_handling_cny_cents===0;
+      if(validZeroPickup && !q.valid && !(await db.query(`SELECT 1 FROM dispatch_quote_versions quote
+        JOIN audit_events e ON e.entity_id=quote.batch_id AND e.action='outbound_dispatch_financially_unlocked'
+          AND e.after->>'job_id'=$2 AND e.after->>'quote_id'=quote.id::text AND e.at<quote.expires_at
+        WHERE quote.id=$1 AND quote.amount_cents=0`,[job.active_quote_version_id,job.id])).rowCount) {
+        blockers.push({code:"QUOTE_EXPIRED",message:"Requote this pickup before the first financial release."});
+      }
       if(!exact || (q?.amount_cents===0 && !validZeroPickup)) {
         blockers.push({code:"PICKUP_AUTHORIZATION_REQUIRED",message:"Check the original pickup, sealed cartons and formal quote."});
       }
@@ -3049,6 +3070,7 @@ export async function syncOutboundJobRelease(
     );
     await audit(db, actor, "outbound_dispatch_financially_unlocked", "dispatch_batches", verdict.dispatch_batch_id, {
       job_id: verdict.job_id,
+      quote_id:verdict.active_quote_version_id,
       obligation_ids: verdict.required_obligation_ids,
     });
     verdict.dispatch_batch_state = "paid";
@@ -3186,7 +3208,7 @@ export async function assertOutboundJobReadyForHandoverIsolated(actor: Actor, jo
   return verdict;
 }
 
-export async function listCustomerOutboundShipments(db: DB, actor: Actor) {
+export async function listCustomerOutboundShipments(db: DB, actor: Actor,pickupPage?:number) {
   await requireCustomerActive(db, actor);
   const orgId = organization(actor);
 
@@ -3203,17 +3225,29 @@ export async function listCustomerOutboundShipments(db: DB, actor: Actor) {
                 where bi.batch_id=job.dispatch_batch_id and bi.org_id=job.org_id
                 order by o.public_no) order_public_numbers
        FROM outbound_pick_pack_jobs job
-       WHERE job.org_id = $1
-       ORDER BY job.created_at DESC
-       LIMIT 100`,
-      [orgId],
+       WHERE job.org_id = $1 AND (NOT $2::boolean OR (job.created_by=$3 AND
+         job.exit_channel IN ('customer_self_pickup','forwarder_pickup','customer_courier_pickup')
+         AND job.status NOT IN ('cancelled','superseded')
+         AND EXISTS(SELECT FROM dispatch_batch_items i WHERE i.batch_id=job.dispatch_batch_id AND i.released_at IS NULL)))
+       ORDER BY job.created_at DESC,job.id
+       LIMIT $4 OFFSET $5`,
+      [orgId,!!pickupPage,actor.id,pickupPage ? 21 : 100,pickupPage ? (pickupPage-1)*20 : 0],
     )
   ).rows;
 
   const items: Array<Record<string, unknown>> = [];
-  for (const job of jobs) {
+  for (const job of pickupPage ? jobs.slice(0,20) : jobs) {
     const detail = await loadJobFullDetail(db, job, false, false, true);
+    const legacy=isPickup(job.exit_channel) ? (await db.query(`SELECT b.revision AS batch_revision,
+        b.state AS batch_state,'review_required' AS status,ARRAY(SELECT item_id FROM dispatch_batch_items
+          WHERE batch_id=b.id AND released_at IS NULL ORDER BY item_id) AS item_ids
+      FROM outbound_pick_pack_jobs j JOIN dispatch_batches b ON b.id=j.dispatch_batch_id AND b.org_id=j.org_id
+      WHERE j.id=$1 AND j.created_by=$2 AND j.org_id=$3 AND j.status NOT IN ('cancelled','superseded')
+        AND NOT EXISTS(SELECT FROM outbound_pickup_appointments a WHERE a.job_id=j.id)
+        AND EXISTS(SELECT FROM dispatch_batch_items i WHERE i.batch_id=b.id AND i.released_at IS NULL)`,
+      [job.id,actor.id,orgId])).rows[0]:null;
     items.push({
+      ...(legacy ? {legacy_pickup:legacy} : {}),
       job: detail.job,
       ...(isPickup(job.exit_channel)?{pickup:await pickupProjection(db,String(job.id),actor)}:{}),
       item_count: detail.pick_list.length,
@@ -3234,5 +3268,10 @@ export async function listCustomerOutboundShipments(db: DB, actor: Actor) {
       receivables: detail.receivables,
     });
   }
-  return { items };
+  const hasPickups=Boolean((await db.query(`SELECT FROM outbound_pick_pack_jobs j WHERE j.org_id=$1 AND j.created_by=$2
+    AND j.status NOT IN ('cancelled','superseded')
+    AND j.exit_channel IN ('customer_self_pickup','customer_courier_pickup','forwarder_pickup')
+    AND EXISTS(SELECT FROM dispatch_batch_items i WHERE i.batch_id=j.dispatch_batch_id AND i.released_at IS NULL) LIMIT 1`,
+    [orgId,actor.id])).rowCount);
+  return {items,has_active_pickups:hasPickups,...(pickupPage?{page:pickupPage,has_more:jobs.length>20}:{})};
 }

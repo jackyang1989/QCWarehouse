@@ -10,7 +10,7 @@ type Copy=(zh:string,en:string)=>string;
 
 // Use the offset at the seller's actual deadline, not today's offset. Reject
 // nonexistent wall times and repeated local times instead of guessing one.
-function deadlineWithOffset(value:string) {
+export function deadlineWithOffset(value:string) {
   if(!/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(value))return null;
   const date=new Date(value);
   const two=(v:number)=>String(v).padStart(2,"0");
