@@ -926,8 +926,8 @@ test("T39-3 (PUB-12): Superseded v1, wrong version, expired, declined, withdrawn
   // No gateway call, fund movement, or historical data. It must block the new
   // conversion even though its old local order/charge are already cancelled.
   const attempt = await pool.query<{id:string}>(
-    `insert into payments(charge_item_id,provider,environment,merchant_instance_id,legal_entity_id,amount_cents,state,idempotency_key)
-     select ch.id,'stripe','sandbox',o.merchant_instance_id,o.legal_entity_id,ch.amount_cents,'processing',$2
+    `insert into payments(id,charge_item_id,provider,environment,merchant_instance_id,legal_entity_id,amount_cents,state,idempotency_key)
+     select gen_random_uuid(),ch.id,'stripe','sandbox',o.merchant_instance_id,o.legal_entity_id,ch.amount_cents,'processing',$2
        from structured_manual_quote_claims c
        join charge_items ch on ch.id=c.initial_charge_item_id
        join orders o on o.id=c.converted_order_id
