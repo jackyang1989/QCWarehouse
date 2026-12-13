@@ -10,13 +10,16 @@ type Report = z.infer<typeof releaseReportSchema>;
 type Identity = Pick<Report, "candidate_git_sha" | "commercial_approval_id" | "pricing_version_id" |
   "sla_version_id" | "reviewer_user_id" | "reviewed_at">;
 
-export function isolatedReleaseReport(identity: Identity, owner: string, operator: string, shiftId: string, trial: string) {
+export function isolatedReleaseReport(identity: Identity, owner: string, operator: string, shiftId: string, trial: string,
+  merchantId: string) {
   const objects: Report["objects"] = {};
   type Source = Report["objects"][string]["source"];
   const sources: Record<string, Source> = {
-    BUSINESS_APPROVED: "db", AI_TRANSLATION_LIVE_VERIFIED: "external",
+    BUSINESS_APPROVED: "db", AI_TRANSLATION_LIVE_VERIFIED: "external", AI24: "external",
+    BILLING_NOTIFICATION_VERIFIED: "external", "BILL-01": "external", "NTF-01": "external",
     WHATSAPP_CHANNEL_LIVE_VERIFIED: "external", MEDIA_STORAGE_VERIFIED: "object",
     CAPTURE_REAL_DEVICE_PILOT_VERIFIED: "physical", WAREHOUSE_VERIFIED: "physical",
+    CAP14: "physical", CAP15: "physical", CAP17: "physical", "LBL-01": "physical",
     ALL_PAGE_CONTRACTS_VERIFIED: "browser", STAFF_ACCOUNT_LIFECYCLE_VERIFIED: "browser", CUSTOMER_UX_VERIFIED: "browser",
   };
   const capture = (id: string, source: Source, executor: string) => {
@@ -24,9 +27,11 @@ export function isolatedReleaseReport(identity: Identity, owner: string, operato
     const hash = createHash("sha256").update(output).digest("hex");
     objects[hash] = {
       candidate_git_sha: identity.candidate_git_sha,
+      runtime_build_id: identity.candidate_git_sha,
+      ...(id === "BILLING_NOTIFICATION_VERIFIED" ? { merchant_instance_id: merchantId } : {}),
       executor_user_id: executor,
       covered_ids: [id === "impact" ? "TASK-242" : id],
-      role: executor === owner ? "business owner" : "isolated fixture operator",
+      role: executor === owner ? "super_admin" : "inspector",
       environment: "qcw_test isolated",
       dataset: "W81 synthetic fixtures only",
       operation: "exercise protocol for " + id,

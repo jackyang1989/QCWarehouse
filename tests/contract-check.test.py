@@ -278,6 +278,48 @@ class ContractCheckerRegressionTest(unittest.TestCase):
                              lambda s: s.replace("| 32-A | 待实际执行 | 待登记 |", f"| 32-A | 已通过 | {receipt} |", 1),
                              "Incomplete or mixed-candidate L04 acceptance")
 
+    def test_26_rejects_package_reassignment_with_same_id_and_dates(self):
+        self.assert_rejected("docs/开发排期与任务台账.md",
+                             lambda s: s.replace("| TASK-197B / PKG-11 ·", "| TASK-197B / PKG-4 ·", 1),
+                             "K01 vs L03 task binding drift at TASK-197B")
+
+    def test_27_rejects_rewritten_exit_criteria(self):
+        self.assert_rejected("docs/开发排期与任务台账.md",
+                             lambda s: s.replace("准出：冻结候选版本全部适用门禁", "准出：任选版本任何一项门禁", 1),
+                             "K01 vs L03 task binding drift at TASK-243")
+
+    def test_28_rejects_hidden_conflicting_receipt(self):
+        self.assert_rejected("docs/开发排期与任务台账.md",
+                             lambda s: s.replace("| 32-A | 待实际执行 |", " |32-A| 已通过 | 自行批准 |\n| 32-A | 待实际执行 |", 1),
+                             "Malformed acceptance table row")
+
+    def test_29_rejects_duplicate_ledger_sections(self):
+        self.assert_rejected("docs/开发排期与任务台账.md",
+                             lambda s: s + "\n## L04｜second copy\n| 32-A | 已通过 | no proof |\n",
+                             "Missing or duplicate section ## L04")
+
+    def test_30_rejects_undeclared_task_binding_in_release_index(self):
+        self.assert_rejected("docs/contracts/release-scope.json",
+                             lambda s: s.replace('"PKG-0": ["TASK-175", "TASK-176"', '"PKG-0": ["TASK-175", "TASK-197B"', 1),
+                             "Production acceptance scope drift")
+
+    def test_31_rejects_unsigned_business_closure_even_with_completed_predecessors(self):
+        def mutate(text):
+            import json
+            graph = json.loads((self.work / "docs/contracts/release-scope.json").read_text())["tasks"]
+            required = {"TASK-197B"}
+            while any(parent not in required for task in required for parent in graph[task]):
+                required.update({parent for task in required for parent in graph[task]})
+            def complete(match):
+                if match[1] not in required:
+                    return match[0]
+                cells = match[0].split("|")
+                cells[4:7] = [" Assigned ", " 已完成 ", " No signed approval "]
+                return "|".join(cells)
+            return re.sub(r"(?m)^\| (TASK-\d+[A-Z]?) / PKG-.*$", complete, text)
+
+        self.assert_rejected("docs/开发排期与任务台账.md", mutate, "Missing independent acceptance for TASK-197B")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

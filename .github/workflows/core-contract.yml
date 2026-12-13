@@ -112,7 +112,7 @@ jobs:
           node scripts/release-candidate.mjs --require-ci
           bash scripts/gate.sh build
           test "$(cat .next/BUILD_ID)" = "$GITHUB_SHA"
-          node scripts/release-candidate.mjs --require-ci
+          node scripts/release-candidate.mjs --require-ci --require-build
 
   integration:
     name: integration

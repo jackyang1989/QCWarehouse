@@ -35,6 +35,9 @@ def extract_strict_tasks(text, context):
 
 def section_slice(text, start_heading, end_heading=None):
     # Never treat headings cited in historical/evidence cells as real sections.
+    for heading in (start_heading, end_heading):
+        if heading:
+            require(text.count("\n" + heading + "｜") == 1, f"Missing or duplicate section {heading}")
     start = text.find("\n" + start_heading + "｜")
     require(start != -1, f"Missing section {start_heading}")
     start += 1
@@ -43,6 +46,32 @@ def section_slice(text, start_heading, end_heading=None):
     end = text.find("\n" + end_heading + "｜", start + len(start_heading))
     require(end != -1, f"Missing section {end_heading}")
     return text[start:end + 1]
+
+
+def check_ledger_tables(text, headers):
+    # Markdown also renders rows with no space or an indented leading pipe.
+    # They must not be able to hide an additional receipt from either parser.
+    seen = set()
+    for line in text.splitlines():
+        if not line.lstrip().startswith("|"):
+            continue
+        require(line.startswith("| ") and line.endswith(" |"), "Malformed acceptance table row")
+        first = line.split("|")[1].strip()
+        if first in headers:
+            require(first not in seen and line == headers[first], f"Invalid acceptance header: {first}")
+            seen.add(first)
+        elif first.startswith("---"):
+            require(re.fullmatch(r"\|(?: --- \|){3,6}", line), "Invalid acceptance table separator")
+        else:
+            require(not first.startswith(("工作包", "任务 /", "原始用例", "AT/T", "正式门禁")),
+                    "Invalid acceptance table row")
+    require(seen == set(headers), "Missing acceptance table header")
+
+
+l03_text = section_slice(board, "## L03", "## L04")
+check_ledger_tables(l03_text, {
+    "任务 / 计划日": "| 任务 / 计划日 | 工作与验收产出 | 完整前置任务（与K01一致，含A/B） | 负责人 | 状态 | 结果与证据 |",
+})
 
 
 # 1. Parse all board tasks (L02 historical 174 + L03 active 90) with strict TASK-[0-9]{3}[A-Z]?
@@ -81,7 +110,7 @@ for row in board.splitlines():
         require(status in {"待领取", "进行中", "阻塞", "待联调", "待验收", "已完成"}, f"Invalid L03 state at {task}")
         if status != "待领取":
             legacy = owner == historical_owner.get(task) and status == "待验收"
-            named = owner not in {"", "-", "—", "待领取", "待登记", "待核", "原负责人待核"}
+            named = owner not in {"", "-", "—", "待领取", "待登记", "待核", "原负责人待核", "待验收", "待补"}
             require(legacy or (named and not re.search(r"[/、，,;；]", owner)), f"Invalid L03 owner at {task}")
             require(result not in {"", "-", "—", "待登记", "待补"}, f"Missing L03 evidence at {task}")
         l03_rows[task] = cells
@@ -246,6 +275,12 @@ for row in k03_text.splitlines():
 require(len(k03_gates) == 67, f"Expected 67 K03 production gates, found {len(k03_gates)}")
 
 l04_text = section_slice(board, "## L04", "## L05")
+check_ledger_tables(l04_text, {
+    "工作包": "| 工作包 | 状态 | SHA/证据/Reviewer |",
+    "原始用例": "| 原始用例 | 状态 | 证据 |",
+    "AT/T": "| AT/T | 状态 | 证据 |",
+    "正式门禁": "| 正式门禁 | 综合签收任务（K03） | 状态 | 证据 |",
+})
 l04_gates = {}
 l04_rows = {}
 packages = {f"PKG-{i}" for i in range(12)}
@@ -292,16 +327,27 @@ require(
 # check-off status. Content drift (even a substitution by another real ID)
 # requires a deliberate source/index review, never a run-time auto-update.
 obligations = dict(zip(case_ids, case_rows))
+package_members = {}
+task_bindings = {}
 for row in k03_text.splitlines():
     if row.startswith("| ") and row.split("|")[1].strip() in k03_gates:
         obligations[row.split("|")[1].strip()] = row
 for body in re.split(r"(?m)^### (?=PKG-)", k01_text)[1:]:
     pkg = body.splitlines()[0].strip()
     rows = [row for row in body.splitlines() if row.startswith("| TASK-")]
-    require(pkg in packages and rows, f"Invalid K01 package: {pkg}")
+    require(pkg in packages and pkg not in package_members and rows, f"Invalid K01 package: {pkg}")
+    package_members[pkg] = []
     obligations[pkg] = "\n".join([pkg, *rows])
     for row in rows:
-        obligations[row.split("|")[1].strip()] = row
+        cols = [col.strip() for col in row.strip("|").split("|")]
+        tid = cols[0]
+        package_members[pkg].append(tid)
+        # Bind the read-only L03 projection, not the mutable owner/state/evidence.
+        # Rebuilding the index cannot bless a different task, package or DAG.
+        binding = [f"{tid} / {pkg} · {cols[6]}", cols[3] + "；准出：" + cols[4], cols[2]]
+        require(l03_rows[tid][:3] == binding, f"K01 vs L03 task binding drift at {tid}")
+        task_bindings[tid] = hashlib.sha256(json.dumps(binding, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+        obligations[tid] = row
 require(set(obligations) == packages | set(case_ids) | set(k03_gates) | set(k01_tasks), "Incomplete release assertions")
 assertion_hashes = {key: hashlib.sha256(value.encode()).hexdigest() for key, value in obligations.items()}
 scope_text = "\n".join(f"{key}:{value}" for key, value in assertion_hashes.items())
@@ -310,13 +356,15 @@ scope = {
     "assertions": assertion_hashes,
     "cases": case_tasks,
     "tasks": k01_graph,
+    "packages": package_members,
+    "task_bindings": task_bindings,
     "gates": k03_requirements,
 }
 if sys.argv[1:] == ["--print-release-scope"]:
     # Keep one obligation per line for a reviewable diff.
     print("{")
     print('  "scope_sha256": ' + json.dumps(scope["scope_sha256"]) + ",")
-    for part in ("assertions", "cases", "tasks", "gates"):
+    for part in ("assertions", "cases", "tasks", "packages", "task_bindings", "gates"):
         print('  "' + part + '": {')
         print(",\n".join("    " + json.dumps(key) + ": " + json.dumps(value) for key, value in scope[part].items()))
         print("  }" + ("" if part == "gates" else ","))
@@ -348,7 +396,7 @@ for name, cells in l03_rows.items():
     if cells[4] == "已完成":
         require(all(l03_rows[dep][4] == "已完成" for dep in k01_graph[name]), f"Premature L03 completion: {name}")
         require(cells[5] not in {"待验收", "未执行", "待验证"}, f"Missing L03 completion evidence: {name}")
-        if name in {"TASK-241", "TASK-242", "TASK-243"}:
+        if name in k03_gates.values():
             require(all(g in signed for g, owner in k03_gates.items() if owner == name),
                     f"Missing independent acceptance for {name}")
 if signed:
@@ -359,9 +407,17 @@ if signed:
     candidate = candidates.pop()
     def git(*args):
         return subprocess.run(["git", *args], cwd=DOCS.parent, capture_output=True, check=True).stdout
+    require(Path(git("rev-parse", "--show-toplevel").decode().strip()).resolve() == DOCS.parent,
+            "Signed ledger must belong to this checkout")
     git("merge-base", "--is-ancestor", candidate, "HEAD")
-    git("diff", "--quiet", candidate, "--", ".", ":(exclude)docs/开发排期与任务台账.md")
+    for revisions in ([candidate, "HEAD"], ["--cached", candidate], [candidate]):
+        git("diff", "--quiet", *revisions, "--", ".", ":(exclude)docs/开发排期与任务台账.md")
     require(not git("ls-files", "--others", "--exclude-standard"), "Untracked files on signed candidate")
+    require(not re.search(rb"(?m)^[a-zS] ", git("ls-files", "-v")), "Hidden files on signed candidate")
+    frozen = git("show", candidate + ":docs/开发排期与任务台账.md").decode("utf-8")
+    def outside_receipts(text):
+        return text.replace(section_slice(text, "## L03", "## L05"), "", 1)
+    require(outside_receipts(frozen) == outside_receipts(board), "Post-freeze edits outside L03/L04")
     subprocess.run(["node", "--import", "tsx", "scripts/verify-release-acceptance.mts", candidate],
                    cwd=DOCS.parent, input=section_slice(board, "## L03", "## L05"), text=True, check=True)
 

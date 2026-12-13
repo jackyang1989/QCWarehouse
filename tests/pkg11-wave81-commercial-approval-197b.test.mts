@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { after, before, test } from "node:test";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync, unlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { acceptanceReceipt } from "../packages/core/production-acceptance";
@@ -131,6 +131,8 @@ let releasePricingVersionId = "";
 let releasePolicyId = "";
 let releaseSlaVersionId = "";
 let trialReport = "";
+const sandboxMerchantId = randomUUID();
+const releaseMerchantId = randomUUID();
 
 before(async () => {
   await resetTestPublicSchema(pool);
@@ -220,7 +222,16 @@ test("T81-2: seeding all 8 commercial domains + real R06 + passing RUX10 enables
     `INSERT INTO merchant_instances (id, instance_code, provider, environment, legal_entity_id, external_account_id, settlement_account_masked, status, is_primary_for_new_orders, created_by)
      VALUES ($1, 'MERCH-W81-STRIPE', 'stripe', 'sandbox', $2, 'acct_w81_sandbox', 'HK****8899', 'accepting_new', true, $3)
      ON CONFLICT (instance_code) DO NOTHING`,
-    [randomUUID(), activeLeId, ownerA.id],
+    [sandboxMerchantId, activeLeId, ownerA.id],
+  );
+  // Metadata only in this reset qcw_test database: no keys, accounts,
+  // production switches, payment calls or external authorization.
+  await pool.query(
+    `INSERT INTO merchant_instances (id, instance_code, provider, environment, legal_entity_id, external_account_id,
+       settlement_account_masked, status, is_primary_for_new_orders, created_by)
+     VALUES ($1, 'W81-ISOLATED-RELEASE', 'stripe', 'live', $2, 'w81_isolated_not_an_account',
+       'TEST-ONLY', 'accepting_new', true, $3)`,
+    [releaseMerchantId, activeLeId, ownerA.id],
   );
 
   await ownerA.client.fetch("/staff/admin/knowledge/seed-init", {});
@@ -583,8 +594,12 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
     pricing_version_id: releasePricingVersionId, sla_version_id: releaseSlaVersionId,
     reviewer_user_id: reviewerStaff.id, reviewed_at: new Date().toISOString(),
   };
-  const report = isolatedReleaseReport(identity, ownerB.id, inspectorStaff.id, verifiedShiftId, trialReport);
+  const report = isolatedReleaseReport(identity, ownerB.id, inspectorStaff.id, verifiedShiftId, trialReport, releaseMerchantId);
   const directory = mkdtempSync(join(realpathSync(tmpdir()), "qcw-acceptance-test-"));
+  const checkout = process.cwd();
+  const buildId = join(directory, ".next", "BUILD_ID");
+  const evidenceFor = (r: typeof report, id: string) =>
+    r.objects[r.records.find(row => row.id === id)!.attempts.at(-1)!.evidence_sha256];
   const storeReport = (value: typeof report) => {
     const raw = JSON.stringify(value);
     const digest = sha256(raw);
@@ -621,7 +636,15 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
     setAcceptance();
     // A runtime SHA + signature alone must not confer release eligibility.
     await ownerA.client.fetch(pricePath, request, "POST", 403);
+    // Test the running Next identity in our temporary directory, never
+    // creating or modifying anything in a developer's actual .next.
+    process.chdir(directory);
+    mkdirSync(".next");
     runtime.QCW_BUILT_RELEASE_SHA = candidate;
+    await ownerA.client.fetch(pricePath, request, "POST", 403);
+    writeFileSync(buildId, "e".repeat(40));
+    await ownerA.client.fetch(slaPath, request, "POST", 403);
+    writeFileSync(buildId, candidate);
     for (const mutate of [
       (r: typeof report) => { r.records = r.records.filter(row => row.id !== "32-A"); },
       (r: typeof report) => { r.records = r.records.filter(row => row.id !== "PRODUCTION_APPROVED"); },
@@ -636,7 +659,27 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
       (r: typeof report) => { r.scope_sha256 = "c".repeat(64); },
       (r: typeof report) => { r.candidate_git_sha = "d".repeat(40); },
       (r: typeof report) => { r.ledger = r.ledger.replace("| 已验收 |", "| 未验收 |"); },
+      (r: typeof report) => { r.ledger = r.ledger.replace("Isolated protocol actor", "待核"); },
+      (r: typeof report) => { r.ledger = r.ledger.replace("| TASK-175 | Isolated protocol actor", "| TASK-999 | Isolated protocol actor"); },
+      (r: typeof report) => { r.ledger = r.ledger.replace("TASK-197B / PKG-11", "TASK-197B / PKG-4"); },
+      (r: typeof report) => { r.ledger += "\n |32-A| 已通过 | hidden duplicate |\n"; },
       (r: typeof report) => { r.task240.trial_report_utf8 += " mismatched physical record"; },
+      (r: typeof report) => { r.objects[r.task240.assessment_evidence_sha256].observed_at = "2020-01-01T00:00:00Z"; },
+      (r: typeof report) => { evidenceFor(r, "32-A").runtime_build_id = "e".repeat(40); },
+      (r: typeof report) => { evidenceFor(r, "32-A").role = "finance"; },
+      (r: typeof report) => { evidenceFor(r, "CAP14").source = "browser"; },
+      (r: typeof report) => { evidenceFor(r, "LBL-01").source = "command"; },
+      (r: typeof report) => { evidenceFor(r, "NTF-01").source = "command"; },
+      (r: typeof report) => { evidenceFor(r, "BILLING_NOTIFICATION_VERIFIED").source = "command"; },
+      (r: typeof report) => { delete evidenceFor(r, "BILLING_NOTIFICATION_VERIFIED").merchant_instance_id; },
+      (r: typeof report) => { evidenceFor(r, "BILLING_NOTIFICATION_VERIFIED").merchant_instance_id = sandboxMerchantId; },
+      (r: typeof report) => { evidenceFor(r, "PRODUCTION_APPROVED").observed_at = "2020-01-01T00:00:00Z"; },
+      (r: typeof report) => {
+        const row = r.records.find(entry => entry.id === "PKG-11")!;
+        const receipt = acceptanceReceipt(row, r);
+        evidenceFor(r, row.id).observed_at = row.reviewed_at = "2020-01-01T00:00:00Z";
+        r.ledger = r.ledger.replace(receipt, acceptanceReceipt(row, r));
+      },
       (r: typeof report) => { Object.values(r.objects)[0].output_utf8 += " tampered"; },
       (r: typeof report) => { Object.values(r.objects)[0].executor_user_id = reviewerStaff.id; },
       (r: typeof report) => { r.records[0].attempts[0].result = "FAIL"; },
@@ -653,6 +696,7 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
     ]) {
       const invalid = structuredClone(report);
       mutate(invalid);
+      assert.notEqual(sha256(JSON.stringify(invalid)), signedResponse.report_sha256);
       setAcceptance({ report_sha256: storeReport(invalid) });
       const rejected = await ownerA.client.fetch(pricePath, request, "POST", 403);
       assert.equal(rejected.body.error.code, "PRODUCTION_APPROVAL_REQUIRED");
@@ -673,7 +717,7 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
     setAcceptance();
     const checkLedger = (input: string) => execFileSync(process.execPath,
       ["--import", "tsx", "scripts/verify-release-acceptance.mts", candidate],
-      { input, stdio: "pipe", env: { ...process.env } }).toString();
+      { input, cwd: checkout, stdio: "pipe", env: { ...process.env } }).toString();
     assert.match(checkLedger(report.ledger), /Signed ledger matches/);
     assert.throws(() => checkLedger(report.ledger.replace("| 已通过 |", "| 未通过 |")), /does not match/);
     const signature = process.env.TASK243_ACCEPTANCE_SIGNATURE;
@@ -721,6 +765,19 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
       await pool.query("UPDATE staff_profiles SET account_security_status = 'active' WHERE user_id = $1", [reviewerStaff.id]);
     }
     assert.equal((await estimate()).can_checkout_online, true);
+    writeFileSync(buildId, "b".repeat(40));
+    assert.equal((await estimate()).can_checkout_online, false);
+    await assert.rejects(transaction(db => requireProductionCommerce(db, releasePricingVersionId)),
+      (error: { code?: string }) => error.code === "PRODUCTION_APPROVAL_REQUIRED");
+    await ownerA.client.fetch(slaPath, request, "POST", 403);
+    writeFileSync(buildId, candidate);
+    await pool.query("UPDATE staff_work_shifts SET available_minutes = 481 WHERE id = (SELECT shift_id FROM task240_shift_verifications WHERE id = $1)", [verifiedShiftId]);
+    try {
+      assert.equal((await estimate()).can_checkout_online, false);
+    } finally {
+      await pool.query("UPDATE staff_work_shifts SET available_minutes = 480 WHERE id = (SELECT shift_id FROM task240_shift_verifications WHERE id = $1)", [verifiedShiftId]);
+    }
+    assert.equal((await estimate()).can_checkout_online, true);
     await pool.query("UPDATE warehouses SET allow_dispatch = false WHERE id = $1", [whId]);
     try {
       assert.equal((await estimate()).can_checkout_online, false);
@@ -731,6 +788,7 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
     process.env.QCW_RELEASE_GIT_SHA = "e".repeat(40);
     assert.equal((await estimate()).can_checkout_online, false);
   } finally {
+    process.chdir(checkout);
     if (priorBuild === undefined) delete runtime.QCW_BUILT_RELEASE_SHA;
     else runtime.QCW_BUILT_RELEASE_SHA = priorBuild;
     rmSync(directory, { recursive: true, force: true });
@@ -738,6 +796,50 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
       if (saved[index] === undefined) delete process.env[key];
       else process.env[key] = saved[index];
     }
+  }
+});
+
+test("T81-7: CI binds the exact Next build to a clean checkout, not an override, symlink or hidden edit", () => {
+  const repo = mkdtempSync(join(realpathSync(tmpdir()), "qcw-build-proof-"));
+  const script = join(process.cwd(), "scripts/release-candidate.mjs");
+  const env = { PATH: process.env.PATH, HOME: repo, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, env, stdio: "pipe" }).toString().trim();
+  const probe = (sha: string, build = true) => execFileSync(process.execPath,
+    [script, "--require-ci", ...(build ? ["--require-build"] : [])], {
+      cwd: repo, stdio: "pipe", env: { ...env, GITHUB_ACTIONS: "true", GITHUB_SHA: sha, QCW_RELEASE_GIT_SHA: sha },
+    }).toString();
+  try {
+    git("init", "-q");
+    writeFileSync(join(repo, ".gitignore"), ".next/\n");
+    writeFileSync(join(repo, "input.txt"), "isolated CI exercise");
+    git("add", "--", ".gitignore", "input.txt");
+    git("-c", "user.name=QCW isolated test", "-c", "user.email=isolated@example.invalid", "commit", "-qm", "fixture");
+    const sha = git("rev-parse", "HEAD");
+    assert.equal(probe(sha, false), sha);
+    assert.throws(() => probe("e".repeat(40), false), /clean and match/);
+    assert.throws(() => probe(sha), /build identity/);
+    const next = join(repo, ".next");
+    const file = join(next, "BUILD_ID");
+    mkdirSync(next);
+    writeFileSync(file, "e".repeat(40));
+    assert.throws(() => probe(sha), /build identity/);
+    writeFileSync(file, sha + "\n");
+    assert.throws(() => probe(sha), /build identity/);
+    unlinkSync(file);
+    writeFileSync(join(next, "other"), sha);
+    symlinkSync("other", file);
+    assert.throws(() => probe(sha), /build identity/);
+    unlinkSync(file);
+    writeFileSync(file, sha);
+    assert.equal(probe(sha), sha);
+    git("update-index", "--assume-unchanged", "input.txt");
+    writeFileSync(join(repo, "input.txt"), "edited after the freeze");
+    assert.equal(git("status", "--porcelain=v1"), "");
+    assert.throws(() => probe(sha), /clean and match/);
+    git("update-index", "--no-assume-unchanged", "input.txt");
+    assert.throws(() => probe(sha), /clean and match/);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
   }
 });
 

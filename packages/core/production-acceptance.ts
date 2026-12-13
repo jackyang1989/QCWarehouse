@@ -4,6 +4,7 @@ import { open, realpath } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import scope from "../../docs/contracts/release-scope.json";
+import { STAFF_ROLES } from "./authz-contract";
 
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const candidate = z.string().regex(/^[0-9a-f]{40}$/);
@@ -28,9 +29,11 @@ const acceptanceSchema = z.strictObject({
 
 const evidenceSchema = z.strictObject({
   candidate_git_sha: candidate,
+  runtime_build_id: candidate,
   executor_user_id: userId,
   covered_ids: z.array(z.string().min(1).max(128)).min(1).max(1024),
-  role: detail,
+  role: z.enum(STAFF_ROLES),
+  merchant_instance_id: userId.optional(),
   environment: detail,
   dataset: detail,
   operation: detail,
@@ -52,18 +55,27 @@ const recordSchema = z.strictObject({
   attempts: z.array(attemptSchema).min(1).max(100),
   reviewed_at: utc,
 });
-const packages = Array.from({ length: 12 }, (_, index) => "PKG-" + index);
+const packages = Object.keys(scope.packages);
 const ids = new Set([...Object.keys(scope.cases), ...Object.keys(scope.tasks), ...Object.keys(scope.gates), ...packages]);
 const whatsapp = "WHATSAPP_CHANNEL_LIVE_VERIFIED";
 // A command log cannot stand in for a live provider, a physical pilot or
 // actual browser work. These are minimum primary sources, not sign-offs.
-const requiredSources: Partial<Record<keyof typeof scope.gates, z.infer<typeof evidenceSchema>["source"]>> = {
+const requiredSources: Partial<Record<keyof typeof scope.gates | keyof typeof scope.cases,
+  z.infer<typeof evidenceSchema>["source"]>> = {
   CODE_VERIFIED: "command",
   BUSINESS_APPROVED: "db",
+  BILLING_NOTIFICATION_VERIFIED: "external",
+  "BILL-01": "external",
+  "NTF-01": "external",
   AI_TRANSLATION_LIVE_VERIFIED: "external",
+  AI24: "external",
   MEDIA_STORAGE_VERIFIED: "object",
   WHATSAPP_CHANNEL_LIVE_VERIFIED: "external",
   CAPTURE_REAL_DEVICE_PILOT_VERIFIED: "physical",
+  CAP14: "physical",
+  CAP15: "physical",
+  CAP17: "physical",
+  "LBL-01": "physical",
   WAREHOUSE_VERIFIED: "physical",
   ALL_PAGE_CONTRACTS_VERIFIED: "browser",
   STAFF_ACCOUNT_LIFECYCLE_VERIFIED: "browser",
@@ -105,20 +117,30 @@ export function acceptanceReceipt(row: RecordRow, report: Pick<Report, "objects"
 
 function validateLedger(report: Report, records: Map<string, RecordRow>) {
   const sections = report.ledger.split(/^## L04｜/m);
-  check(sections.length === 2 && !/^## L05/m.test(report.ledger));
+  check(sections.length === 2 && !/\n## (?!L04｜)/.test(report.ledger));
   const seen = new Set<string>();
+  const headers = new Set<string>();
   for (const [part, text] of sections.entries()) {
     for (const line of text.split("\n")) {
-      if (!line.startsWith("| ") || /^\| (?:---|任务 \/ 计划日|工作包|原始用例|AT\/T|正式门禁) \|/.test(line)) continue;
+      if (!line.trimStart().startsWith("|")) continue;
+      check(line.startsWith("| ") && line.endsWith(" |"));
+      if (/^\|(?: --- \|){3,6}$/.test(line)) continue;
       const cells = line.slice(1, -1).split("|").map(cell => cell.trim());
+      if ((part === 0 ? ["任务 / 计划日"] : ["工作包", "原始用例", "AT/T", "正式门禁"]).includes(cells[0])) {
+        check(!headers.has(cells[0]) && !line.includes("TASK243:"));
+        headers.add(cells[0]);
+        continue;
+      }
       const id = part === 0 ? cells[0].split(" ")[0] : cells[0];
       const record = records.get(id);
-      check(line.endsWith("|") && record && !seen.has(id));
+      check(record && !seen.has(id));
       const receipt = acceptanceReceipt(record, report);
       if (part === 0) {
         check(Object.hasOwn(scope.tasks, id) && cells.length === 6 && cells[3] &&
-          !/[/、，,;；]|^(?:待登记|原负责人待核|待领取|—|-)$/.test(cells[3]) &&
-          cells[4] === "已完成" && cells[5].endsWith(receipt));
+          sha256(JSON.stringify(cells.slice(0, 3))) === scope.task_bindings[id as keyof typeof scope.task_bindings] &&
+          !/[/、，,;；]|^(?:待登记|待核|待补|待验收|原负责人待核|待领取|—|-)$/.test(cells[3]) &&
+          cells[4] === "已完成" && cells[5].endsWith(receipt) &&
+          !cells[5].slice(0, -receipt.length).includes("TASK243:"));
       } else {
         check(!Object.hasOwn(scope.tasks, id) && cells.at(-1) === receipt);
         if (Object.hasOwn(scope.gates, id)) {
@@ -132,7 +154,7 @@ function validateLedger(report: Report, records: Map<string, RecordRow>) {
       seen.add(id);
     }
   }
-  check(seen.size === ids.size);
+  check(headers.size === 5 && seen.size === ids.size);
 }
 
 function verifyReport(report: Report) {
@@ -140,24 +162,31 @@ function verifyReport(report: Report) {
   check(records.size === ids.size && [...ids].every(id => records.has(id)));
   const at = (id: string) => Date.parse(records.get(id)!.reviewed_at);
   const used = new Map<string, Set<string>>();
-  const executors = new Set<string>();
+  const executors = new Map<string, { id: string; role: string }>();
   const evidence = (ref: string, id: string) => {
     const obj = report.objects[ref];
     check(obj);
     if (!used.has(ref)) {
-      check(obj.candidate_git_sha === report.candidate_git_sha &&
+      check(obj.candidate_git_sha === report.candidate_git_sha && obj.runtime_build_id === report.candidate_git_sha &&
         obj.executor_user_id !== report.reviewer_user_id && sha256(obj.output_utf8) === ref &&
         obj.output_utf8.trim().length >= 16 && !/^(?:https?:|file:|[0-9a-f]{64}$)/i.test(obj.output_utf8.trim()));
       used.set(ref, new Set());
-      executors.add(obj.executor_user_id);
+      executors.set(obj.executor_user_id + ":" + obj.role, { id: obj.executor_user_id, role: obj.role });
     }
     used.get(ref)!.add(id);
     return obj;
   };
   const final = (id: string) => records.get(id)!.attempts.at(-1)!;
+  const finalObject = (id: string) => evidence(final(id).evidence_sha256, id);
+  const observedAt = (id: string) => Date.parse(finalObject(id).observed_at);
+  // A later signature cannot retroactively legitimize an early release
+  // decision. All other reviews must exist before this final observation.
+  const releaseObservedAt = observedAt("PRODUCTION_APPROVED");
   for (const { id, assertion_sha256, attempts } of records.values()) {
     check(assertion_sha256 === scope.assertions[id as keyof typeof scope.assertions]);
-    check(at(id) <= at("PRODUCTION_APPROVED"));
+    if (id !== "PRODUCTION_APPROVED") check(at(id) <= releaseObservedAt);
+    const source = requiredSources[id as keyof typeof requiredSources];
+    if (source && final(id).result !== "PENDING_EXTERNAL_VALIDATION") check(finalObject(id).source === source);
     let previous = -Infinity;
     for (const [index, attempt] of attempts.entries()) {
       const observed = Date.parse(evidence(attempt.evidence_sha256, id).observed_at);
@@ -175,16 +204,16 @@ function verifyReport(report: Report) {
   for (const [id, deps] of Object.entries(scope.tasks)) {
     check(deps.every(dep => at(dep) <= at(id)));
   }
+  for (const [id, members] of Object.entries(scope.packages)) {
+    check(members.every(member => at(member) <= at(id) && observedAt(member) <= observedAt(id)));
+  }
   for (const [id, owners] of Object.entries(scope.cases)) {
     check(owners.every(owner => at(owner) <= at(id)));
   }
   for (const [id, gate] of Object.entries(scope.gates)) {
-    const source = requiredSources[id as keyof typeof scope.gates];
-    if (source && final(id).result !== "PENDING_EXTERNAL_VALIDATION") {
-      check(evidence(final(id).evidence_sha256, id).source === source);
-    }
-    check(gate.cases.every(test => at(test) <= at(id)));
-    check(gate.tasks.every(task => task === gate.owner || at(task) <= at(id)));
+    const available = (dep: string) => at(dep) <= at(id) && observedAt(dep) <= observedAt(id);
+    check(gate.cases.every(available));
+    check(gate.tasks.every(task => task === gate.owner || available(task)));
   }
   const shift = report.task240;
   const assessment = evidence(shift.assessment_evidence_sha256, "TASK-242");
@@ -199,9 +228,13 @@ function verifyReport(report: Report) {
       declared.every(id => actual.has(id)));
   }
   validateLedger(report, records);
-  const business = evidence(final("BUSINESS_APPROVED").evidence_sha256, "BUSINESS_APPROVED");
+  const business = finalObject("BUSINESS_APPROVED");
+  const merchantId = finalObject("BILLING_NOTIFICATION_VERIFIED").merchant_instance_id;
+  check(merchantId && business.role === "super_admin");
   return {
-    executors: [...executors],
+    executors: [...executors.values()],
+    merchantId,
+    assessmentObservedAt: assessment.observed_at,
     businessOwner: business.executor_user_id,
     businessObservedAt: business.observed_at,
     shiftId: shift.verification_id,
