@@ -799,7 +799,7 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
       {tab === "invocations" && (
         <Panel title={copy("Provider call audit", "调用审计流水（脱敏元数据，不存原文/密钥）")}>
           <Table
-            headers={["时间", "动作", "用途", "状态", "错误码", "费用状态", "估算(分)"]}
+            headers={[copy("Time","时间"), copy("Action","动作"), copy("Purpose","用途"), copy("Status","状态"), copy("Error","错误码"), copy("Cost status","费用状态"), copy("Receipt amount (minor units)","回执金额（最小币种单位）")]}
             empty={copy("No AI calls recorded.", "暂无 AI 调用记录")}
             rows={(((invocations.data as { invocations?: Row[] } | undefined)?.invocations) ?? []).map((r) => [
               stamp(String(r.created_at ?? "")),
@@ -808,7 +808,7 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
               <Tag key="st" tone={r.status === "succeeded" ? "green" : r.status === "timeout_unknown" ? "yellow" : "red"}>{String(r.status)}</Tag>,
               <code key="ec">{String(r.error_code ?? "-")}</code>,
               String(r.cost_status ?? ""),
-              r.cost_cents === null ? "待核(NULL)" : String(r.cost_cents),
+              r.cost_status === "reconciled" ? copy("See reconciled billing record", "见已核销账单") : r.cost_cents == null ? copy("Unverified", "待核") : String(r.cost_cents),
             ])}
           />
         </Panel>

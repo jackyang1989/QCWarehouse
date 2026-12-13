@@ -4,7 +4,7 @@ import Link from "next/link";
 import { AiReservationEvidenceActions } from "./ai-reservation-evidence-actions";
 import { useState } from "react";
 import { useLocale } from "./i18n-client";
-import { ErrorBlock, Form, request, RequestError, Tag, useLoad, type Row } from "./ui";
+import { ErrorBlock, Form, request, RequestError, stamp, Table, Tag, useLoad, type Row } from "./ui";
 
 export function AiReservationReview({ ledger, returnTo }: {
   ledger: ReturnType<typeof useLoad>;
@@ -61,7 +61,7 @@ export function AiReservationReview({ ledger, returnTo }: {
                 {row.billed_cents != null ? ` · ${row.billed_cents} ${row.currency ?? ""}` : ""}</dd>
             </>}
           </dl>
-                  {row.evidence_source === "manual_verified" && <p className="small">{copy("Verified independently by staff, not automatically by the provider.", "此凭证由员工独立人工复核，不是供应商自动验真。")}</p>}
+          {row.evidence_source === "manual_verified" && <p className="small">{copy("Verified independently by staff, not automatically by the provider.", "此凭证由员工独立人工复核，不是供应商自动验真。")}</p>}
           <AiReservationEvidenceActions key={String(row.pending_submission?.submission_id ?? row.reservation_id)} row={row} copy={copy} refreshing={ledger.refreshing} reload={ledger.reload} notice={setBillingNotice} />
           {ready && (noCharge || charged) && <Form
             key={String(row.evidence_id)} idempotent disabled={ledger.refreshing}
@@ -93,5 +93,29 @@ export function AiReservationReview({ ledger, returnTo }: {
       })}
     </section>
   )}
+    {!ledger.error && !ledger.data?.finance_reauth_required &&
+      Array.isArray(ledger.data?.adjustments) && (
+      <section aria-label={copy("Reconciled reservation history", "费用预占核销历史")}>
+        <h3>{copy("Reconciled reservation history", "费用预占核销历史")}</h3>
+        <Table
+          headers={[
+            copy("Reservation", "预占编号"), copy("Statement and line", "账单及明细行"),
+            copy("Actual provider amount (minor units)", "供应商实账（最小币种单位）"),
+            copy("Outcome", "核销结果"), copy("Period / recorded time", "账期 / 入账时间"),
+          ]}
+          empty={copy("No reconciled reservation records.", "暂无已经核销的预占。")}
+          rows={ledger.data.adjustments.filter((entry: Row) => typeof entry.reservation_id === "string" && entry.reservation_id)
+            .map((entry: Row) => [
+              <code key="reservation">{entry.reservation_id}</code>,
+              <code key="invoice">{entry.provider_invoice_ref ?? "—"} / {entry.provider_line_ref ?? "—"}</code>,
+              entry.billed_cents == null ? "—" : String(entry.billed_cents) + " " + String(entry.currency ?? ""),
+              entry.outcome === "confirmed_no_charge" ? copy("Released; no charge verified", "已释放；经查未收费")
+                : entry.outcome === "charged" ? copy("Charged; reconciled", "已收费；已核销")
+                : copy("Reconciled", "已核销"),
+              String(entry.billing_period ?? "—") + " / " + (entry.created_at ? stamp(entry.created_at) : "—"),
+            ])}
+        />
+      </section>
+    )}
   </>;
 }
