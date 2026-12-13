@@ -1,4 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
+import { z } from "zod";
+import { unseal } from "./crypto";
 import type { DB } from "../db";
 import { guard, hash, Problem, revision as assertRevision, uuid, type Actor } from "./common";
 import { staffAccess } from "./staff-access";
@@ -541,22 +543,45 @@ export async function authorizeOwnerBootstrap(
   return { permitted: true };
 }
 
-/**
- * Protect against removing/disabling the last active Owner (super_admin).
- */
+// Both installation and invitation enrollment seal a 20-byte TOTP key as hex.
+// An old session, pending MFA challenge or role assignment is not login proof.
+const ownerLoginEmail = z.email().max(254);
+function hasOwnerAuthenticator({ login_email, mfa_secret_enc }: { login_email: string; mfa_secret_enc: string }) {
+  if (!ownerLoginEmail.safeParse(login_email).success) return false;
+  try {
+    const sealed = Buffer.from(mfa_secret_enc, "base64url");
+    return sealed.toString("base64url") === mfa_secret_enc && /^[0-9a-f]{40}$/i.test(unseal(sealed));
+  } catch (error) {
+    if (error instanceof Problem && error.code === "AUTH_UNAVAILABLE") throw error;
+    // Corrupt enrollment cannot stand in for the last Owner, even when the profile says active.
+    return false;
+  }
+}
+
 export async function assertLastOwnerPreserved(db: Pick<DB, "query">, excludingUserId: string) {
   await db.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [OWNER_LIFECYCLE_LOCK_KEY]);
-  const { rows } = await db.query<{ count: number }>(
-    `select count(*)::int as count
+  // Read after acquiring the lifecycle lock so a competing removal is visible.
+  // Legacy staff may predate profiles; leave alone is not an account suspension (86.4).
+  const { rows } = await db.query<{ login_email: string; mfa_secret_enc: string }>(
+    `select e.normalized_email::text as login_email, u.mfa_secret_enc
      from staff_roles sr
      join users u on u.id = sr.user_id
-     where sr.role = 'super_admin' and u.status = 'active' and u.id <> $1`,
+     join user_emails e on e.user_id = u.id and e.login_enabled and e.verified_at is not null
+     left join staff_profiles sp on sp.user_id = u.id
+     where sr.role = 'super_admin' and u.status = 'active' and u.id <> $1
+       and u.password_hash ~ '^[A-Za-z0-9_-]{43}:[0-9A-Fa-f]{128}$'
+       and u.mfa_secret_enc is not null
+       and ((sp.employment_status in ('active', 'on_leave') and sp.account_security_status = 'active'
+             and sp.mfa_enrolled_at is not null)
+         or (sp.user_id is null and not exists (
+           select 1 from account_security_events ev where ev.user_id = u.id and ev.kind = 'staff_offboarded'
+         )))`,
     [excludingUserId],
   );
   guard(
-    (rows[0]?.count ?? 0) > 0,
+    rows.some(hasOwnerAuthenticator),
     "LAST_OWNER_PROTECTED",
-    "Cannot remove or disable the last remaining active super_admin (Owner) account.",
+    "Cannot remove or disable the last remaining active Owner with password and MFA sign-in.",
     409,
   );
 }
