@@ -327,6 +327,7 @@ import {
   updateBackupPolicy,
 } from "./backup-recovery-center";
 import {
+  assertReceivingReadbackAccess,
   batchIdentifyPackageItems,
   batchIdentifySchema,
   closeReceivingSession,
@@ -4939,10 +4940,38 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   const recvExcResolveRoute=path.match(/^\/staff\/receiving\/exceptions\/([a-f0-9-]{36})\/resolve$/i);
   if(method==="POST" && recvExcResolveRoute) {
-    return extraWrite(req,path,actor,resolveReceivingExceptionSchema,(db,a,b)=>resolveReceivingException(db,a,idSchema.parse(recvExcResolveRoute[1]),b));
+    const exceptionId=idSchema.parse(recvExcResolveRoute[1]);
+    return scopedReceivingReceiptWrite(req,path,actor,resolveReceivingExceptionSchema,
+      ["receiver","warehouse_admin","support","super_admin"],
+      async db=>{
+        const relation=await one<{package_id:string}>(db,
+          "SELECT package_id FROM receiving_exceptions WHERE id=$1",[exceptionId]);
+        const parcel=await one<{warehouse_id:string|null;location_id:string|null}>(db,
+          "SELECT warehouse_id,location_id FROM packages WHERE id=$1 FOR SHARE",[relation.package_id]);
+        const exception=await one<{warehouse_id:string|null}>(db,
+          "SELECT warehouse_id FROM receiving_exceptions WHERE id=$1 AND package_id=$2 FOR SHARE",
+          [exceptionId,relation.package_id]);
+        return async current=>{
+          const {warehouseId}=await assertIntakeParcelAccess(db,current,parcel);
+          guard(!exception.warehouse_id||exception.warehouse_id===warehouseId,
+            "NOT_FOUND","Receiving exception not found.",404);
+        };
+      },
+      (db,a,b)=>resolveReceivingException(db,a,exceptionId,b));
   }
   if(method==="POST" && path==="/staff/receiving/readback") {
-    return extraWrite(req,path,actor,verifyReceivingReadbackSchema,(db,a,b)=>verifyReceivingReadback(db,a,b));
+    return scopedReceivingReceiptWrite(req,path,actor,verifyReceivingReadbackSchema,
+      ["receiver","warehouse_admin","inspector","super_admin"],
+      async (db,body)=>{
+        const parcel=body.package_id ? await one<{warehouse_id:string|null;location_id:string|null}>(db,
+          "SELECT warehouse_id,location_id FROM packages WHERE id=$1 FOR SHARE",[body.package_id]) : null;
+        // Print jobs retain the warehouse assigned at creation. Do not take
+        // a second row lock in the parcel-to-print ordering on a receipt read.
+        const job=body.print_job_id ? await one<{warehouse_id:string|null}>(db,
+          "SELECT warehouse_id FROM label_print_jobs WHERE id=$1",[body.print_job_id]) : null;
+        return current=>assertReceivingReadbackAccess(db,current,parcel,job);
+      },
+      verifyReceivingReadback);
   }
 
   // Wave 43 Physical Sampling Plans & Batch Task Compilation Routes (TASK-210)
@@ -6591,7 +6620,7 @@ async function staffControlWrite<S extends z.ZodType>(req:Request,path:string,ac
 }
 // Resolve the original session after the key and parcel waits. Do not take
 // a staff-execution lock here: that would invert the staff control order.
-async function currentParcelReceiver(db:DB,actorId:string,sessionHash:string) {
+async function currentParcelStaff(db:DB,actorId:string,sessionHash:string,roles:readonly string[]) {
   const {rows:[current]}=await db.query<Actor & {available:boolean}>(`
     select u.id,s.kind,null as org,array(select role from staff_roles where user_id=u.id) roles,
       (p.user_id is null or (p.employment_status='active' and p.account_security_status='active')) available
@@ -6601,7 +6630,7 @@ async function currentParcelReceiver(db:DB,actorId:string,sessionHash:string) {
       and s.revoked_at is null and s.expires_at>clock_timestamp()`,[sessionHash,actorId]);
   guard(current,"SIGN_IN_REQUIRED","Sign in to continue.",401);
   guard(current.available,"FORBIDDEN","The staff profile is no longer active.",403);
-  role(current,"receiver","warehouse_admin");
+  role(current,...roles);
   return current;
 }
 // A receipt proves a past write, not current access to the parcel. Inspect
@@ -6610,18 +6639,39 @@ async function currentParcelReceiver(db:DB,actorId:string,sessionHash:string) {
 async function parcelReceiptOnce<T>(
   db:DB,req:Request,a:Actor,id:string,scope:string,key:string,data:unknown,run:()=>Promise<T>,
 ) {
+  return scopedReceivingReceiptOnce(db,req,a,scope,key,data,["receiver","warehouse_admin"],async ()=>{
+    const parcel=await one<{warehouse_id:string|null;location_id:string|null}>(db,
+      "select warehouse_id,location_id from packages where id=$1 for share",[id]);
+    return async current=>{await assertIntakeParcelAccess(db,current,parcel);};
+  },run);
+}
+type ReceiptScopeLookup = () => Promise<(current:Actor)=>Promise<void>>;
+async function scopedReceivingReceiptOnce<T>(
+  db:DB,req:Request,a:Actor,scope:string,key:string,data:unknown,roles:readonly string[],
+  loadScope:ReceiptScopeLookup,run:()=>Promise<T>,
+) {
   await lock(db,scope+":"+key);
   const {rows:[prior]}=await db.query<{request_hash:string}>(
     "select request_hash from idempotency_keys where scope=$1 and key=$2 for share",[scope,key]);
   if(prior) {
     guard(prior.request_hash===hash(JSON.stringify(data)),"IDEMPOTENCY_CONFLICT","This key was used for a different request.");
-    role(a,"receiver","warehouse_admin");
-    const parcel=await one<{warehouse_id:string|null;location_id:string|null}>(db,
-      "select warehouse_id,location_id from packages where id=$1 for share",[id]);
-    const current=await currentParcelReceiver(db,a.id,hash(getCookie(req,"session")));
-    await assertIntakeParcelAccess(db,current,parcel);
+    role(a,...roles);
+    const recheck=await loadScope();
+    const current=await currentParcelStaff(db,a.id,hash(getCookie(req,"session")),roles);
+    await recheck(current);
   }
   return idempotent(db,scope,key,data,run);
+}
+async function scopedReceivingReceiptWrite<S extends z.ZodType>(
+  req:Request,path:string,actor:Actor|null,schema:S,roles:readonly string[],
+  loadScope:(db:DB,input:z.output<S>)=>ReturnType<ReceiptScopeLookup>,
+  run:(db:DB,actor:Actor,data:z.output<S>)=>Promise<unknown>,status=200,
+) {
+  csrf(req);
+  const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key"));
+  const body=schema.parse(await input(req));
+  return json(await transaction(db=>scopedReceivingReceiptOnce(db,req,a,a.id+":"+path,key,body,roles,
+    ()=>loadScope(db,body),()=>run(db,a,body))),status);
 }
 async function parcelReceiptWrite<S extends z.ZodType>(
   req:Request,path:string,actor:Actor|null,packageId:string,schema:S,

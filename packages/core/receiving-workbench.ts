@@ -2453,6 +2453,21 @@ export async function resolveReceivingException(
   return updated;
 }
 
+// Reuse the same warehouse boundary for a new scan and its saved receipt.
+export async function assertReceivingReadbackAccess(
+  db:DB,actor:Actor,parcel:{warehouse_id:string|null;location_id:string|null}|null,
+  job:{warehouse_id:string|null}|null,
+) {
+  if(parcel)await assertIntakeParcelAccess(db,actor,parcel);
+  if(job) {
+    if(!parcel && !job.warehouse_id) {
+      guard(await resolveScopedWarehouses(db,actor)===null,"WAREHOUSE_SCOPE_DENIED",
+        "Verify the package in its authorized warehouse before scanning its labels.",403);
+    }
+    await assertWarehouseAccess(db,actor,job.warehouse_id);
+  }
+}
+
 export async function verifyReceivingReadback(db: DB, actor: Actor, rawInput: unknown) {
   role(actor, "receiver", "warehouse_admin", "inspector", "super_admin");
   const input = verifyReceivingReadbackSchema.parse(rawInput);
@@ -2475,6 +2490,14 @@ export async function verifyReceivingReadback(db: DB, actor: Actor, rawInput: un
       422,
     );
   }
+
+  const parcel=input.package_id ? await one<{id:string;code:string;warehouse_id:string|null;location_id:string|null}>(db,
+    "SELECT id,code,warehouse_id,location_id FROM packages WHERE id=$1",[input.package_id]) : null;
+  // The print job warehouse is fixed at creation. Leave the domain's
+  // job/item write lock ordering untouched by the authorization read.
+  const job=input.print_job_id ? await one<{warehouse_id:string|null}>(db,
+    "SELECT warehouse_id FROM label_print_jobs WHERE id=$1",[input.print_job_id]) : null;
+  await assertReceivingReadbackAccess(db,actor,parcel,job);
 
   if (input.print_job_id) {
     let result: Record<string, any>;
@@ -2518,12 +2541,8 @@ export async function verifyReceivingReadback(db: DB, actor: Actor, rawInput: un
   }
 
   // Direct package-scoped sticker readback verification
-  const pkg = await one<{ id: string; code: string; warehouse_id: string | null }>(
-    db,
-    "SELECT id, code, warehouse_id FROM packages WHERE id = $1",
-    [input.package_id!],
-  );
-  await assertWarehouseAccess(db, actor, pkg.warehouse_id);
+  guard(parcel,"NOT_FOUND","Receiving package not found.",404);
+  const pkg=parcel;
 
   const pkgItems = (
     await db.query<{ id: string; code: string; identity_state: string; custody_state: string }>(

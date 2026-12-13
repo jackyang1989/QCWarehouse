@@ -1777,7 +1777,7 @@ test("T42-9: a verified late comparison parcel returns to counting, never to the
 });
 
 test("T42-10: WH-02 ties mislabel reports to the exact physical sticker and requires a new verified QR before closure", async () => {
-  const operator = whAdminA;
+  const {client:operator,userId:operatorId} = await createStaffAccount("warehouse_admin","w42-label-receipt",[whAId]);
   const order = await createPaidOrderForCustomer(custAOrgId, custAUserId, 3);
   const pkg = await lateTestParcel({orderId: order.orderId, operator});
   const other = await lateTestParcel({operator});
@@ -1855,14 +1855,80 @@ test("T42-10: WH-02 ties mislabel reports to the exact physical sticker and requ
   await operator.fetch(readback, {...newScan,scanned_codes:[sticker.label_serial]}, "POST", 409);
   await operator.fetch(readback, {package_id:pkg.id,scanned_codes:[unit.code]}, "POST", 409);
   assert.deepEqual((await units())[0], reset);
-  await operator.fetch(readback, {...newScan,scanned_codes:[fresh.rendered_fields.qr_payload]});
-  assert.equal((await operator.fetch(close, review)).body.status, "resolved");
+  const verifiedScan={...newScan,scanned_codes:[fresh.rendered_fields.qr_payload]};
+  const readbackKey=randomUUID(), resolutionKey=randomUUID();
+  const verified=(await operator.fetch(readback,verifiedScan,"POST",200,readbackKey)).body;
+  const resolution=(await operator.fetch(close,review,"POST",200,resolutionKey)).body;
+  assert.equal(resolution.status,"resolved");
   const {rows:[final]} = await pool.query(`SELECT w.label_readback_job_id, k.state,
       a.after->>'verified_print_job_id' AS verified_job
     FROM receiving_exceptions re JOIN warehouse_items w ON w.id=re.item_id JOIN tickets k ON k.id=re.ticket_id
     JOIN audit_events a ON a.entity_id=re.id AND a.action='resolve_receiving_exception' WHERE re.id=$1`, [opened.id]);
   assert.deepEqual(final, {label_readback_job_id: replacement.job.id, state:"resolved", verified_job: replacement.job.id});
   assert.deepEqual((await units())[1], untouched);
+  const jobScan={print_job_id:job.job.id,scanned_codes:[peer.code]};
+  const parcelScan={package_id:pkg.id,scanned_codes:[peer.code]};
+  const jobKey=randomUUID(),parcelKey=randomUUID();
+  const jobReceipt=(await operator.fetch(readback,jobScan,"POST",200,jobKey)).body;
+  const parcelReceipt=(await operator.fetch(readback,parcelScan,"POST",200,parcelKey)).body;
+  const receipts=[
+    [readback,verifiedScan,readbackKey,verified],
+    [readback,jobScan,jobKey,jobReceipt],
+    [readback,parcelScan,parcelKey,parcelReceipt],
+    [close,review,resolutionKey,resolution],
+  ] as const;
+  const history=()=>pool.query(`SELECT
+    (SELECT count(*)::int FROM label_print_events WHERE job_id=ANY($1::uuid[])) label_events,
+    (SELECT count(*)::int FROM receiving_scan_events WHERE package_id=$2 OR detail->>'print_job_id'=ANY($1::uuid[]::text[])) scan_events,
+    (SELECT count(*)::int FROM audit_events WHERE entity_id=$3 AND action='resolve_receiving_exception') resolutions,
+    (SELECT count(*)::int FROM idempotency_keys WHERE key=ANY($4::text[])) stored_receipts`,
+    [[replacement.job.id,job.job.id],pkg.id,opened.id,[readbackKey,jobKey,parcelKey,resolutionKey]]).then(({rows})=>rows[0]);
+  const historyBefore=await history();
+  assert.equal(historyBefore.stored_receipts,4);
+  assert.equal(historyBefore.resolutions,1);
+  for (const [path,body,receiptKey,original] of receipts) {
+    assert.deepEqual((await operator.fetch(path,body,"POST",200,receiptKey)).body,original);
+  }
+  const reassign=(warehouseId:string)=>pool.query("UPDATE staff_profiles SET allowed_warehouse_ids=ARRAY[$2::text] WHERE user_id=$1",[operatorId,warehouseId]);
+  assert.equal((await reassign(whBId)).rowCount,1);
+  try {
+    for (const [path,body,receiptKey] of receipts) {
+      const denied=await operator.fetch(path,body,"POST",403,receiptKey);
+      assert.deepEqual(Object.keys(denied.body),["error"]);
+      assert.equal(denied.body.error.code,"WAREHOUSE_SCOPE_DENIED");
+    }
+  } finally {
+    assert.equal((await reassign(whAId)).rowCount,1);
+  }
+  for (const [path,body,receiptKey,original] of receipts) {
+    assert.deepEqual((await operator.fetch(path,body,"POST",200,receiptKey)).body,original);
+  }
+  // Null historical attribution does not grant a scoped employee either
+  // a fresh verification or a stored receipt. A parcel-backed job still
+  // has a valid scope; job-only callers do not have that evidence.
+  const setJobWarehouse=(warehouseId:string|null)=>pool.query(
+    "UPDATE label_print_jobs SET warehouse_id=$2 WHERE id=$1",[job.job.id,warehouseId]);
+  assert.equal((await setJobWarehouse(null)).rowCount,1);
+  try {
+    for (const requestKey of [jobKey,randomUUID()]) {
+      const denied=await operator.fetch(readback,jobScan,"POST",403,requestKey);
+      assert.equal(denied.body.error.code,"WAREHOUSE_SCOPE_DENIED");
+    }
+  } finally {
+    assert.equal((await setJobWarehouse(whAId)).rowCount,1);
+  }
+  const {rows:[priorParcel]}=await pool.query("SELECT warehouse_id,location_id FROM packages WHERE id=$1",[pkg.id]);
+  await pool.query("UPDATE packages SET warehouse_id=NULL,location_id=NULL WHERE id=$1",[pkg.id]);
+  try {
+    for (const requestKey of [parcelKey,randomUUID()]) {
+      const denied=await operator.fetch(readback,parcelScan,"POST",403,requestKey);
+      assert.equal(denied.body.error.code,"WAREHOUSE_SCOPE_DENIED");
+    }
+  } finally {
+    await pool.query("UPDATE packages SET warehouse_id=$2,location_id=$3 WHERE id=$1",
+      [pkg.id,priorParcel.warehouse_id,priorParcel.location_id]);
+  }
+  assert.deepEqual(await history(),historyBefore);
   // A mobile caller without a print row may report the one current live sticker.
   const {body: mobile} = await operator.fetch(casePath, {
     exception_type:"mislabelled_item", scope_level:"item_level", item_id:peer.id, note:"Incorrect label at second station.",
