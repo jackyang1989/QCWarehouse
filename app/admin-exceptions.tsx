@@ -269,6 +269,7 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
         </Panel>
       )}
 
+      {canProfit && <div id="ai-profit-costs" />}
       {canProfit && (
         <Panel title="财务期间（UTC）">
           <Form label="应用期间" run={async (fields) => {
@@ -312,7 +313,7 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
                 </small>
               </div>
               {aiExpenses && typeof aiExpenses.unknown_reservation_count === "number" && (
-                <div className="metric" id="ai-profit-costs">
+                <div className="metric">
                   <span>{copy("Reconciled category translation expenses", "已核销的类目翻译费用")}</span>
                   <strong>{Object.keys(aiExpenses.reconciled_by_currency ?? {}).length
                     ? Object.entries(aiExpenses.reconciled_by_currency).map(([currency, amount]) =>
