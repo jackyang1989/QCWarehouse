@@ -224,7 +224,8 @@ function EmployeeDetail({hub, id, roleNames}: {hub: StaffHub; id: string; roleNa
   const deviceHolds: Row[] = data.custody_holds?.active_devices ?? [];
   const uploadHolds: Row[] = data.custody_holds?.open_uploads ?? [];
   const held = deviceHolds.length > 0 || uploadHolds.length > 0;
-  const departureBlocked = awaiting || unlinked.length > 0 || (held && work.length === 0);
+  const qaHandoverPending=work.some(w=>w.qa_return_handover_required===true);
+  const departureBlocked = awaiting || unlinked.length > 0 || qaHandoverPending || (held && work.length === 0);
   const uploadLabels: Record<string,string> = {
     pending_upload:l("待补传","Pending upload"),
     pending_verification:l("待核验","Pending verification"),
@@ -341,7 +342,11 @@ function EmployeeDetail({hub, id, roleNames}: {hub: StaffHub; id: string; roleNa
               warehouse_id:t.warehouse_id,task_domain:"inspection",source_entity_id:t.id,inspection_task_id:t.id,
               required_role:"inspector",priority:t.priority,...(t.required_skill_code ? {required_skill_code:t.required_skill_code} : {}),
             },key);
-            setMessage(l("已登记，仍由原质检员负责。请先发起离职交接并选择接手人，再由接手人在班次交接页核验接班。","Dispatch registered. The original inspector is still responsible. Start departure handover and choose a delegate, then have the delegate verify and accept the task in Shift Handover."));
+            setMessage(archived || t.qa_return_handover_required===true
+              ? l("已登记，保留原质检员记录。请主管在班次交接发起复核退回重派，由指定接手人核验并扫码接班。",
+                "Dispatch registered with the original inspector recorded. A supervisor must start QA-return reassignment in Shift Handover, then the designated delegate verifies and scans to accept.")
+              : l("已登记，仍由原质检员负责。请先发起离职交接并选择接手人，再由接手人在班次交接页核验接班。",
+                "Dispatch registered. The original inspector is still responsible. Start departure handover and choose a delegate, then have the delegate verify and accept the task in Shift Handover."));
             reload();
           }}>
           <p>{l("登记不更换质检员，也不会归档员工。","Registration does not reassign the inspector or archive the employee.")}</p>
@@ -352,7 +357,9 @@ function EmployeeDetail({hub, id, roleNames}: {hub: StaffHub; id: string; roleNa
       <Link href="/wh/shift-handover">{l("核对班次交接","Review Shift Handover")}</Link>
     </Panel>}
     {work.length > 0 && <Panel title={l("未完成的调度任务","Open dispatch tasks")} badge={<Link href="/wh/shift-handover">{l("班次交接","Shift Handover")}</Link>}>
-      {awaiting && <p className="notice">{l("尚有交接未确认或撤销后无人接班，不能归档。请在班次交接页核对，未指派任务由主管重新分派后刷新。","Departure blocked by an outstanding handover or unassigned task. Review Shift Handover, have a supervisor reassign unclaimed work, then refresh.")}</p>}
+      {qaHandoverPending && <p className="notice">{l("复核退回任务须由主管在班次交接重派，由指定人扫码接班；普通离职交接不能代替。",
+        "A supervisor must reassign the returned task in Shift Handover and the designated inspector must scan to accept. A regular departure handover cannot replace this.")}</p>}
+      {awaiting && !qaHandoverPending && <p className="notice">{l("尚有交接未确认或撤销后无人接班，不能归档。请在班次交接页核对，未指派任务由主管重新分派后刷新。","Departure blocked by an outstanding handover or unassigned task. Review Shift Handover, have a supervisor reassign unclaimed work, then refresh.")}</p>}
       {work.map(w => <p key={w.id}>{taskLabel(w)} · {status(w.dispatch_status==="queued"?"queued_task":w.dispatch_status,l)} · {stamp(w.sla_due_at)}
         {w.handover_id && (w.incoming ? l(" · 待该员工接班"," · Awaiting this employee") : " → "+w.delegate_name)}</p>)}
     </Panel>}

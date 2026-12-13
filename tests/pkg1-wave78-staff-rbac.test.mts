@@ -1007,12 +1007,17 @@ test("T78-5: real direct inspection start blocks departure until dispatch regist
   assert.deepEqual(unlinked.map((r:{id:string})=>r.id),[history]);
   const old=unlinked[0];
   assert.equal(old.warehouse_id,site);
+  assert.equal(old.qa_return_handover_required,true);
   const registration={warehouse_id:old.warehouse_id,task_domain:"inspection",source_entity_id:old.id,
     inspection_task_id:old.id,required_role:"inspector",priority:old.priority,required_skill_code:old.required_skill_code};
   await admin.fetch("/staff/dispatch/work-items",{...registration,required_role:"receiver"},"POST",409);
   const recovered=(await admin.fetch("/staff/dispatch/work-items",registration,"POST",201)).work_item;
   assert.equal(recovered.current_assignee_id,id);
   assert.equal(recovered.dispatch_status,"paused");
+  const archivedWork=(await admin.fetch(path)).open_work.find((w:{id:string})=>w.id===recovered.id);
+  assert.equal(archivedWork.qa_return_handover_required,true);
+  const shiftDetail=(await admin.fetch(`/staff/dispatch/shift-handover?warehouse_id=${site}&work_item_id=${recovered.id}`)).detail;
+  assert.equal(shiftDetail.qa_return_handover_required,true);
   const work="/staff/dispatch/work-items/"+recovered.id;
   for (const [suffix,body] of [["/assign",{assignee_id:successor}],["/resume",{}],["/leases",{}]] as const) {
     assert.equal((await admin.fetch(work+suffix,body,"POST",409)).error.code,"QA_RETURN_HANDOVER_REQUIRED");

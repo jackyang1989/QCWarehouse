@@ -10,6 +10,7 @@ import { batchAssignStaffTickets } from "./support-center";
 import { inspectionWarehouseJoin } from "./inspection-queue";
 import { initiateTaskHandover } from "./scheduling-dispatch";
 import { getStaffCustodyHolds } from "./staff-custody-holds";
+import { qaReturnHold } from "./qa-return-status";
 import { staffInvitationToken } from "./staff-invitation-link";
 import { emitActiveSuperAdminEvent, emitCommunicationEvent } from "./communications";
 
@@ -848,17 +849,20 @@ export async function getStaffDetail(db: Pick<DB, "query">, actor: Actor, userId
     `select d.id, d.task_domain, d.source_entity_id, d.dispatch_status, d.required_role, d.warehouse_id, d.execution_generation,
             d.required_skill_code, d.sla_due_at, w.name_zh, w.name_en, w.warehouse_code,
             th.id as handover_id, th.to_user_id=$1 as incoming, u.display_name as delegate_name,
-            d.current_assignee_id is null as unassigned
+            d.current_assignee_id is null as unassigned, d.pause_reason=$2 as qa_return_hold
        from dispatch_work_items d join warehouses w on w.id=d.warehouse_id
        left join task_handovers th on th.work_item_id=d.id and th.status='pending_acceptance'
        left join users u on u.id=th.to_user_id
-      where ${liveWorkWhere} order by d.sla_due_at nulls last,d.id`, [userId])).rows;
+      where ${liveWorkWhere} order by d.sla_due_at nulls last,d.id`, [userId,qaReturnHold])).rows
+      .map(({qa_return_hold,...work})=>({...work,...(qa_return_hold ? {qa_return_handover_required:true} : {})}));
   const unlinked_inspections = (await db.query(
     `select t.id,t.state,t.priority,t.required_skill_code,w.id as warehouse_id,w.name_zh,w.name_en,w.warehouse_code,
-            w.id is not null and not exists(select 1 from dispatch_work_items occupied where occupied.inspection_task_id=t.id) as can_register
+            w.id is not null and not exists(select 1 from dispatch_work_items occupied where occupied.inspection_task_id=t.id) as can_register,
+            t.pause_reason=$2 as qa_return_hold
        from inspection_tasks t ${inspectionWarehouseJoin()}
        left join warehouses w on w.id=task_scope.warehouse_id and not task_scope.conflicting
-      where ${unlinkedInspectionsWhere} order by t.id`,[userId])).rows;
+      where ${unlinkedInspectionsWhere} order by t.id`,[userId,qaReturnHold])).rows
+      .map(({qa_return_hold,...task})=>({...task,...(qa_return_hold ? {qa_return_handover_required:true} : {})}));
   // No subject, conversation, order, contact or customer identity on HR surfaces.
   const open_tickets = (await db.query(
     `select k.id,k.public_no,k.state,k.revision,k.next_action_at,k.warehouse_id,w.name_zh,w.name_en,w.warehouse_code
