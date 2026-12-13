@@ -6,6 +6,10 @@ import { execFileSync } from "node:child_process";
 const config:NextConfig={
   devIndicators:false,
   // The report API reads these subset sources via fs, not module imports.
+  // The catch-all API serves the OpenAPI contract and governed JSON data.
+  // Project instructions, audits and policy source Markdown are not runtime
+  // files (published policy versions are read from application data).
+  outputFileTracingExcludes:{"/api/v1/**":["./docs/**/*.md"]},
   outputFileTracingIncludes: {
     "/api/v1/**": [
       "./node_modules/@reogrid/font-sc/NotoSansSC-Regular.ttf",
