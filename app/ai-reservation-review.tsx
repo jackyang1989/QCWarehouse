@@ -56,6 +56,8 @@ export function AiReservationReview({ ledger, returnTo }: {
             {row.evidence_id && <>
               <dt>{copy("Verified statement and line", "已核实账单和明细编号")}</dt>
               <dd><code>{String(row.provider_invoice_ref ?? "—")} / {String(row.provider_line_ref ?? "—")}</code></dd>
+              <dt>{copy("Statement billing period", "供应商账单账期")}</dt>
+              <dd>{String(row.billing_period ?? "—")}</dd>
               <dt>{copy("Statement outcome / amount", "账单结果 / 金额")}</dt>
               <dd>{noCharge ? copy("Provider confirmed no charge", "供应商已确认未收费")
                 : charged ? copy("Charge recorded", "账单已记录收费") : copy("Not verified", "未核实")}
