@@ -54,6 +54,52 @@ export function inspectionDeadlineSql(legacyFallback:string) {
 export const queueDeadlineSql=inspectionDeadlineSql("coalesce(t.batch_sla_due_at,ctb.batch_sla_due_at,dwi.sla_due_at,o.sla_due_at)");
 export const queuePrioritySql="coalesce(dwi.priority,t.priority)";
 export const queueOrderSql=`${queueDeadlineSql} asc nulls last,${queuePrioritySql} asc,o.samples_ready_at asc nulls last,o.created_at asc,t.id asc`;
+// Keep the order hold visible to fulfillment, reporting and finance. An
+// inspection can ignore this particular hold only when it has independently
+// compiled, live physical scope disjoint from the audited wrong-item case.
+export const inspectionOrderBlocksSql=`select ob.reason,ob.object_key,ob.opened_at
+  from order_blocks ob where ob.order_id=o.id and ob.resolved_at is null
+  and (ob.reason<>'report_correction_freeze' or t.reinspection_case_id is null
+    or ob.object_key is distinct from t.reinspection_case_id::text)
+  and not (ob.reason='identity_mismatch' and exists (
+    select 1 from identification_batches wrong
+    join order_lines wrong_line on wrong_line.id=wrong.order_line_id
+      and wrong_line.order_id=o.id and wrong_line.org_id=o.org_id
+    join audit_events fact on fact.entity_type='packages' and fact.entity_id=wrong.package_id
+      and fact.action='identify_wrong_item_exception' and fact.after->>'batch_id'=wrong.id::text
+      and fact.after->>'order_id'=o.id::text and fact.after->>'order_line_id'=wrong.order_line_id::text
+      and fact.after->'item_ids'=to_jsonb(wrong.item_ids)
+    join receiving_exceptions re on re.id::text=fact.after->>'exception_id'
+      and re.order_id=o.id and re.org_id=o.org_id and re.package_id=wrong.package_id
+      and re.exception_type='wrong_item' and re.status in ('open','waiting_customer','quarantined')
+      and re.service_group_id is not distinct from wrong.service_group_id
+    join compiled_task_batches batch on batch.id=t.compiled_batch_id and batch.order_id=o.id
+      and batch.org_id=o.org_id and batch.order_line_id=t.order_line_id
+      and batch.plan_version_id=t.sampling_plan_version_id
+      and batch.service_type='inspection' and batch.status in ('compiled','in_progress')
+    join sampling_plan_items picked on picked.plan_version_id=batch.plan_version_id
+      and picked.assignment_id=t.assignment_id and picked.order_line_id=t.order_line_id
+      and picked.org_id=o.org_id and picked.selection_role in ('selected_for_inspection','replacement_in')
+    join order_line_item_links a on a.id=picked.assignment_id and a.item_id=picked.warehouse_item_id
+      and a.order_line_id=t.order_line_id and a.org_id=o.org_id and a.unlinked_at is null
+    join warehouse_items selected on selected.id=a.item_id and selected.org_id=o.org_id
+      and selected.parent_item_id is null and selected.item_kind='physical_unit'
+      and selected.identity_state='identified' and selected.custody_state in ('received','stored')
+      and (not selected.label_readback_required or selected.label_readback_verified_at is not null)
+    where t.group_id is null and t.carton_package_id is null and t.reinspection_case_id is null
+      and wrong.batch_mode='wrong_item_exception' and wrong.org_id=o.org_id and wrong.order_id=o.id
+      and wrong.id=case when ob.object_key ~ '^wrong_item:[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
+        then substring(ob.object_key from 12)::uuid end
+      and cardinality(wrong.item_ids)>0
+      and batch.order_line_id<>wrong.order_line_id and selected.id<>all(wrong.item_ids)
+      and (batch.service_group_id is null or wrong.service_group_id is null
+        or batch.service_group_id<>wrong.service_group_id)
+      and not exists (select 1 from group_members shared where shared.assignment_id=a.id)
+      and not exists (select 1 from inspection_groups reference_group
+        join reference_samples basis on basis.id=reference_group.reference_id
+        where reference_group.order_line_id=t.order_line_id and basis.item_id=any(wrong.item_ids))
+  ))`;
+
 export const queueStateSql=`t.paused_at,coalesce(t.pause_reason,dwi.pause_reason) pause_reason,dwi.dispatch_status,
   dwi.current_assignee_id dispatch_assignee_id,ctb.batch_sla_paused_at,ctb.skill_ready,ctb.calibration_ready,
   ${queuePrioritySql} priority,${queueDeadlineSql} sla_due_at,
@@ -83,9 +129,7 @@ export const queueStateSql=`t.paused_at,coalesce(t.pause_reason,dwi.pause_reason
       '_requesters',jsonb_build_array(c.opened_by,rw.authorized_by),'active',${activeReinspectionSql}) from report_reinspection_tasks rw
      join report_correction_cases c on c.id=rw.correction_case_id
      join report_business_reports br on br.id=c.business_report_id where rw.task_id=t.id) reinspection,
-  array(select ob.reason from order_blocks ob where ob.order_id=o.id and ob.resolved_at is null
-    and (ob.reason<>'report_correction_freeze' or t.reinspection_case_id is null or ob.object_key is distinct from t.reinspection_case_id::text)
-    order by ob.opened_at) order_blocks`;
+  array(select hold.reason from (${inspectionOrderBlocksSql}) hold order by hold.opened_at) order_blocks`;
 
 // Full-quantity legacy intake can create a READY task before a plan exists.
 // Distinguish this internal queue marker from an actual missing M10 scope:

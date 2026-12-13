@@ -1065,7 +1065,7 @@ function IdentifyOperations({ actor, parcel, detail, locations, blocked, loadedV
                     </label>
                     {batchMode !== "same_scope_batch" && <p className="notice">
                       {batchMode === "wrong_item_exception" && <>{t(locale, "h16.exceptionWrongOrder")}{" "}</>}
-                      {t(locale, "h16.exceptionShared")}
+                      {t(locale, parcel.org_id ? "h16.exceptionPublishedOnly" : "h16.exceptionInternal")}
                     </p>}
                     <Select
                       name="order_line_id"

@@ -337,7 +337,7 @@ async function createWorkbenchOrderFixture(opts?: {
     ],
   );
 
-  return { orderId, publicNo, lineId, specVersionId, taskMId, taskSId, itemMId, itemMCode, itemSCode, readyMediaId, readyMediaId2 };
+  return { orderId, publicNo, lineId, specVersionId, pkgId, taskMId, taskSId, itemMId, itemMCode, itemSCode, readyMediaId, readyMediaId2 };
 }
 
 before(async () => {
@@ -1015,9 +1015,29 @@ test("T45-4: WK-02 exception reporting, foreign media guard, completeness/submit
   });
   const latestTask = await inspectorAClient.fetch(`/staff/inspection-tasks/${fix.taskMId}`);
   assert.equal(latestTask.body.completeness.ok, true);
-  const submitted = await inspectorAClient.fetch(`/staff/inspection-tasks/${fix.taskMId}/submit`, {
-    revision: latestTask.body.revision,
+
+  // Another desk may confirm a missing component after the task began and
+  // all results were recorded. A complete checklist cannot close that case.
+  const intake=await reviewerClient.fetch(`/staff/receiving/packages/${fix.pkgId}/exceptions`,{
+    exception_type:"missing_component",scope_level:"item_level",item_id:fix.itemMId,order_line_id:fix.lineId,
+    note:"Physical review found the removable liner missing from the size M jacket.",
+  },"POST",201);
+  const taskState=()=>pool.query(`SELECT state,revision,assignee_id,
+    (SELECT count(*)::int FROM audit_events WHERE entity_id=$1 AND action='submit_task') submits
+    FROM inspection_tasks WHERE id=$1`,[fix.taskMId]).then(({rows})=>rows[0]);
+  const before=await taskState();
+  assert.equal(before.state,"IN_PROGRESS");
+  const submitPath=`/staff/inspection-tasks/${fix.taskMId}/submit`;
+  const submitBody={revision:latestTask.body.revision};
+  const submissionKey=randomUUID();
+  const denied=await inspectorAClient.fetch(submitPath,submitBody,"POST",409,submissionKey);
+  assert.equal(denied.body.error.code,"RECEIVING_EXCEPTION_REVIEW_REQUIRED");
+  assert.deepEqual(await taskState(),before);
+  await reviewerClient.fetch(`/staff/receiving/exceptions/${intake.body.id}/resolve`,{
+    note:"The matching removable liner was located, checked against the sample, and returned to it.",
   });
+  const submitted=await inspectorAClient.fetch(submitPath,submitBody,"POST",200,submissionKey);
+  assert.equal((await taskState()).submits,1);
   assert.equal(submitted.body.state, "SUBMITTED");
 });
 

@@ -859,6 +859,7 @@ test("T43-7 (T13 / T31): compiler keeps different frozen same-service terms and 
   const orderId = randomUUID();
   const [first, second, missing] = [randomUUID(), randomUUID(), randomUUID()] as const;
   const publicNo = `QW43-SLA-${orderId.slice(0,12)}`;
+  const tasksByLine=new Map<string,{id:string;revision:number}>();
   const frozen = (order_line_id: string, business_days: number) => ({
     order_line_id, offer_id: inspectionOfferId, template_version_id: templateVersionId, quantity: 1, business_days,
   });
@@ -888,6 +889,7 @@ test("T43-7 (T13 / T31): compiler keeps different frozen same-service terms and 
     const route = `/staff/sampling-plans/${locked.body.plan.id}/compile`;
     const {body: result} = await receiverA.fetch(route, {}, "POST", 200);
     const {compiled_batch: batch, tasks} = result;
+    tasksByLine.set(orderLineId,tasks[0]);
     assert.equal(batch.batch_sla_days, days);
     assert.equal(tasks.length, 1);
     assert.equal(tasks[0].batch_sla_due_at, batch.batch_sla_due_at);
@@ -934,6 +936,37 @@ test("T43-7 (T13 / T31): compiler keeps different frozen same-service terms and 
       assert(changed.taskDeadlines.has(queue.body.tasks.find((task: {order_line_id:string}) => task.order_line_id === second).id));
     }
   }
+  const wrong=await checkInUnpackAndIdentify({
+    custClient:customerAClient,recClient:receiverA,warehouseId:whAId,locRecId:locRecAId,locPostId:locPostAId,
+    orderIds:[orderId],orderLineId:first,skuBatches:[{skuKey:"WRONG-FOR-A",qty:1,identifyCount:0}],
+  });
+  const {rows:[parcel]}=await pool.query("SELECT revision FROM packages WHERE id=$1",[wrong.packageId]);
+  const {body:wrongBatch}=await receiverA.fetch(`/staff/packages/${wrong.packageId}/identify`,{
+    revision:parcel.revision,mode:"wrong_item_exception",item_ids:wrong.allUnpackedIds,order_line_id:first,
+    note:"An independently received carton contained an item for the wrong product line.",
+  });
+  assert.equal(wrongBatch.exception.order_id,orderId);
+  const affected=tasksByLine.get(first)!, independent=tasksByLine.get(second)!;
+  const queueTask=async(id:string)=>(await inspectorA.fetch(`/staff/queue?warehouse_id=${whAId}&limit=200`))
+    .body.tasks.find((task:{id:string})=>task.id===id);
+  assert.equal((await queueTask(affected.id)).can_claim,false);
+  assert((await queueTask(affected.id)).order_blocks.includes("identity_mismatch"));
+  assert.equal((await queueTask(independent.id)).can_claim,true);
+  assert(!(await queueTask(independent.id)).order_blocks.includes("identity_mismatch"));
+  const start=(task:{id:string;revision:number},status:number)=>inspectorA.fetch(
+    `/staff/inspection-tasks/${task.id}/start`,{revision:task.revision},"POST",status);
+  assert.equal((await start(affected,409)).body.error.code,"TASK_UNAVAILABLE");
+  // An unqualified historical block must still prevent the independent task.
+  const legacyBlock=randomUUID();
+  await pool.query(`INSERT INTO order_blocks(id,order_id,reason,object_key,opened_at)
+    VALUES($1,$2,'identity_mismatch','legacy-order-review',now())`,[legacyBlock,orderId]);
+  assert.equal((await queueTask(independent.id)).can_claim,false);
+  assert.equal((await start(independent,409)).body.error.code,"TASK_UNAVAILABLE");
+  await pool.query("UPDATE order_blocks SET resolved_at=now() WHERE id=$1",[legacyBlock]);
+  assert.equal((await start(independent,200)).body.state,"IN_PROGRESS");
+  assert.equal((await pool.query("SELECT state FROM inspection_tasks WHERE id=$1",[affected.id])).rows[0].state,"READY");
+  assert.equal((await pool.query("SELECT resolved_at FROM order_blocks WHERE order_id=$1 AND object_key=$2",
+    [orderId,`wrong_item:${wrongBatch.batch_id}`])).rows[0].resolved_at,null);
 });
 
 test("T43-3: Audited replacement, SQLSTATE 55000 immutability, expired calibration block, post-inspection lock & unstarted cancel", async () => {

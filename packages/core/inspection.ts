@@ -23,7 +23,7 @@ import { reopenQaInspections } from "./qa-return-custody";
 import { hydrateReinspection, checkReinspectionEvidence, reinspectionAttemptCurrent, unverifiedReinspectionItem } from "./report-reinspection";
 import { compileKnowledgeTaskBlueprint } from "./knowledge-base";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
-import { inspectionTaskWarehouse, inspectionWarehouseAllowed, inspectionWarehouseJoin, queueAction, queueDeadlineSql, queueStateSql } from "./inspection-queue";
+import { inspectionOrderBlocksSql, inspectionTaskWarehouse, inspectionWarehouseAllowed, inspectionWarehouseJoin, queueAction, queueDeadlineSql, queueStateSql } from "./inspection-queue";
 import { resolvePublishedMeasurementForProductType } from "./measurement-templates";
 import { frozenModuleCoverage, purchasedMeasurement } from "./measurement-execution";
 import { convertMeasurementUnit } from "./measurement-units";
@@ -320,9 +320,13 @@ async function components(db:DB,t:{group_id?:string|null;content?:unknown;carton
   return members;
 }
 
-async function assertTaskItemsOutsideQuarantine(db:DB,t:{group_id?:string|null;task_item_id?:string|null}) {
+async function assertTaskPhysicalReadiness(db:DB,t:{group_id?:string|null;task_item_id?:string|null}) {
   const itemIds=t.group_id?(await components(db,t)).map(member=>member.id):t.task_item_id?[t.task_item_id]:[];
   await assertItemsOutsideQuarantine(db,itemIds,"TASK_UNAVAILABLE");
+  // The org lock in lockedTask serializes both entry and submission against
+  // receiving changes made after compilation or during the inspection.
+  guard(!(await receivingReviewItemIds(db,itemIds)).size,"RECEIVING_EXCEPTION_REVIEW_REQUIRED",
+    "Resolve open receiving exceptions affecting this inspection before proceeding.",409);
 }
 
 export type MissingCompletenessItem = {
@@ -1284,9 +1288,10 @@ export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
   }
   if(t.reinspection) await requireReinspectionDispatch(db,id,actor);
   const blocks=(await db.query<{reason:string;object_key:string|null}>(
-    `select reason,object_key from order_blocks where order_id=$1 and resolved_at is null
-      and ($2::uuid is null or reason<>'report_correction_freeze' or object_key is distinct from $2::uuid::text)`,
-    [t.order_id,t.reinspection_case_id])).rows;
+    `select hold.reason,hold.object_key
+     from inspection_tasks t join order_lines line on line.id=t.order_line_id
+     join orders o on o.id=line.order_id
+     cross join lateral (${inspectionOrderBlocksSql}) hold where t.id=$1`,[id])).rows;
   const projection = {id:t.id, order_id:t.order_id, state:t.state, order_blocks:blocks.map(b=>b.reason), instruction_application_pending:false};
   await projectInstructionHolds(db, [projection]);
   const blocked = projection.order_blocks.length > 0 || projection.instruction_application_pending;
@@ -1303,12 +1308,7 @@ export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
     guard(t.compiled_batch_id, "WEIGHING_SCOPE_UNAVAILABLE", "Compile the purchased weighing allocation before beginning this order line.", 409);
     if (t.compiled_modules?.includes("M05")) await assertWeighingEquipment(db, t.warehouse_id ?? null, weighing);
   }
-  await assertTaskItemsOutsideQuarantine(db,t);
-  // lockedTask already holds the organization's receiving lock. Recheck
-  // the physical work after compilation and before recording any start.
-  const intakeScope=t.group_id?(await components(db,t)).map(member=>member.id):t.task_item_id?[t.task_item_id]:[];
-  guard(!(await receivingReviewItemIds(db,intakeScope)).size,"RECEIVING_EXCEPTION_REVIEW_REQUIRED",
-    "Resolve open receiving exceptions on this inspection's items before starting.",409);
+  await assertTaskPhysicalReadiness(db,t);
   const ref=(await db.query(`select r.id from inspection_groups g join reference_samples r on r.id=g.reference_id
     where g.id=$1 and (r.state<>'active' or r.expires_at<=now())`,[t.group_id])).rowCount;
   guard(!ref,"REFERENCE_UNAVAILABLE","The reference sample is no longer active.");
@@ -1730,7 +1730,7 @@ export async function submitTask(db:DB,actor:Actor,id:string,rev:number) {
   guard(!t.paused_at,"TASK_PAUSED","This task is currently paused or undergoing handover.");
   await assertCartonTaskAccess(db,actor,t);
   guard(t.state==="IN_PROGRESS" && t.assignee_id===actor.id && taskOrderAllowsResults(t),"TASK_UNAVAILABLE","This task is not assigned to you.");
-  await assertTaskItemsOutsideQuarantine(db,t);
+  await assertTaskPhysicalReadiness(db,t);
   const comp=await evaluateCompleteness(db,t);
   guard(comp.ok,"INSPECTION_INCOMPLETE",comp.missing[0]?.hint ?? "Complete all required checks and photos before submitting.");
   if(t.reinspection) await checkReinspectionEvidence(db,id);
