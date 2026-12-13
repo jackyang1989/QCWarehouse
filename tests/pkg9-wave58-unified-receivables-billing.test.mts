@@ -2310,3 +2310,97 @@ test("T58-27 QC-AUD-003: a delayed independent amount discrepancy cannot replace
   assert.deepEqual(ob,{paid_cents:790,applied_payment_intent_id:winner.intent.id,allocations:1});
   assert.equal((await pool.query("SELECT state FROM billing_statements WHERE id=$1",[old.statement.id])).rows[0].state,"cancelled");
 });
+
+test("T58-28 QC-AUD-003: only a proved pre-114 processed paid mismatch blocks re-display and re-billing; finance rechecks the original", async()=>{
+  const {stripeEventSummary}=await import("../packages/core/payments");
+  const historical=async (item:Awaited<ReturnType<typeof openBillingCheckout>>, event:ReturnType<typeof providerPaymentEvent>,
+    variant:"bound"|"merchant"|"account"|"environment"|"session"|"intent"|"unprocessed"|"unpaid"|"audit"="bound")=>{
+    // Synthetic copies of the pre-114 journal, mismatch audit and unstructured
+    // ticket only. No success flag or cash leg is inserted by this fixture.
+    const payload=stripeEventSummary(event as unknown as Pick<Stripe.Event,"created"|"data">);
+    if(variant==="session") payload.data.object.id="cs_test_different";
+    if(variant==="intent") payload.data.object.metadata.billing_intent_id=randomUUID();
+    if(variant==="unpaid") payload.data.object.payment_status="unpaid";
+    await pool.query(`INSERT INTO payment_events(id,provider,event_id,type,payload,merchant_instance_id,environment,
+      external_account_id,processed_at) VALUES ($1,'stripe',$2,$3,$4::jsonb,$5,$6,$7,CASE WHEN $8 THEN now() END)`,
+      [randomUUID(),event.id,event.type,payload,variant==="merchant"?merchantAId:merchantBId,
+        variant==="environment"?"live":"sandbox",variant==="account"?ACCT_A:ACCT_B,variant!=="unprocessed"]);
+    await pool.query(`INSERT INTO audit_events(actor_type,action,entity_type,entity_id,after)
+      VALUES ('system','payment_amount_mismatch','payments',$1,$2::jsonb)`,[item.intent.id,{
+        event_id:variant==="audit"?"evt_unrelated_"+randomUUID():event.id,expected_cents:item.statement.total_cents,
+        actual_cents:event.data.object.amount_total}]);
+    const ticket="PAY-"+randomUUID().slice(0,8);
+    await pool.query(`INSERT INTO tickets(id,public_no,org_id,category,subject,details)
+      VALUES ($1,$2,$3,'payment_refund','Reconcile secondary billing amount or currency mismatch',$4::jsonb)`,
+      [randomUUID(),ticket,custA.orgId,{payment_intent_id:item.intent.id,statement_id:item.statement.id,
+        expected_cents:item.statement.total_cents,actual_cents:event.data.object.amount_total,
+        currency:event.data.object.currency,event_id:event.id}]);
+    return ticket;
+  };
+  const affected=await openBillingCheckout(872);
+  const evt=mockDiscrepancy(affected,843);
+  const number=await historical(affected,evt);
+  const unchanged=await statementIntents(affected.statement.id);
+  assert.equal(unchanged[0].provider_data.checkout_url,affected.session.url);
+  await expectBlockedDiscrepancy(affected);
+  const review=async()=> (await financeStaff.client.fetch("/staff/billing/refunds")).body.pending
+    .filter((p:{statement_no:string})=>p.statement_no===affected.statement.statement_no);
+  const prior=await review();
+  assert.equal(prior.length,1);
+  assert.deepEqual([prior[0].ticket_no,prior[0].reason,prior[0].received_minor],
+    [number,"stripe_amount_review",null]);
+  assert.equal((await sendBillingCash(affected,evt.created,undefined,{amount_total:872})).status,409);
+  assert.deepEqual(await statementIntents(affected.statement.id),unchanged);
+  assert.equal((await pool.query(`SELECT 1 FROM payment_cash_movements WHERE secondary AND anchor_id=$1`,
+    [affected.statement.id])).rowCount,0);
+  // The same organization, amount and mismatch ticket must not cross-bind.
+  const other=await openBillingCheckout(872);
+  for(const kind of ["merchant","account","environment","session","intent","unprocessed","unpaid","audit"] as const) {
+    const e=providerPaymentEvent(other.session.id);
+    e.data.object.amount_total=885;
+    await historical(other,e,kind);
+  }
+  assert.equal((await custA.client.fetch(other.checkoutPath,requestStripe)).body.checkout_url,other.session.url);
+  assert.equal((await sendBillingCash(other,Math.floor(Date.now()/1000))).status,200);
+  // Even a late historical anomaly cannot undo a settled winner.
+  const late=providerPaymentEvent(other.session.id);
+  late.data.object.amount_total=888;
+  await historical(other,late);
+  assert.equal((await pool.query("SELECT applied_payment_intent_id FROM receivable_obligations WHERE id=$1",
+    [other.obligation])).rows[0].applied_payment_intent_id,other.intent.id);
+  assert(!(await financeStaff.client.fetch("/staff/billing/refunds")).body.pending
+    .some((p:{statement_no:string})=>p.statement_no===other.statement.statement_no));
+  await financeStaff.client.fetch(`/staff/billing/statements/${affected.statement.id}/cancel`,
+    {reason:"Submit revised statement; do not re-charge unresolved funds"});
+  await drainBillingWorkers();
+  const replacement=await prepareBillingCheckout(872,affected.obligation);
+  await expectBlockedDiscrepancy({...affected,...replacement});
+  assert.equal((await statementIntents(replacement.statement.id)).length,0);
+  assert.equal((await review()).length,1);
+  assert.equal((await discrepancyLegs(affected.intent.id)).length,0);
+  const snapshot=(await pool.query("SELECT * FROM payment_events WHERE event_id=$1",[evt.id])).rows;
+  providerEvents.set(KEY_B,[evt]);
+  try {
+    for(let i=0;i<4 && !(await discrepancyLegs(affected.intent.id)).length;i++)
+      await financeStaff.client.fetch(reconcilePath,{});
+  } finally { providerEvents.clear(); }
+  assert.deepEqual((await pool.query("SELECT * FROM payment_events WHERE event_id=$1",[evt.id])).rows,snapshot);
+  const legs=await discrepancyLegs(affected.intent.id);
+  assert.equal(legs.length,1);
+  assert.deepEqual([legs[0].amount_cents,legs[0].provider_data.source],[843,"reconciliation"]);
+  assert.equal((await review()).length,0);
+  assert.equal((await pool.query(`SELECT 1 FROM tickets WHERE details->>'payment_intent_id'=$1`,
+    [affected.intent.id])).rowCount,1);
+  await expectBlockedDiscrepancy({...affected,...replacement});
+  const request=await financeStaff.client.fetch(`/staff/billing/intents/${legs[0].id}/refunds`,
+    {amount_cents:843,reason:"Return original independently proved discrepancy"},"POST",201);
+  await superAdmin.client.fetch(`/staff/billing/refunds/${request.body.refund.id}/decision`,
+    {decision:"approve",revision:1,reason:"Original receipt and charge checked"});
+  await expectBlockedDiscrepancy({...affected,...replacement});
+  await drainBillingWorkers();
+  assert.equal((await discrepancyLegs(affected.intent.id))[0].state,"refunded");
+  const fresh=(await custA.client.fetch(replacement.checkoutPath,requestStripe)).body;
+  assert(fresh.checkout_url && fresh.checkout_url!==affected.session.url);
+  assert.equal((await pool.query("SELECT paid_cents FROM receivable_obligations WHERE id=$1",
+    [affected.obligation])).rows[0].paid_cents,0);
+});

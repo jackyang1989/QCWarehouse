@@ -1050,11 +1050,13 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
   role(actor, "finance", "super_admin");
   await requireStaffMfa(db, actor, sessionHash, 15);
   const settings = await stripeSettingsFromDb(db);
+  const {legacySecondaryReviewSql,verifySecondaryCapture,reconcileStripeSecondaryBillingWebhook}=
+    await import("./unified-receivables");
   // Keep separate bounded windows: unresolved sessions must not crowd out the
   // other payment family, or the same fifty sessions starve older receipts.
   const pending = (await db.query<{
     id:string; provider_ref:string|null; amount_cents:number; currency:string; charge_item_id:string; org_id:string; merchant_instance_id:string|null;
-    checkout_expires_at:Date|null;
+    checkout_expires_at:Date|null; legacy_event_ids:string[]|null;
     secondary:boolean; legal_entity_id:string|null; environment:string|null; lookup_key:string; total:number;
   }>(`
     with last_check as (
@@ -1064,20 +1066,23 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
       select distinct org_id, details->>'payment_intent_id' as intent
       from tickets where category='payment_refund' and details->>'reason' in ('completed_pending_webhook','checkout_creation_unknown')
         and state not in ('closed','resolved')
-    ), candidates as (
+    ), legacy as (${legacySecondaryReviewSql}), candidates as (
       select p.id,p.provider_ref,p.amount_cents,p.currency,p.charge_item_id,c.org_id,p.merchant_instance_id,
-             false secondary,null::uuid legal_entity_id,null::text environment,p.id::text lookup_key,null::timestamptz checkout_expires_at
+             false secondary,null::uuid legal_entity_id,null::text environment,p.id::text lookup_key,
+             null::timestamptz checkout_expires_at,null::text[] legacy_event_ids
       from payments p join charge_items c on c.id=p.charge_item_id
       where p.provider='stripe' and p.state in ('requires_payment','processing') and p.provider_ref ~ '^cs_(test|live)_'
       union all
       select b.id,b.provider_ref,b.amount_cents,b.currency,b.statement_id,b.org_id,b.merchant_instance_id,
-             true,b.legal_entity_id,b.environment,(case when q.intent is null then '1:' else '0:' end)||b.id::text,b.checkout_expires_at
+             true,b.legal_entity_id,b.environment,(case when q.intent is null and old.id is null then '1:' else '0:' end)||b.id::text,
+             b.checkout_expires_at,old.event_ids
       from billing_payment_intents b left join awaiting q on q.org_id=b.org_id and q.intent=b.id::text
+      left join legacy old on old.id=b.id
       where b.provider='stripe' and not b.confirmed_by_server
-        and (not (b.provider_data ? 'checkout_unpaid_event_id') or b.provider_data ? 'stripe_amount_review')
+        and (old.id is not null or not (b.provider_data ? 'checkout_unpaid_event_id') or b.provider_data ? 'stripe_amount_review')
         and not exists(select 1 from billing_payment_intents x where x.discrepant_checkout_id=b.id)
         and ((b.provider_ref ~ '^cs_(test|live)_' and (b.state in ('requires_payment','processing') or q.intent is not null
-            or b.provider_data ? 'stripe_amount_review'))
+            or b.provider_data ? 'stripe_amount_review' or old.id is not null))
           or (b.provider_ref is null and b.provider_data ? 'checkout_submitted_at'
             and not (b.provider_data ? 'checkout_lease_until')))
     ), ranked as (
@@ -1183,6 +1188,7 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
                   ? candidate : grp.rows.find((r) => r.provider_ref === session.id &&
                     (!r.secondary || (r.legal_entity_id === creds.legalEntityId && (!evt.account || evt.account===creds.externalAccountId) &&
                       r.id === session.metadata?.billing_intent_id)));
+              if (matchedRow?.legacy_event_ids && !matchedRow.legacy_event_ids.includes(evt.id)) continue;
               if (matchedRow && paid) {
                 const previous = eventsByRow.get(matchedRow);
                 if (!previous || evt.created < previous.created) eventsByRow.set(matchedRow, evt);
@@ -1218,7 +1224,6 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
   }
 
   // Complete provider reads before taking the first organization lock.
-  const {verifySecondaryCapture,reconcileStripeSecondaryBillingWebhook}=await import("./unified-receivables");
   const confirmations=new Map<string,Awaited<ReturnType<typeof verifySecondaryCapture>>>();
   for (const [row,evt] of eventsByRow) {
     if (!row.secondary) continue;
