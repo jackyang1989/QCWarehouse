@@ -194,11 +194,13 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
     {task.paused&&<small className="bad">{task.qa_return_handover_required===true
       ? copy("QA return: supervisor reassignment and scan required.","复核退回：待主管重派并扫码接班。")
       : <>{task.dispatch_status==="handover_pending"?copy("Handover pending","交接待接收"):copy("Dispatch unavailable","派工暂停或关闭")}{task.pause_reason&&` · ${task.pause_reason}`}</>}</small>}
-    {task.order_blocks?.length>0&&<small className="bad">{copy("Order blocked: ","订单受阻：")}{task.order_blocks.join("；")}</small>}
+    {task.instruction_application_pending && <small className="bad">{copy("Ask a supervisor to apply the approved change before starting.","请主管先绑定已批准的变更，再开检。")}</small>}
+    {task.order_blocks?.length>0&&<small className="bad">{copy("Task on hold: ","任务暂停：")}{task.order_blocks.map((reason:string) =>
+      reason==="instruction_payment_pending"?copy("Awaiting supplemental payment","等待补款"):reason).join("；")}</small>}
     {task.paid_scope_blocked&&<small className="bad">{task.paid_video_compilation_pending===true
       ? copy("Awaiting compilation. Ask a warehouse supervisor to verify the workstation and compile the sampling plan.","待编译，请仓管完成合规工位核验和选样编译。")
       : copy("Ask a warehouse supervisor to verify the original purchase.","原购买范围待核实，请仓库主管核对原始凭证。")}</small>}
-    {task.blocked&&!task.paid_scope_blocked&&!task.order_blocks?.length&&!task.paused&&<small>{copy("Order status: ","当前订单状态：")}{label(task.order_state)}</small>}
+    {task.blocked&&!task.instruction_application_pending&&!task.paid_scope_blocked&&!task.order_blocks?.length&&!task.paused&&<small>{copy("Order status: ","当前订单状态：")}{label(task.order_state)}</small>}
     {(task.skill_ready===false||task.calibration_ready===false)&&<small className="bad">{copy("Check batch qualifications before on-site work: ","现场开工前须补核批次条件：")}{[task.skill_ready===false?copy("certification","技能资质"):null,task.calibration_ready===false?copy("equipment calibration","设备校准"):null].filter(Boolean).join(" / ")}</small>}
   </div>;
   const deadline=(task:Row)=>{

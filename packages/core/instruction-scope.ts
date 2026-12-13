@@ -35,7 +35,9 @@ export function instructionModules(attributes: Record<string, unknown> | null | 
 }
 
 export interface ScopedTaskCandidate {
+  order_id: string;
   task_id: string;
+  can_add_checks: boolean;
   state: string;
   revision: number;
   order_line_id: string;
@@ -87,14 +89,16 @@ export function taskMatchesInstructionScope(task: ScopedTaskCandidate, scope: In
 
 export async function loadScopedOrderTasks(
   db: DB,
-  orderId: string,
+  orderId: string | string[],
   forUpdate = false,
   taskId?: string,
 ): Promise<ScopedTaskCandidate[]> {
   const lockSql = forUpdate ? " FOR UPDATE OF t" : "";
   const rows = (
     await db.query<Record<string, any>>(
-      `SELECT t.id AS task_id,
+      `SELECT ol.order_id, t.id AS task_id,
+              (ei.in_scope AND t.carton_package_id IS NULL AND t.reinspection_case_id IS NULL AND
+               olil.order_line_id=ol.id AND ei.order_line_id=ol.id AND olil.org_id=ol.org_id AND w.org_id=ol.org_id) can_add_checks,
               t.state,
               t.revision,
               t.order_line_id,
@@ -125,10 +129,10 @@ export async function loadScopedOrderTasks(
        LEFT JOIN packages pkg ON pkg.id = w.package_id
        LEFT JOIN storage_locations sl ON sl.id = w.location_id
        LEFT JOIN expected_items ei ON ei.id = olil.expected_item_id
-       WHERE ol.order_id = $1
+       WHERE ol.order_id = ANY($1::uuid[])
          AND t.state <> 'VOID' AND ($2::uuid IS NULL OR t.id = $2)
        ORDER BY t.id ASC${lockSql}`,
-      [orderId, taskId ?? null],
+      [Array.isArray(orderId) ? orderId : [orderId], taskId ?? null],
     )
   ).rows;
 
@@ -175,7 +179,9 @@ export async function loadScopedOrderTasks(
   return rows.map((r) => {
     const mInfo = r.group_id ? memberInfoByGroup.get(String(r.group_id)) : undefined;
     return {
+      order_id: String(r.order_id),
       task_id: String(r.task_id),
+      can_add_checks: r.can_add_checks===true,
       state: String(r.state),
       revision: Number(r.revision),
       order_line_id: String(r.order_line_id),

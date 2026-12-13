@@ -101,7 +101,7 @@ export function queueAction(task:Record<string,any>,actor:Actor,gaps:string[]=ta
   const paused=Boolean(task.paused_at||["paused","handover_pending","cancelled","completed"].includes(task.dispatch_status));
   const available=task.reinspection?Boolean(task.reinspection.active):["queued","inspecting"].includes(task.order_state)||
     Boolean(task.carton_package_id&&["awaiting_samples","samples_ready"].includes(task.order_state));
-  const blocked=Boolean(paidScopeBlocked||paused||task.order_blocks?.length||!available);
+  const blocked=Boolean(paidScopeBlocked||paused||task.order_blocks?.length||task.instruction_application_pending||!available);
   // Do not show the operator a claim button for their own approval/request.
   // Never return the internal identity comparison to any client.
   const requester=task.reinspection?._requesters?.includes(actor.id)===true;

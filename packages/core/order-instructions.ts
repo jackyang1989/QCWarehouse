@@ -1,3 +1,4 @@
+import { instructionDeltaSchema, planInstructionDelta, requirePreInspectionDelta, reserveInstructionPlan, validateProcedureTerms, verifyInstructionPlan } from "./instruction-delta";
 import {
   hasInstructionTarget, instructionModules, loadScopedOrderTasks, measurementPointChanges,
   sizeChartOrderSql, taskMatchesInstructionScope, type InstructionScope,
@@ -140,13 +141,14 @@ export const staffAssessInstructionSchema = z
     risk_summary_zh: z.string().trim().max(1500).nullable().optional(),
     assessment_note_en: z.string().trim().min(2).max(2000),
     assessment_note_zh: z.string().trim().max(2000).optional(),
-    proposed_scope_delta: z.record(z.string(), z.unknown()).default({}),
+    proposed_scope_delta: instructionDeltaSchema.default({}),
     quote_expires_in_hours: z.number().int().min(1).max(720).default(72),
   })
   .strict();
 
 export const staffSupersedeInstructionSchema = z
   .object({
+    expected_revision: z.number().int().min(1).optional(),
     reason: z.string().trim().min(2).max(1000),
     new_body: z.string().trim().min(2).max(2000).optional(),
   })
@@ -1138,8 +1140,8 @@ export async function assessOrderInstruction(
   );
 
   const order = (
-    await db.query<{ id: string; org_id: string; state: string; public_no: string; created_by: string; paid_at: string | null }>(
-      `SELECT id, org_id, state, public_no, created_by, paid_at FROM orders WHERE id = $1 FOR UPDATE`,
+    await db.query<{ id: string; org_id: string; state: string; public_no: string; created_by: string; sla_due_at: string | null; paid_at: string | null }>(
+      `SELECT id, org_id, state, public_no, created_by, sla_due_at, paid_at FROM orders WHERE id = $1 FOR UPDATE`,
       [instr.order_id],
     )
   ).rows[0];
@@ -1155,6 +1157,8 @@ export async function assessOrderInstruction(
   });
 
   const nextCategory = input.category ?? String(instr.category);
+  const platform=nextCategory==="platform_correction" || instr.category==="platform_correction" || input.responsibility_party==="platform_error";
+  const responsibility=platform?"platform_error":input.responsibility_party;
   const nextObjective = input.objective_measurement_only ?? Boolean(instr.objective_measurement_only);
   const nextDestructive = input.destructive_test_risk ?? Boolean(instr.destructive_test_risk);
   const nextPostPublish = executionStage === "report_published";
@@ -1164,6 +1168,10 @@ export async function assessOrderInstruction(
 
   const effectiveHighRiskFlags = [...new Set([
     ...input.high_risk_flags,
+    ...(input.proposed_scope_delta.add_modules?["additional_checks"]:[]),
+    ...(input.sla_impact_business_days?["deadline_change"]:[]),
+    ...(instr.measurement_spec_version_id?["measurement_specification"]:[]),
+    ...(input.retest_required?["retest_required"]:[]),
     ...(input.fee_delta_cents > 0 ? ["additional_charge"] : []),
     ...(input.fee_delta_cents < 0 ? ["refund_adjustment"] : []),
     ...(nextDestructive ? ["destructive_test"] : []),
@@ -1183,6 +1191,14 @@ export async function assessOrderInstruction(
   });
 
   if (input.action !== "reject") {
+    guard(input.executable_assessment!=="not_executable_out_of_capability",
+      "INSTRUCTION_NOT_APPLICABLE","Clarify or reject a request that cannot be performed.",409);
+    validateProcedureTerms(input.proposed_scope_delta,nextCategory,input.fee_delta_cents,platform);
+    if(input.action==="approve_now"&&!nextPostPublish) {
+      guard(instr.category==="general_note"&&nextCategory==="general_note"&&input.executable_assessment==="executable_as_is"&&
+        !instr.measurement_spec_version_id&&!input.sla_impact_business_days&&!input.retest_required&&!input.proposed_scope_delta.add_modules,
+        "INSTRUCTION_REQUIRES_STRUCTURED_ASSESSMENT","Changes to the scope, schedule or criteria require customer authorization.",409);
+    }
     // High-risk inbound translations from another language must be human-confirmed first (§65.11)
     if (highRisk && instr.staff_translation_status !== "same_locale" && !instr.staff_translation_confirmed_at) {
       throw new Problem(
@@ -1193,7 +1209,7 @@ export async function assessOrderInstruction(
     }
 
     // Platform error may never charge an additional fee to the customer (§106 #5)
-    if (input.responsibility_party === "platform_error") {
+    if (platform) {
       guard(
         input.fee_delta_cents <= 0,
         "VALIDATION_FAILED",
@@ -1215,7 +1231,7 @@ export async function assessOrderInstruction(
     if (
       nextCategory === "paid_scope_change" &&
       input.fee_delta_cents === 0 &&
-      input.responsibility_party !== "platform_error"
+      !platform
     ) {
       if (!input.fee_waiver_approved) {
         throw new Problem(
@@ -1271,6 +1287,14 @@ export async function assessOrderInstruction(
       );
     }
 
+    requirePreInspectionDelta(input.proposed_scope_delta, input.sla_impact_business_days,
+      nextRetestRequired || input.executable_assessment === "requires_new_retest",
+      nextPostPublish || input.executable_assessment === "post_publish_revision_only");
+    if (input.proposed_scope_delta.add_modules) {
+      guard((input.fee_delta_cents > 0) === (input.executable_assessment === "executable_with_fee"),
+        "VALIDATION_FAILED", "The procedure decision must agree with the quoted charge.", 422);
+    }
+    const {proposed}=await planInstructionDelta(db,order,instr as InstructionScope,input.proposed_scope_delta,input.sla_impact_business_days);
     const quoteExpiresAt =
       input.action === "send_for_customer_authorization"
         ? new Date(Date.now() + input.quote_expires_in_hours * 3600 * 1000).toISOString()
@@ -1379,10 +1403,10 @@ export async function assessOrderInstruction(
         nextStatus,
         executionStage,
         input.executable_assessment,
-        input.responsibility_party,
+        responsibility,
         nextRetestRequired,
         nextPostPublish,
-        JSON.stringify(input.proposed_scope_delta),
+        JSON.stringify(proposed),
         input.fee_delta_cents,
         waivedBy,
         input.fee_waiver_reason ?? null,
@@ -1443,7 +1467,9 @@ export async function assessOrderInstruction(
       {
         execution_stage: executionStage,
         executable_assessment: input.executable_assessment,
-        responsibility_party: input.responsibility_party,
+        responsibility_party: responsibility,
+        proposed_scope_delta: proposed,
+        sla_impact_business_days: input.sla_impact_business_days,
         fee_delta_cents: input.fee_delta_cents,
         retest_required: nextRetestRequired,
         post_publish_revision_required: nextPostPublish,
@@ -1590,11 +1616,12 @@ export async function authorizeOrderInstruction(
       public_no: string;
       state: string;
       revision: number;
+      sla_due_at: string | null;
       merchant_instance_id: string | null;
       legal_entity_id: string | null;
       submission_snapshot: Record<string, any> | null;
     }>(
-      `SELECT id, public_no, state, revision, merchant_instance_id, legal_entity_id, submission_snapshot
+      `SELECT id, public_no, state, revision, sla_due_at, merchant_instance_id, legal_entity_id, submission_snapshot
        FROM orders WHERE id = $1 AND org_id = $2 FOR UPDATE`,
       [instr.order_id, orgId],
     )
@@ -1690,6 +1717,14 @@ export async function authorizeOrderInstruction(
     throw new Problem("QUOTE_EXPIRED", "This instruction assessment quote has expired. Ask support to supersede or re-issue it.", 409);
   }
 
+  guard(!["closed","cancelled"].includes(order.state),"ORDER_NOT_ACTIONABLE","The order is no longer active.",409);
+  if (instr.proposed_scope_delta?.add_modules || instr.sla_impact_business_days) {
+    const stage = await detectOrderInstructionExecutionStage(db, order.id, order.state, instr as InstructionScope);
+    requirePreInspectionDelta(instr.proposed_scope_delta ?? {}, instr.sla_impact_business_days, stage !== "pre_inspection", order.state === "report_ready");
+    await reserveInstructionPlan(db, order, instr);
+  } else {
+    await verifyInstructionPlan(db,order,instr);
+  }
   const highRisk = isHighRiskInstruction({
     category: instr.category,
     fee_delta_cents: Number(instr.fee_delta_cents ?? 0),
@@ -1757,6 +1792,11 @@ export async function authorizeOrderInstruction(
     confirm_objective_only: input.confirm_objective_only,
     confirm_post_publish_revision: input.confirm_post_publish_revision,
     accepted_version: input.expected_version,
+    fee_delta_cents: feeDeltaCents,
+    sla_impact_business_days: instr.sla_impact_business_days,
+    responsibility_party: instr.responsibility_party,
+    proposed_scope_delta: instr.proposed_scope_delta,
+    measurement_spec_version_id: instr.measurement_spec_version_id,
     accepted_at: new Date().toISOString(),
   };
 
@@ -1775,6 +1815,11 @@ export async function authorizeOrderInstruction(
       )
     ).rows[0]!.n;
 
+    // Only a frozen, non-order, executable add-on can release another
+    // item's start. Persist the identical proof on both commercial records.
+    const scopeProof = instr.target_scope_type !== "order" && instr.proposed_scope_delta?.fulfillment_checks?.length &&
+      instr.proposed_scope_delta?.schedule?.target_digest
+      ? { instruction_target_digest: instr.proposed_scope_delta.schedule.target_digest } : {};
     const quoteId = uuid();
     const chargeId = uuid();
     const expiresAt = instr.quote_expires_at ?? new Date(Date.now() + 72 * 3600 * 1000).toISOString();
@@ -1796,7 +1841,7 @@ export async function authorizeOrderInstruction(
         order.id,
         nextQuoteRev,
         JSON.stringify([{ instruction_id: instructionId, category: instr.category, amount_cents: feeDeltaCents }]),
-        JSON.stringify({ instruction_id: instructionId, instruction_version: input.expected_version }),
+        JSON.stringify({ instruction_id: instructionId, instruction_version: input.expected_version, ...scopeProof }),
         feeDeltaCents,
         expiresAt,
       ],
@@ -1820,6 +1865,7 @@ export async function authorizeOrderInstruction(
           instruction_id: instructionId,
           instruction_public_no: instr.public_no,
           instruction_version: input.expected_version,
+          ...scopeProof,
         }),
       ],
     );
@@ -1935,6 +1981,24 @@ export async function authorizeOrderInstruction(
   };
 }
 
+// The caller already holds the org and instruction locks shared by checkout
+// and settlement. Do not invalidate a pending receipt or its blocking record.
+async function retireUnpaidInstructionCharge(db: DB, instr: Record<string, any>) {
+  guard(instr.status !== "awaiting_payment" || instr.supplemental_charge_item_id,
+    "INSTRUCTION_PAYMENT_REQUIRED", "Refresh the current charge before changing this instruction.", 409);
+  if (!instr.supplemental_charge_item_id) return;
+  const result = await db.query(
+    `UPDATE charge_items locked SET voided_at=now()
+       FROM order_inspection_instructions i ${instructionChargeJoins}
+      WHERE i.id=$1 AND i.org_id=$2 AND i.order_id=$3 AND i.supplemental_charge_item_id=$4
+        AND locked.id=c.id AND locked.voided_at IS NULL AND locked.applied_payment_id IS NULL
+        AND (${instructionPaymentSql()}) IN ('open','expired')`,
+    [instr.id,instr.org_id,instr.order_id,instr.supplemental_charge_item_id],
+  );
+  guard(result.rowCount===1, "INSTRUCTION_ALREADY_APPROVED_OR_PAID",
+    "Payment may be processing or already settled. Refresh the charge before changing this instruction.", 409);
+}
+
 export async function cancelOrderInstruction(
   db: DB,
   actor: Actor,
@@ -1963,12 +2027,7 @@ export async function cancelOrderInstruction(
     409,
   );
 
-  if (instr.supplemental_charge_item_id) {
-    await db.query(
-      `UPDATE charge_items SET voided_at = now() WHERE id = $1 AND applied_payment_id IS NULL AND voided_at IS NULL`,
-      [instr.supplemental_charge_item_id],
-    );
-  }
+  await retireUnpaidInstructionCharge(db, instr);
   await db.query(
     `UPDATE order_blocks SET resolved_at = now()
      WHERE order_id = $1 AND reason = 'instruction_payment_pending' AND object_key = $2 AND resolved_at IS NULL`,
@@ -2029,6 +2088,7 @@ export async function supersedeOrderInstruction(
     )
   ).rows[0];
   guard(instr, "INSTRUCTION_NOT_FOUND", "Inspection instruction not found.", 404);
+  if (input.expected_revision !== undefined) assertRevision(Number(instr.revision), input.expected_revision);
   guard(
     ["assessed", "awaiting_acceptance", "awaiting_payment"].includes(String(instr.status)) && !instr.payment_confirmed_at,
     "INSTRUCTION_ALREADY_APPROVED_OR_PAID",
@@ -2036,12 +2096,7 @@ export async function supersedeOrderInstruction(
     409,
   );
 
-  if (instr.supplemental_charge_item_id) {
-    await db.query(
-      `UPDATE charge_items SET voided_at = now() WHERE id = $1 AND applied_payment_id IS NULL AND voided_at IS NULL`,
-      [instr.supplemental_charge_item_id],
-    );
-  }
+  await retireUnpaidInstructionCharge(db, instr);
   await db.query(
     `UPDATE order_blocks SET resolved_at = now()
      WHERE order_id = $1 AND reason = 'instruction_payment_pending' AND object_key = $2 AND resolved_at IS NULL`,
@@ -2049,6 +2104,7 @@ export async function supersedeOrderInstruction(
   );
 
   const successorId = uuid();
+  const successorTicketId = uuid();
   const successorPublicNo = code("INS-");
   const hasNewBody = Boolean(input.new_body && input.new_body.trim() !== String(instr.original_text).trim());
   const nextBody = input.new_body ?? String(instr.original_text);
@@ -2083,6 +2139,30 @@ export async function supersedeOrderInstruction(
     nextTrConfirmedAt = nextOrigLocale === "zh-CN" ? new Date().toISOString() : null;
   }
 
+  // Each version owns its own ticket (UNIQUE ticket_id). Keep the original
+  // conversation intact, but retire its outstanding customer action.
+  if (instr.ticket_id) {
+    const old = await db.query(
+      `UPDATE tickets SET state='closed', resolved_at=coalesce(resolved_at,now()), next_action_at=null,
+         revision=revision+1, details=details||jsonb_build_object('superseded_by_instruction_id',$4::text)
+       WHERE id=$1 AND org_id=$2 AND order_id=$3`,
+      [instr.ticket_id, instr.org_id, instr.order_id, successorId],
+    );
+    guard(old.rowCount===1,"INSTRUCTION_NOT_ACTIONABLE","This instruction has no matching support case.",409);
+  }
+  await db.query(
+    `INSERT INTO tickets (id,public_no,org_id,order_id,category,subject,state,next_action_at,details,original_locale,source_channel)
+     VALUES ($1,$2,$3,$4,'non_standard_quote',$5,'waiting_internal',now()+interval '24 hours',$6,$7,'portal')`,
+    [successorTicketId,code("C-"),instr.org_id,instr.order_id,`[${successorPublicNo}] Revised inspection instruction`,
+      {order_instruction:true,instruction_id:successorId,instruction_public_no:successorPublicNo,
+       supersedes_instruction_id:instructionId,initiated_by_side:instr.initiated_by_side},nextOrigLocale],
+  );
+  await db.query(
+    `INSERT INTO ticket_events (id,ticket_id,actor_type,actor_id,kind,body,media_ids,original_locale)
+       VALUES($1,$2,'staff',$3,'message',$4,$5,$6)`,
+    [uuid(),successorTicketId,actor.id,nextBody,instr.attachment_media_ids??[],nextOrigLocale],
+  );
+
   await db.query(
     `INSERT INTO order_inspection_instructions (
        id, public_no, org_id, order_id, ticket_id, category, target_scope_type,
@@ -2093,9 +2173,9 @@ export async function supersedeOrderInstruction(
        staff_translation_status, staff_translation_job_id,
        staff_translation_confirmed_by, staff_translation_confirmed_at,
        objective_measurement_only, destructive_test_risk,
-       status, execution_stage_at_assessment, original_scope_snapshot, created_by
+       status, execution_stage_at_assessment, original_scope_snapshot, created_by, initiated_by_side
      ) VALUES (
-       $1, $2, $3, $4, NULL, $5, $6,
+       $1, $2, $3, $4, $30, $5, $6,
        $7, $8, $9, $10, $11,
        $12, $13, $14::jsonb,
        $15::uuid[], $16, $17,
@@ -2103,7 +2183,7 @@ export async function supersedeOrderInstruction(
        $21, $22,
        $23, $24,
        $25, $26,
-       'requested', $27, $28::jsonb, $29
+       'requested', $27, $28::jsonb, $29, $31
      )`,
     [
       successorId,
@@ -2134,7 +2214,7 @@ export async function supersedeOrderInstruction(
       Boolean(instr.destructive_test_risk),
       instr.execution_stage_at_assessment,
       JSON.stringify(instr.original_scope_snapshot ?? {}),
-      actor.id,
+      actor.id,successorTicketId,instr.initiated_by_side,
     ],
   );
 
@@ -2154,7 +2234,7 @@ export async function supersedeOrderInstruction(
     reason: input.reason,
   });
   await appendInstructionVersion(db, successorId, instr.org_id, "created_from_supersede", "requested", actor, {
-    supersedes_instruction_id: instructionId,
+    ticket_id: successorTicketId, supersedes_instruction_id: instructionId,
     reason: input.reason,
   });
 
@@ -2167,6 +2247,7 @@ export async function supersedeOrderInstruction(
     superseded_id: instructionId,
     successor_id: successorId,
     successor_public_no: successorPublicNo,
+    successor_ticket_id: successorTicketId,
     status: "requested" as const,
   };
 }
@@ -2422,11 +2503,12 @@ export async function getStaffInstructionDetail(db: DB, actor: Actor, instructio
               o.merchant_instance_id, o.legal_entity_id,
               k.public_no AS ticket_public_no, k.state AS ticket_state,
               c.amount_cents AS charge_amount_cents, c.voided_at AS charge_voided_at,
-              c.applied_payment_id AS charge_paid_payment_id
+              c.applied_payment_id AS charge_paid_payment_id,
+              ${instructionPaymentSql()} AS charge_payment_state
        FROM order_inspection_instructions i
        JOIN orders o ON o.id = i.order_id
        LEFT JOIN tickets k ON k.id = i.ticket_id
-       LEFT JOIN charge_items c ON c.id = i.supplemental_charge_item_id
+       ${instructionChargeJoins}
        WHERE i.id = $1`,
       [instructionId],
     )

@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import Stripe from "stripe";
+import sharp from "sharp";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
 
 const target = process.env.TEST_DATABASE_URL;
@@ -169,17 +170,31 @@ class Client {
     expected = 200,
     key = randomUUID(),
   ) {
+    const result = await this.send(path, body, method, key);
+    assert.equal(result.status, expected, `${method} ${path} expected ${expected} got ${result.status}: ${JSON.stringify(result.body)}`);
+    return result;
+  }
+
+  // In a race either offer can win. Assert the exact pair and both response
+  // bodies together instead of prescribing the transaction scheduling order.
+  async authorize(offer: {id:string; version:number}) {
+    return this.send("/me/instructions/"+offer.id+"/authorize", {
+      expected_version:offer.version, decision:"accept", confirm_high_risk:true,
+    }, "POST", randomUUID());
+  }
+
+  private async send(path:string, body:unknown, method:string, key:string) {
     const csrf = this.jar.get("qcw_csrf");
     const req = new Request(`${appOrigin}/api/v1${path}`, {
       method,
       headers: {
-        ...(body === undefined ? {} : { "content-type": "application/json" }),
+        ...(body === undefined || body instanceof FormData ? {} : { "content-type": "application/json" }),
         ...(this.jar.size ? { cookie: [...this.jar].map(([k, v]) => `${k}=${v}`).join("; ") } : {}),
         ...(method === "GET" || !csrf ? {} : { "x-csrf-token": csrf }),
         ...(method === "GET" ? {} : { "idempotency-key": key }),
         origin: appOrigin,
       },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: body === undefined ? undefined : body instanceof FormData ? body : JSON.stringify(body),
     });
     const res = await handle(req, path.split("?")[0]);
     for (const h of res.headers.getSetCookie?.() ?? []) {
@@ -192,8 +207,15 @@ class Client {
     }
     const text = await res.text();
     const data = text ? JSON.parse(text) : {};
-    assert.equal(res.status, expected, `${method} ${path} expected ${expected} got ${res.status}: ${text}`);
     return { status: res.status, body: data };
+  }
+
+  async shot() {
+    const bytes = await sharp({ create: { width: 100, height: 80, channels: 3, background: "#175294" } }).png().toBuffer();
+    const form = new FormData();
+    form.set("photo", new Blob([new Uint8Array(bytes)], { type: "image/png" }), "w44-fixture.png");
+    form.set("kind", "shot");
+    return (await this.fetch("/staff/media", form, "POST", 201)).body.id;
   }
 
   async loginEmail(email: string) {
@@ -571,6 +593,19 @@ before(async () => {
 after(async () => {
   await pool.end();
 });
+
+async function assertClaimState(taskId: string | null, canClaim: boolean, canResume = false) {
+  assert(taskId);
+  const desk = (await inspectorAClient.fetch("/staff/desk")).body.tasks;
+  const queue = (await inspectorAClient.fetch("/staff/queue?limit=200")).body.tasks;
+  const detail = (await inspectorAClient.fetch("/staff/inspection-tasks/"+taskId)).body;
+  for (const row of [desk.find((t:any)=>t.id===taskId), queue.find((t:any)=>t.id===taskId), detail]) {
+    assert(row, "Both queue projections and detail must contain the item");
+    assert.equal(row.can_claim, canClaim, "Claim state disagrees: "+JSON.stringify(row.order_blocks));
+    assert.equal(row.can_resume, canResume, "Resume state disagrees: "+JSON.stringify(row.order_blocks));
+    assert.equal(row.blocked, !canClaim && !canResume);
+  }
+}
 
 test("T44-1 (F01 / T131): Approved instruction binds exact task revision, delivers bilingual text & attachments to task read, records immutable read-ack & keeps unrelated SKU untouched", async () => {
   const fx = await createCompiledOrderFixture({ label: "T44-1" });
@@ -976,7 +1011,14 @@ test("T44-3 (32-P / CART-04 / T108 / I18N09 / AI13): Staff complexity proposal, 
       responsibility_party: "customer_requested",
       fee_delta_cents: 4500,
       sla_impact_business_days: 1,
-      proposed_scope_delta: { add_modules: ["lining_zipper_deep_check"] },
+      proposed_scope_delta: {
+        add_modules: ["lining_zipper_deep_check"],
+        fulfillment_checks:[{module_code:"lining_zipper_deep_check",check:{
+          label_en:"Hidden zipper and lining",label_zh:"暗袋拉链及内衬",
+          method_en:"Check that the lining clears the zipper.",method_zh:"检查内衬是否卡住拉链。",
+          result_type:"observation",requires_photo:true,
+        }}],
+      },
       original_text_en: "Down jacket has quilted lining + hidden zippers (+$45.00 USD, +1 business day).",
       staff_note_zh: "羽绒服含内衬与暗袋拉链，需补充报价 +$45.00 USD（+1工作日）。",
     },
@@ -1022,6 +1064,12 @@ test("T44-3 (32-P / CART-04 / T108 / I18N09 / AI13): Staff complexity proposal, 
   const settledDetail = await supportClient.fetch(`/staff/instructions/${propId}`);
   assert.equal(settledDetail.body.instruction.status, "approved");
   assert.equal(settledDetail.body.instruction.applied_at, null);
+  // Payment approval is not the same as binding. Do not let start race
+  // against the approved, named task and permanently lose the paid check.
+  await assertClaimState(fx.taskAId, false);
+  await assertClaimState(fx.taskBId, true);
+  const blockedStart = await inspectorAClient.fetch(`/staff/inspection-tasks/${fx.taskAId}/start`, {revision:1}, "POST", 409);
+  assert.equal(blockedStart.body.error.code, "TASK_UNAVAILABLE");
 
   // Apply to Line A tasks -> records obligation_id, paid_payment_id & adds module `lining_zipper_deep_check`
   const appliedPaid = await whAdminAClient.fetch(`/staff/instructions/${propId}/apply`, {
@@ -1049,6 +1097,70 @@ test("T44-3 (32-P / CART-04 / T108 / I18N09 / AI13): Staff complexity proposal, 
   ).rows[0]!;
   assert.equal(taskBRow.revision, 1);
   assert(!taskBRow.compiled_modules.includes("lining_zipper_deep_check"));
+
+  // A paid module must be executable, not just an extra name in compiled_modules.
+  const schedule = settledDetail.body.instruction.proposed_scope_delta.schedule;
+  assert.equal(schedule.target_count, 1);
+  const deadlines = (await pool.query(
+    `SELECT t.batch_sla_due_at AS task_due, b.batch_sla_due_at AS batch_due, o.sla_due_at AS order_due,
+            other.batch_sla_due_at AS unaffected_due
+     FROM inspection_tasks t JOIN compiled_task_batches b ON b.id = t.compiled_batch_id
+     JOIN orders o ON o.id = b.order_id JOIN inspection_tasks other ON other.id = $2 WHERE t.id = $1`,
+    [fx.taskAId, fx.taskBId],
+  )).rows[0];
+  assert.equal(deadlines.task_due.toISOString(), schedule.proposed_due_at);
+  assert.equal(deadlines.batch_due.toISOString(), schedule.proposed_due_at);
+  assert.equal(deadlines.order_due.toISOString(), schedule.proposed_due_at);
+  assert.equal(deadlines.unaffected_due.toISOString(), schedule.current_due_at);
+
+  const path = `/staff/inspection-tasks/${fx.taskAId}`;
+  await assertClaimState(fx.taskAId, true);
+  const taskView = (await inspectorAClient.fetch(path)).body;
+  const otherView = (await inspectorAClient.fetch(`/staff/inspection-tasks/${fx.taskBId}`)).body;
+  const procedure = taskView.content.checks.find((c: any) => c.key.endsWith("_lining_zipper_deep_check"));
+  assert(procedure?.required && procedure.evidence);
+  assert.equal(procedure.method, "Check that the lining clears the zipper.");
+  assert.equal(procedure.method_zh, "检查内衬是否卡住拉链。");
+  assert(!otherView.content.checks.some((c: any) => c.key === procedure.key));
+  const missing = async () => (await inspectorAClient.fetch(path + "/completeness")).body.missing;
+  assert((await missing()).some((entry: any) => entry.kind === "instruction_ack"));
+  assert((await missing()).some((entry: any) => entry.code === procedure.key));
+  const started = (await inspectorAClient.fetch(path + "/start", { revision: taskView.revision })).body;
+  await inspectorAClient.fetch(path + "/instructions/" + appliedPaid.body.task_bindings[0].id + "/acknowledge", {
+    expected_task_revision: started.revision,
+  });
+  const detail = (await inspectorAClient.fetch(path)).body;
+  const result = {
+    item_key: procedure.key, component: detail.components[0].id, attempt: 1, is_final: true,
+    status: "RECORDED", method: procedure.method, typed_value: "The lining stayed clear of the teeth.",
+  };
+  await inspectorAClient.fetch(path + "/results", {
+    revision: detail.revision, results: [{...result, typed_value: " "}],
+  }, "PUT", 422);
+  const noPhoto = (await inspectorAClient.fetch(path + "/results", {
+    revision: detail.revision, results: [result],
+  }, "PUT")).body;
+  assert((await missing()).some((entry: any) => entry.code === procedure.key && entry.kind === "photo"));
+  assert.equal((await inspectorAClient.fetch(path + "/submit", { revision: noPhoto.revision }, "POST", 409))
+    .body.error.code, "INSPECTION_INCOMPLETE");
+
+  const results = [];
+  for (const member of detail.components) {
+    for (const check of detail.content.checks.filter((c: any) => c.required)) {
+      if (check.component && check.component !== member.id) continue;
+      results.push({
+        item_key: check.key, component: member.id, attempt: 1, status: "RECORDED", method: check.method, is_final: true,
+        typed_value: check.key === procedure.key ? result.typed_value : check.type === "number" ? 12 : check.type === "boolean" ? false : "Observed",
+        ...(check.unit ? { unit: check.unit } : {}),
+        ...(check.evidence ? { evidence_ids: [await inspectorAClient.shot()] } : {}),
+      });
+    }
+  }
+  const saved = (await inspectorAClient.fetch(path + "/results", { revision: noPhoto.revision, results }, "PUT")).body;
+  assert.deepEqual(await missing(), []);
+  await inspectorAClient.fetch(path + "/submit", { revision: saved.revision });
+  assert.equal((await inspectorAClient.fetch(path)).body.state, "SUBMITTED");
+  assert.equal((await inspectorAClient.fetch(`/staff/inspection-tasks/${fx.taskBId}`)).body.revision, 1);
 
   // Late decline/payment guard: declined staff proposal can never become approved or applied
   const declProp = await whAdminAClient.fetch(
@@ -1304,4 +1416,302 @@ test("UX-C04: targeted requests fail closed; the item, warehouse read and applic
   await whAdminAClient.fetch(route+"/apply", {expected_instruction_revision:assess.body.revision});
   assert.deepEqual((await task(fx.taskAId)).applied_instructions.map((r:any)=>r.instruction_id),[instructionId]);
   assert.deepEqual((await task(fx.taskBId)).applied_instructions,[]);
+});
+
+test("UX-C04: a customer assessment binds only the approved item, schedule, responsibility and executable measurement", async () => {
+  const fx = await createCompiledOrderFixture({ label: "C04-assessment" });
+  const path = `/orders/${fx.orderId}/inspection-instructions`;
+  const scope = {target_scope_type:"expected_item", order_line_id:fx.lineAId, expected_item_id:fx.expAId};
+  const submitted = (await custA.client.fetch(path, {
+    ...scope, category:"general_note", body:"Measure the interior pocket opening.", source_locale:"en-US",
+  }, "POST", 201)).body;
+  const id = submitted.instruction_id;
+  const assessPath = "/staff/instructions/" + id + "/assess";
+  const propose = {
+    action:"send_for_customer_authorization", executable_assessment:"executable_as_is",
+    assessment_note_en:"Record the pocket opening without charging the customer.",
+    assessment_note_zh:"记录袋口宽度，不向客户收费。",
+  };
+  const check = {
+    label_en:"Pocket opening", label_zh:"袋口宽度",
+    method_en:"Lay flat and measure the inside opening.", method_zh:"平铺后测量袋口内宽。",
+    result_type:"measurement", unit:"mm", requires_photo:false,
+  };
+  const delta = {
+    add_modules:["pocket_width"], fulfillment_checks:[{module_code:"pocket_width",check}],
+  };
+  const assessment = {
+    ...propose, proposed_scope_delta:delta, responsibility_party:"platform_error",
+    category:"platform_correction", sla_impact_business_days:2,
+  };
+  await supportClient.fetch("/staff/instructions/" + id + "/translations", {
+    direction:"customer_to_staff", translated_text:"请测量内袋袋口宽度。", confirm_translation:true,
+  }, "POST", 201);
+  for (const invalid of [
+    {add_modules:["pocket_width"]},
+    {...delta, add_modules:["other_width"]},
+    {add_modules:["M02"], fulfillment_checks:[{module_code:"M02",check}]},
+    {add_modules:["pocket_width","pocket_width"], fulfillment_checks:[...delta.fulfillment_checks,...delta.fulfillment_checks]},
+    {...delta, remove_modules:["base_inspection"]},
+  ]) {
+    assert.equal((await supportClient.fetch(assessPath, {...assessment, proposed_scope_delta:invalid}, "POST", 422)).body.error.code,
+      "INVALID_REQUEST");
+  }
+  await supportClient.fetch(assessPath, {...propose, action:"approve_now", sla_impact_business_days:1}, "POST", 409);
+  await supportClient.fetch(assessPath, {...assessment, action:"approve_now"}, "POST", 409);
+  await supportClient.fetch(assessPath, {...assessment, executable_assessment:"not_executable_out_of_capability"}, "POST", 409);
+  await supportClient.fetch(assessPath, {...assessment, fee_delta_cents:500, responsibility_party:"customer_requested"}, "POST", 422);
+  await supportClient.fetch(assessPath, {...assessment, retest_required:true}, "POST", 409);
+  const proposal = (await supportClient.fetch(assessPath, assessment)).body;
+  const customer = (await custA.client.fetch(path)).body.instructions.find((i:any) => i.id === id);
+  assert.equal(customer.status, "awaiting_acceptance");
+  assert.equal(customer.responsibility_party, "platform_error");
+  assert.equal(customer.sla_impact_business_days, 2);
+  assert.equal(customer.fee_delta_cents, 0);
+  assert.deepEqual(customer.proposed_scope_delta.fulfillment_checks, delta.fulfillment_checks);
+  assert.equal(customer.proposed_scope_delta.schedule.target_count, 1);
+  const authorizePath = "/me/instructions/" + id + "/authorize";
+  const accept = {decision:"accept", expected_version:proposal.version};
+  assert.equal((await custA.client.fetch(authorizePath, accept, "POST", 422)).body.error.code,
+    "HIGH_RISK_CONFIRMATION_REQUIRED");
+  const auth = (await custA.client.fetch(authorizePath, {...accept, confirm_high_risk:true})).body;
+  assert.equal(auth.status, "approved");
+  const approved = (await custA.client.fetch(path)).body.instructions.find((i:any) => i.id === id);
+  assert.deepEqual(approved.customer_acknowledgements.proposed_scope_delta, customer.proposed_scope_delta);
+  assert.equal(approved.customer_acknowledgements.responsibility_party, "platform_error");
+  assert.equal(approved.supplemental_charge_item_id, null);
+  const taskPath = "/staff/inspection-tasks/" + fx.taskAId;
+  const before = (await inspectorAClient.fetch(taskPath)).body;
+  await inspectorAClient.fetch(taskPath+"/start", {revision:before.revision}, "POST", 409);
+  assert(!before.content.checks.some((c:any) => c.key.endsWith("_pocket_width")));
+  const peer = (await whAdminAClient.fetch(`/staff/orders/${fx.orderId}/instructions/propose`, {
+    ...scope, category:"platform_correction", fee_delta_cents:0, sla_impact_business_days:1,
+    original_text_en:"An alternative schedule.", staff_note_zh:"备选排期。",
+  }, "POST", 201)).body;
+  const applyPath = "/staff/instructions/" + id + "/apply";
+  const payload = {
+    expected_instruction_revision:approved.revision, expected_version:approved.version,
+    task_bindings:[{task_id:fx.taskAId, expected_task_revision:before.revision}],
+  };
+  await whAdminAClient.fetch(applyPath, {...payload, application_mode:"retest_attempt_required"}, "POST", 409);
+  const applied = (await whAdminAClient.fetch(applyPath, payload)).body;
+  assert.equal(applied.task_bindings.length, 1);
+  assert.equal(applied.task_bindings[0].task_id, fx.taskAId);
+  assert.equal((await custA.client.fetch("/me/instructions/" + peer.id + "/authorize", {
+    decision:"accept", expected_version:peer.version, confirm_high_risk:true,
+  }, "POST", 409)).body.error.code, "INSTRUCTION_VERSION_STALE");
+  const after = (await inspectorAClient.fetch(taskPath)).body;
+  const measured = after.content.checks.find((c:any) => c.key.endsWith("_pocket_width"));
+  assert.equal(measured.type, "number");
+  assert.equal(measured.unit, "mm");
+  assert.equal(measured.method, check.method_en);
+  const started = (await inspectorAClient.fetch(taskPath+"/start", {revision:after.revision})).body;
+  const result = {
+    item_key:measured.key, component:after.components[0].id, method:measured.method, attempt:1,
+    status:"RECORDED", typed_value:123, is_final:true, unit:"mm",
+  };
+  await inspectorAClient.fetch(taskPath+"/results", {revision:started.revision, results:[{...result,unit:"cm"}]}, "PUT", 422);
+  await inspectorAClient.fetch(taskPath+"/results", {revision:started.revision, results:[result]}, "PUT");
+  const unrelated = (await inspectorAClient.fetch("/staff/inspection-tasks/"+fx.taskBId)).body;
+  assert(!unrelated.content.checks.some((c:any) => c.key===measured.key));
+  assert.equal(unrelated.revision, 1);
+});
+
+test("UX-C04: only an explicitly scoped executable charge can release a disjoint SKU; older and order-wide payment holds remain", async () => {
+  const fx = await createCompiledOrderFixture({label:"C04 payment scope"});
+  const pathA = "/staff/inspection-tasks/"+fx.taskAId;
+  const pathB = "/staff/inspection-tasks/"+fx.taskBId;
+  const scoped = {target_scope_type:"expected_item", order_line_id:fx.lineAId, expected_item_id:fx.expAId};
+  const delta = {
+    add_modules:["supplement_seam"],
+    fulfillment_checks:[{module_code:"supplement_seam",check:{
+      label_en:"Seam", label_zh:"接缝", method_en:"Inspect the seam.", method_zh:"检查接缝。",
+      result_type:"observation", requires_photo:false,
+    }}],
+  };
+  async function quote(fields:Record<string, unknown>) {
+    const offer = (await whAdminAClient.fetch(`/staff/orders/${fx.orderId}/instructions/propose`, {
+      category:"paid_scope_change", fee_delta_cents:1200,
+      original_text_en:"Review of seam.", staff_note_zh:"检查接缝。", ...fields,
+    }, "POST", 201)).body;
+    const auth = (await custA.client.fetch("/me/instructions/"+offer.id+"/authorize", {
+      expected_version:offer.version, decision:"accept", confirm_high_risk:true,
+    })).body;
+    assert.equal(auth.status,"awaiting_payment");
+    return offer.id;
+  }
+  // Overlapping typed offers now conflict at acceptance. Exercise the
+  // whole-order hold first and then the scoped hold with a legacy co-hold.
+  const whole = await quote({target_scope_type:"order",proposed_scope_delta:delta});
+  const deny = async (path:string) => assert.equal(
+    (await inspectorAClient.fetch(path+"/start", {revision:1}, "POST", 409)).body.error.code, "TASK_UNAVAILABLE");
+  await assertClaimState(fx.taskAId, false);
+  await assertClaimState(fx.taskBId, false);
+  await deny(pathA);
+  await deny(pathB);
+  await custA.client.fetch("/me/instructions/"+whole+"/cancel", {});
+  const exact = await quote({...scoped,proposed_scope_delta:delta});
+  const legacy = await quote(scoped);
+  await assertClaimState(fx.taskBId, false);
+  await deny(pathB);
+  await custA.client.fetch("/me/instructions/"+legacy+"/cancel", {});
+  await assertClaimState(fx.taskAId, false);
+  await assertClaimState(fx.taskBId, true);
+  await deny(pathA);
+  await inspectorAClient.fetch(pathB+"/start", {revision:1});
+  await assertClaimState(fx.taskBId, false, true);
+  assert.equal((await inspectorAClient.fetch(pathB)).body.state, "IN_PROGRESS");
+  assert.equal((await inspectorAClient.fetch(pathA)).body.state, "READY");
+  await deny(pathA);
+  await custA.client.fetch("/me/instructions/"+exact+"/cancel", {});
+  await assertClaimState(fx.taskAId, true);
+  await inspectorAClient.fetch(pathA+"/start", {revision:1});
+});
+
+test("UX-C04: approved deadline-only change holds its item until applied, without blocking another SKU", async () => {
+  const fx = await createCompiledOrderFixture({label:"C04 deadline only"});
+  const pathA = "/staff/inspection-tasks/" + fx.taskAId;
+  const pathB = "/staff/inspection-tasks/" + fx.taskBId;
+  const proposal = (await whAdminAClient.fetch(`/staff/orders/${fx.orderId}/instructions/propose`, {
+    category:"platform_correction", target_scope_type:"expected_item",
+    order_line_id:fx.lineAId, expected_item_id:fx.expAId,
+    fee_delta_cents:0, sla_impact_business_days:1,
+    original_text_en:"Adjust the deadline by 1 business day.", staff_note_zh:"将交期调整 1 个工作日。",
+  }, "POST", 201)).body;
+  const auth = (await custA.client.fetch("/me/instructions/" + proposal.id + "/authorize", {
+    decision:"accept", expected_version:proposal.version, confirm_high_risk:true,
+  })).body;
+  assert.equal(auth.status, "approved");
+  const staffPath = "/staff/instructions/" + proposal.id;
+  const approved = (await supportClient.fetch(staffPath)).body.instruction;
+  assert.equal(approved.applied_at, null);
+  assert.equal(approved.supplemental_charge_item_id, null);
+  assert.deepEqual(Object.keys(approved.proposed_scope_delta), ["schedule"]);
+  const schedule = approved.proposed_scope_delta.schedule;
+  assert.equal(schedule.business_days, 1);
+  assert.equal(schedule.target_count, 1);
+  assert(Date.parse(schedule.proposed_due_at) > Date.parse(schedule.current_due_at));
+  const before = (await inspectorAClient.fetch(pathA)).body;
+  await assertClaimState(fx.taskAId, false);
+  await assertClaimState(fx.taskBId, true);
+  assert.equal((await inspectorAClient.fetch(pathA + "/start", {revision:before.revision}, "POST", 409))
+    .body.error.code, "TASK_UNAVAILABLE");
+  await inspectorAClient.fetch(pathB + "/start", {revision:1});
+  const preview = (await whAdminAClient.fetch(staffPath + "/apply-preview")).body;
+  assert.deepEqual(preview.blockers, []);
+  assert.deepEqual(preview.target_tasks.map((t:any) => t.task_id), [fx.taskAId]);
+  const applied = (await whAdminAClient.fetch(staffPath + "/apply", {
+    expected_instruction_revision:approved.revision, expected_version:approved.version,
+    task_bindings:[{task_id:fx.taskAId, expected_task_revision:before.revision}],
+  })).body;
+  assert.equal(applied.status, "applied");
+  const after = (await inspectorAClient.fetch(pathA)).body;
+  assert.deepEqual(after.content.checks, before.content.checks);
+  const times = (await pool.query(
+    `SELECT a.batch_sla_due_at AS target, b.batch_sla_due_at AS other
+     FROM inspection_tasks a, inspection_tasks b WHERE a.id=$1 AND b.id=$2`,
+    [fx.taskAId, fx.taskBId],
+  )).rows[0];
+  assert.equal(times.target.toISOString(), schedule.proposed_due_at);
+  assert.equal(times.other.toISOString(), schedule.current_due_at);
+  await assertClaimState(fx.taskAId, true);
+  await assertClaimState(fx.taskBId, false, true);
+  await inspectorAClient.fetch(pathA + "/start", {revision:after.revision});
+  assert.equal((await inspectorAClient.fetch(pathA)).body.state, "IN_PROGRESS");
+});
+
+test("UX-C04: concurrent schedule acceptances serialize before approval; the losing version requires a fresh assessment", async () => {
+  const fx = await createCompiledOrderFixture({label:"C04 schedule race"});
+  const offer = async (line:string, item:string, days:number) => (await whAdminAClient.fetch(
+    "/staff/orders/"+fx.orderId+"/instructions/propose", {
+      category:"platform_correction", target_scope_type:"expected_item", order_line_id:line, expected_item_id:item,
+      fee_delta_cents:0, sla_impact_business_days:days,
+      original_text_en:"Adjust the schedule.", staff_note_zh:"调整排期。",
+    }, "POST", 201)).body;
+  const proposals = [await offer(fx.lineAId,fx.expAId,1),await offer(fx.lineBId,fx.expBId,2)];
+  const results = await Promise.all(proposals.map(row=>custA.client.authorize(row)));
+  assert.deepEqual(results.map(r=>r.status).sort(), [200,409]);
+  const winner = results.findIndex(r=>r.status===200);
+  const loser = 1-winner;
+  assert.equal(results[winner].body.status, "approved");
+  assert.equal(results[loser].body.error.code, "INSTRUCTION_VERSION_STALE");
+  const staff = (id:string) => "/staff/instructions/"+id;
+  const detail = async (id:string) => (await supportClient.fetch(staff(id))).body.instruction;
+  const held = await detail(proposals[loser].id);
+  assert.equal(held.status, "awaiting_acceptance");
+  assert.equal(held.authorized_at, null);
+  assert.equal(held.supplemental_charge_item_id, null);
+  const accepted = await detail(proposals[winner].id);
+  assert.equal((await whAdminAClient.fetch(staff(accepted.id)+"/apply", {
+    expected_instruction_revision:accepted.revision,
+  })).body.status, "applied");
+  const stale = await custA.client.authorize(proposals[loser]);
+  assert.equal(stale.status,409);
+  assert.equal(stale.body.error.code,"INSTRUCTION_VERSION_STALE");
+  const replacement = (await supportClient.fetch(staff(held.id)+"/supersede",{
+    expected_revision:held.revision, reason:"Recalculate the approved order deadline.",
+  })).body;
+  const fresh = (await supportClient.fetch(staff(replacement.successor_id)+"/assess", {
+    action:"send_for_customer_authorization", executable_assessment:"executable_as_is",
+    responsibility_party:"platform_error", sla_impact_business_days:held.sla_impact_business_days,
+    assessment_note_en:"Revised schedule after the other change.", assessment_note_zh:"按已生效的变更重新排期。",
+  })).body;
+  const refreshed = await detail(replacement.successor_id);
+  assert.equal(refreshed.proposed_scope_delta.schedule.current_due_at, accepted.proposed_scope_delta.schedule.proposed_due_at);
+  const auth = await custA.client.authorize({id:refreshed.id, version:fresh.version});
+  assert.equal(auth.status,200);
+  assert.equal(auth.body.status,"approved");
+  const second = await detail(refreshed.id);
+  const applied = (await whAdminAClient.fetch(staff(second.id)+"/apply", {
+    expected_instruction_revision:second.revision,
+  })).body;
+  assert.equal(applied.status, "applied");
+  assert.equal(applied.task_bindings[0].task_id, [fx.taskAId,fx.taskBId][loser]);
+  assert.equal((await detail(held.id)).status, "superseded");
+  assert.equal((await detail(accepted.id)).status, "applied");
+});
+
+test("UX-C04: two simultaneous requests for the same task cannot produce two charges; disjoint check-only approvals remain independent", async () => {
+  const fx = await createCompiledOrderFixture({label:"C04 charge race"});
+  const offer = async (code:string, item:string, line:string, fee:number) => (await whAdminAClient.fetch(
+    "/staff/orders/"+fx.orderId+"/instructions/propose", {
+      category:fee?"paid_scope_change":"platform_correction", target_scope_type:"expected_item",
+      expected_item_id:item, order_line_id:line, fee_delta_cents:fee,
+      proposed_scope_delta:{add_modules:[code],fulfillment_checks:[{module_code:code,check:{
+        label_en:"Stitching", label_zh:"缝线", method_en:"Inspect the stitching.",method_zh:"检查缝线。",
+        result_type:"observation",requires_photo:false,
+      }}]},
+      original_text_en:"Inspect the stitching.", staff_note_zh:"检查缝线。",
+    }, "POST", 201)).body;
+  const paid = [await offer("zip_seam",fx.expAId,fx.lineAId,700),await offer("pocket_edge",fx.expAId,fx.lineAId,900)];
+  const attempts = await Promise.all(paid.map(row=>custA.client.authorize(row)));
+  assert.deepEqual(attempts.map(r=>r.status).sort(),[200,409]);
+  const winner = attempts.findIndex(r=>r.status===200);
+  assert.equal(attempts[winner].body.status,"awaiting_payment");
+  assert.equal(attempts[1-winner].body.error.code,"INSTRUCTION_VERSION_STALE");
+  const charges = (await pool.query(
+    `SELECT c.instruction_id, c.id FROM charge_items c WHERE c.instruction_id=ANY($1::uuid[])`,
+    [paid.map(row=>row.id)],
+  )).rows;
+  assert.deepEqual(charges,[{instruction_id:paid[winner].id,id:attempts[winner].body.charge_item_id}]);
+  const orderHolds = (await pool.query(
+    `SELECT object_key FROM order_blocks WHERE order_id=$1 AND reason='instruction_payment_pending' AND resolved_at IS NULL`,
+    [fx.orderId],
+  )).rows;
+  assert.deepEqual(orderHolds,[{object_key:paid[winner].id}]);
+  await custA.client.fetch("/me/instructions/"+paid[winner].id+"/cancel",{});
+  const independent = [await offer("zipper_edge",fx.expAId,fx.lineAId,0),await offer("cuff_edge",fx.expBId,fx.lineBId,0)];
+  const accepted = await Promise.all(independent.map(row=>custA.client.authorize(row)));
+  assert.deepEqual(accepted.map(r=>[r.status,r.body.status]),[[200,"approved"],[200,"approved"]]);
+  for(const [index,row] of independent.entries()) {
+    const path = "/staff/instructions/"+row.id;
+    const preview = (await whAdminAClient.fetch(path+"/apply-preview")).body;
+    assert.deepEqual(preview.blockers,[]);
+    const applied = (await whAdminAClient.fetch(path+"/apply", {
+      expected_instruction_revision:preview.instruction.revision,
+    })).body;
+    assert.equal(applied.task_bindings.length,1);
+    assert.equal(applied.task_bindings[0].task_id,[fx.taskAId,fx.taskBId][index]);
+    assert.equal(applied.status,"applied");
+  }
 });

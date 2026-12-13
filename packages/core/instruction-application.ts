@@ -1,3 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
+import { instructionChargeJoins } from "./customer-order-actions";
+import { checkInstructionBindingOrder, instructionDeltaSchema, planInstructionDelta, requirePreInspectionDelta, validateProcedureTerms, verifyInstructionPlan, type AssessedDelta } from "./instruction-delta";
 import { loadScopedOrderTasks, taskMatchesInstructionScope, type ScopedTaskCandidate } from "./instruction-scope";
 import { z } from "zod";
 import type { DB } from "../db";
@@ -5,7 +8,6 @@ import { verifySemanticFactIntegrity } from "./ai-semantic-guard";
 import { audit, code, guard, lock, one, Problem, uuid, type Actor } from "./common";
 import { resolveRecipientLocale } from "./communications";
 import { assertWarehouseAccess } from "./label-templates";
-import { businessDeadline } from "./orders";
 import {
   appendInstructionVersion,
   detectOrderInstructionExecutionStage,
@@ -16,7 +18,6 @@ import {
   type InstructionTargetScope,
 } from "./order-instructions";
 import { requireStaffPermission } from "./rbac-admin";
-import { resolveCalendarParams } from "./sampling-compiler";
 
 const uuidSchema = z.string().uuid();
 
@@ -70,7 +71,7 @@ export const proposeStaffInstructionSchema = z
       .default("customer_requested"),
     fee_delta_cents: z.number().int().min(-10_000_000).max(10_000_000),
     sla_impact_business_days: z.number().int().min(0).max(30).default(0),
-    proposed_scope_delta: z.record(z.string(), z.unknown()).default({}),
+    proposed_scope_delta: instructionDeltaSchema.default({}),
     original_text_en: z.string().trim().min(4).max(4000),
     staff_note_zh: z.string().trim().min(2).max(4000),
     assessment_note_en: z.string().trim().min(2).max(2000).optional(),
@@ -187,6 +188,37 @@ async function loadLatestPublishedReportVersion(db: DB, orderId: string) {
   ).rows[0] ?? null;
 }
 
+async function confirmedInstructionPayment(db: DB, instr: Record<string, any>) {
+  if (!instr.paid_payment_id || !instr.supplemental_charge_item_id || !instr.payment_confirmed_at) return false;
+  // The quoted instruction, its exact version and the payment must all agree.
+  // A voided/refunded receipt, or another charge in the same org, is not proof.
+  const {rowCount} = await db.query(
+    `SELECT 1 FROM order_inspection_instructions i
+       ${instructionChargeJoins}
+       JOIN payments p ON p.charge_item_id=c.id AND p.id=c.applied_payment_id AND p.id=i.paid_payment_id
+       WHERE i.id=$1 AND i.org_id=$2 AND i.order_id=$3 AND c.voided_at IS NULL
+         AND p.state='succeeded' AND p.amount_cents=c.amount_cents AND p.currency=c.currency
+         AND iq.amount_cents=c.amount_cents AND c.amount_cents=i.fee_delta_cents
+         AND iq.currency=c.currency AND c.currency=i.currency AND c.currency='USD'
+         AND NOT EXISTS (SELECT 1 FROM order_blocks b WHERE b.order_id=i.order_id
+           AND b.reason='instruction_payment_pending' AND b.object_key=i.id::text AND b.resolved_at IS NULL)`,
+    [instr.id, instr.org_id, instr.order_id],
+  );
+  return rowCount === 1;
+}
+
+function requireConfirmedDelta(instr: Record<string, any>, proposed: AssessedDelta, published: boolean) {
+  if (!proposed.add_modules && !instr.sla_impact_business_days) return;
+  const ack = instr.customer_acknowledgements;
+  guard(instr.authorized_at && ack?.confirm_high_risk === true && ack.accepted_version === instr.version &&
+    ack.fee_delta_cents === instr.fee_delta_cents && ack.sla_impact_business_days === instr.sla_impact_business_days &&
+    ack.responsibility_party === instr.responsibility_party &&
+    ack.measurement_spec_version_id === instr.measurement_spec_version_id &&
+    isDeepStrictEqual(ack.proposed_scope_delta, instr.proposed_scope_delta),
+    "INSTRUCTION_REQUIRES_STRUCTURED_ASSESSMENT", "Review and authorize the current checks, price and promised schedule.", 409);
+  requirePreInspectionDelta(proposed, instr.sla_impact_business_days, instr.retest_required, published || instr.post_publish_revision_required);
+}
+
 export async function previewInstructionApplication(
   db: DB,
   actor: Actor,
@@ -241,10 +273,20 @@ export async function previewInstructionApplication(
   const blockers: string[] = [];
   if (instr.status === "applied") blockers.push("INSTRUCTION_ALREADY_APPLIED");
   else if (instr.status !== "approved" || !instr.approved_at) blockers.push("INSTRUCTION_NOT_APPLICABLE");
-  if (Number(instr.fee_delta_cents ?? 0) > 0 && (!instr.paid_payment_id || !instr.payment_confirmed_at)) {
+  if (Number(instr.fee_delta_cents ?? 0) > 0 && !(await confirmedInstructionPayment(db, instr))) {
     blockers.push("INSTRUCTION_PAYMENT_REQUIRED");
   }
   if (eligibleTasks.length === 0) blockers.push("NO_TARGET_TASKS_COMPILED");
+  if(!blockers.length) {
+    try {
+      const { proposed } = await verifyInstructionPlan(db,{id:instr.order_id,sla_due_at:instr.sla_due_at},instr,allTasks);
+      requireConfirmedDelta(instr, proposed, hasPublished);
+      await checkInstructionBindingOrder(db, instr, eligibleTasks);
+    } catch(error) {
+      if(!(error instanceof Problem)) throw error;
+      blockers.push(error.code);
+    }
+  }
 
   const highRisk = isHighRiskInstruction({
     category: String(instr.category),
@@ -419,34 +461,8 @@ export async function applyOrderInstructionToTasks(
       "Supplemental payment obligation must be settled and confirmed before applying this instruction.",
       409,
     );
-    const chargeCheck = (
-      await db.query<{ id: string; voided_at: string | null; applied_payment_id: string | null }>(
-        `SELECT id, voided_at, applied_payment_id
-         FROM charge_items
-         WHERE id = $1 AND org_id = $2`,
-        [verifiedObligationId, instr.org_id],
-      )
-    ).rows[0];
-    guard(
-      chargeCheck && !chargeCheck.voided_at && chargeCheck.applied_payment_id === verifiedPaymentId,
-      "INSTRUCTION_PAYMENT_REQUIRED",
-      "Associated supplemental charge item is missing, voided, or lacks a settled payment.",
-      409,
-    );
-    const openBlock = (
-      await db.query(
-        `SELECT 1 FROM order_blocks
-         WHERE order_id = $1 AND reason = 'instruction_payment_pending' AND object_key = $2 AND resolved_at IS NULL
-         LIMIT 1`,
-        [order.id, instructionId],
-      )
-    ).rowCount;
-    guard(
-      !openBlock,
-      "INSTRUCTION_PAYMENT_REQUIRED",
-      "Order still has an unresolved instruction payment pending block.",
-      409,
-    );
+    guard(await confirmedInstructionPayment(db, instr), "INSTRUCTION_PAYMENT_REQUIRED",
+      "The supplemental quote, charge and payment must match and be fully settled.", 409);
   }
 
   const highRisk = isHighRiskInstruction({
@@ -563,10 +579,14 @@ export async function applyOrderInstructionToTasks(
   }
 
   const slaImpactDays = Number(instr.sla_impact_business_days ?? 0);
-  const { holidays, extraWorkdays } = slaImpactDays > 0 ? await resolveCalendarParams(db) : { holidays: [], extraWorkdays: [] };
-  const addModules: string[] = Array.isArray(instr.proposed_scope_delta?.add_modules)
-    ? (instr.proposed_scope_delta.add_modules as unknown[]).map(String).filter(Boolean)
-    : [];
+  const {proposed,taskDeadlines}=await verifyInstructionPlan(db,order,instr,allOrderTasks);
+  const addModules=proposed.add_modules??[];
+  requireConfirmedDelta(instr, proposed, hasPublished);
+  await checkInstructionBindingOrder(db, instr, selectedTasks);
+  if (addModules.length || slaImpactDays) {
+    guard(input.application_mode==="auto" || input.application_mode==="in_place_task_update",
+      "INSTRUCTION_NOT_APPLICABLE","Use the controlled revision or retest workflow.",409);
+  }
   const measurementSpecId = instr.measurement_spec_version_id
     ? String(instr.measurement_spec_version_id)
     : null;
@@ -622,14 +642,12 @@ export async function applyOrderInstructionToTasks(
     if (mode !== "post_publish_revision_pending") {
       const nextModules = [...new Set([...task.compiled_modules, ...addModules])];
       const nextActiveInstrIds = [...new Set([...task.active_instruction_ids, instructionId])];
-      let nextBatchSlaDueAt = task.batch_sla_due_at;
-      if (slaImpactDays > 0 && task.batch_sla_due_at) {
-        nextBatchSlaDueAt = businessDeadline(
-          new Date(task.batch_sla_due_at),
-          slaImpactDays,
-          holidays,
-          extraWorkdays,
-        ).toISOString();
+      const nextBatchSlaDueAt=taskDeadlines.get(task.task_id)??task.batch_sla_due_at;
+      if(taskDeadlines.has(task.task_id)) {
+        await db.query(`UPDATE dispatch_work_items SET sla_due_at=$2,updated_at=now()
+          WHERE task_domain='inspection' AND inspection_task_id=$1 AND lower(source_entity_id)=$1::uuid::text
+            AND dispatch_status NOT IN ('completed','cancelled')`,
+          [task.task_id,nextBatchSlaDueAt]);
       }
 
       if (task.state === "QA_APPROVED") {
@@ -704,7 +722,10 @@ export async function applyOrderInstructionToTasks(
         hasPublished ? (publishedReport?.id ?? null) : null,
         verifiedObligationId,
         verifiedPaymentId,
-        JSON.stringify(approvedScopeSnapshot),
+        JSON.stringify(addModules.length ? {
+          ...approvedScopeSnapshot,
+          assigned_item: { expected_item_id: task.expected_item_id, item_id: task.item_id },
+        } : approvedScopeSnapshot),
         instr.original_locale,
         instr.original_text,
         instr.staff_translation_locale ?? null,
@@ -759,16 +780,14 @@ export async function applyOrderInstructionToTasks(
     [instructionId, actor.id, verifiedObligationId, JSON.stringify(bindingSnapshot)],
   );
 
-  if (slaImpactDays > 0 && order.sla_due_at && !hasPublished) {
-    const extendedOrderSla = businessDeadline(
-      new Date(order.sla_due_at),
-      slaImpactDays,
-      holidays,
-      extraWorkdays,
-    );
+  if (slaImpactDays && proposed.schedule?.proposed_due_at && !hasPublished) {
+    const batchIds=[...new Set(selectedTasks.map(t=>t.compiled_batch_id).filter(Boolean))];
+    if(batchIds.length) await db.query(`UPDATE compiled_task_batches b SET batch_sla_due_at=(
+      SELECT max(t.batch_sla_due_at) FROM inspection_tasks t WHERE t.compiled_batch_id=b.id AND t.state<>'VOID'
+    ) WHERE b.id=any($1::uuid[]) AND b.org_id=$2 AND b.order_id=$3`,[batchIds,order.org_id,order.id]);
     await db.query(
       `UPDATE orders SET sla_due_at = $2, revision = revision + 1 WHERE id = $1`,
-      [order.id, extendedOrderSla.toISOString()],
+      [order.id, proposed.schedule.proposed_due_at],
     );
   }
 
@@ -931,9 +950,10 @@ export async function proposeStaffOrderInstruction(
       state: string;
       created_by: string;
       paid_at: string | null;
+      sla_due_at:string|null;
       revision: number;
     }>(
-      `SELECT id, org_id, public_no, state, created_by, paid_at, revision
+      `SELECT id, org_id, public_no, state, created_by, paid_at, sla_due_at, revision
        FROM orders WHERE id = $1 FOR UPDATE`,
       [orderId],
     )
@@ -1000,9 +1020,17 @@ export async function proposeStaffOrderInstruction(
         ? "requires_new_retest"
         : "executable_as_is";
 
+  validateProcedureTerms(input.proposed_scope_delta,input.category,input.fee_delta_cents,effectiveResponsibility==="platform_error");
+  if(input.category==="paid_scope_change"&&effectiveResponsibility!=="platform_error")
+    guard(input.fee_delta_cents!==0,"FEE_WAIVER_APPROVAL_REQUIRED","Request authorized fee-waiver review.",409);
+  requirePreInspectionDelta(input.proposed_scope_delta, input.sla_impact_business_days, retestRequired, postPublishRequired);
+  const {proposed}=await planInstructionDelta(db,order,{...input,order_line_id:resolvedLineId},
+    input.proposed_scope_delta,input.sla_impact_business_days);
   const highRiskFlags = [
     ...new Set([
       ...input.high_risk_flags,
+      ...(input.proposed_scope_delta.add_modules?["additional_checks"]:[]),
+      ...(input.sla_impact_business_days?["deadline_change"]:[]),
       ...(input.fee_delta_cents > 0 ? ["additional_charge"] : []),
       ...(input.fee_delta_cents < 0 ? ["refund_adjustment"] : []),
       ...(retestRequired ? ["execution_already_underway"] : []),
@@ -1061,6 +1089,7 @@ export async function proposeStaffOrderInstruction(
       `[${publicNo}] Supplemental proposal: ${input.category}`,
       quoteExpiresAt,
       JSON.stringify({
+        order_instruction: true,
         instruction_id: instructionId,
         instruction_public_no: publicNo,
         initiated_by_side: "staff",
@@ -1131,7 +1160,7 @@ export async function proposeStaffOrderInstruction(
       effectiveResponsibility,
       retestRequired,
       postPublishRequired,
-      JSON.stringify(input.proposed_scope_delta),
+      JSON.stringify(proposed),
       input.fee_delta_cents,
       input.sla_impact_business_days,
       highRiskFlags,
@@ -1161,6 +1190,8 @@ export async function proposeStaffOrderInstruction(
       category: input.category,
       fee_delta_cents: input.fee_delta_cents,
       responsibility_party: effectiveResponsibility,
+      proposed_scope_delta: proposed,
+      sla_impact_business_days: input.sla_impact_business_days,
       execution_stage: liveStage,
       quote_expires_at: quoteExpiresAt,
     },

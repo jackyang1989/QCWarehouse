@@ -1055,6 +1055,20 @@ test("T40-2: Paid scope change, fee waiver MFA+SoD guard, original-merchant Stri
     await sendSignedWebhook("/webhooks/stripe/stripe-w40-a", processing, WHSEC_A);
     assert.equal((await instructionCard(clientA, fx.orderId, instrId)).charge_payment_state, "processing");
     assert.deepEqual(await instructionActions(clientA, instrId), []);
+    const heldBefore=await instructionCard(clientA,fx.orderId,instrId);
+    const blocked=await Promise.all([
+      clientA.fetch(`/me/instructions/${instrId}/cancel`,{expected_revision:heldBefore.revision},"POST",409),
+      supportClient.fetch(`/staff/instructions/${instrId}/supersede`,{reason:"Do not void an in-flight receipt"},"POST",409),
+    ]);
+    for(const response of blocked) assert.equal(response.body.error.code,"INSTRUCTION_ALREADY_APPROVED_OR_PAID");
+    const heldAfter=await instructionCard(clientA,fx.orderId,instrId);
+    assert.equal(heldAfter.revision,heldBefore.revision);
+    assert.equal(heldAfter.status,"awaiting_payment");
+    assert.equal(heldAfter.charge_voided_at,null);
+    assert.equal(heldAfter.supplemental_charge_item_id,chargeId);
+    assert.equal(heldAfter.superseded_by_id,null);
+    assert.equal((await pool.query(`select 1 from order_blocks where order_id=$1 and reason='instruction_payment_pending'
+      and object_key=$2 and resolved_at is null`,[fx.orderId,instrId])).rowCount,1);
     const failed = makeCheckoutCompletedEvent(sess, ACCT_A);
     Object.assign(failed, {type:"checkout.session.async_payment_failed"});
     Object.assign(failed.data.object, {payment_status:"unpaid"});
@@ -1208,11 +1222,32 @@ test("T40-3: Decline exit options, scope reduction refund, supersede, and starte
     fee_delta_cents: 1200,
     assessment_note_en: "Needle check +$12.00 USD",
   });
-  const superseded = await supportClient.fetch(`/staff/instructions/${supId}/supersede`, {
-    reason: "Re-quoting revised rate",
-    new_body: "Add revised needle check for +$18.00 USD.",
-  });
+  const supersedePath=`/staff/instructions/${supId}/supersede`;
+  const supKey=randomUUID();
+  const replacement={reason:"Re-quoting revised rate",new_body:"Add revised needle check for +$18.00 USD."};
+  const superseded=await supportClient.fetch(supersedePath,replacement,"POST",200,supKey);
+  assert.deepEqual((await supportClient.fetch(supersedePath,replacement,"POST",200,supKey)).body,superseded.body);
+  await supportClient.fetch(supersedePath,replacement,"POST",409);
   assert.notEqual(superseded.body.successor_id, supId);
+  const successorId=superseded.body.successor_id;
+  const priorCard=await instructionCard(clientA,fx.orderId,supId);
+  const successorCard=await instructionCard(clientA,fx.orderId,successorId);
+  assert.equal(priorCard.status,"superseded");
+  assert.equal(priorCard.ticket_id,sup.body.id);
+  assert.equal(priorCard.superseded_by_id,successorId);
+  assert.equal(priorCard.ticket_state,"closed");
+  assert.equal((await clientA.fetch("/cases/"+sup.body.id)).body.state,"closed");
+  assert.equal(successorCard.ticket_id,superseded.body.successor_ticket_id);
+  assert.notEqual(successorCard.ticket_id,priorCard.ticket_id);
+  assert.equal(successorCard.ticket_state,"waiting_internal");
+  assert.equal(successorCard.status,"requested");
+  assert.equal(successorCard.authorized_at,null);
+  assert.equal(successorCard.supplemental_charge_item_id,null);
+  const lineageActions=async()=>((await clientA.fetch("/actions")).body.rows as Array<{id:string;kind:string}>)
+    .filter(row=>[supId,successorId,priorCard.ticket_id,successorCard.ticket_id].includes(row.id));
+  assert.deepEqual(await lineageActions(),[]);
+  await clientA.fetch(`/me/instructions/${supId}/authorize`,
+    {decision:"accept",expected_version:qSup.body.version,confirm_high_risk:true},"POST",409);
   await assert.rejects(
     pool.query(`UPDATE order_instruction_versions SET event_type = 'tamper' WHERE instruction_id = $1`, [supId]),
     /immutable|append-only/i,
@@ -1245,6 +1280,7 @@ test("T40-3: Decline exit options, scope reduction refund, supersede, and starte
     fee_delta_cents: 1800,
     assessment_note_en: "Updated needle check +$18.00 USD",
   });
+  assert.deepEqual((await lineageActions()).map(row=>[row.kind,row.id]),[["instruction",successorId]]);
   const declined = await clientA.fetch(`/me/instructions/${superseded.body.successor_id}/authorize`, {
     decision: "decline",
     expected_version: qSucc.body.version,
@@ -1255,6 +1291,7 @@ test("T40-3: Decline exit options, scope reduction refund, supersede, and starte
   assert.equal(declined.body.exit_action, "keep_original_scope");
   assert.deepEqual(await instructionActions(clientA, superseded.body.successor_id), []);
   assert.deepEqual(await instructionActions(clientA, supId), []);
+  assert.deepEqual(await lineageActions(),[]);
 
   // 3) Inspection already started on Line 1 (while Line 2 remains READY/unstarted)
   const link1 = randomUUID();
@@ -1603,4 +1640,30 @@ test("UX-C04: converted cart charts can be revised and clarified without changin
   await clientA.fetch(`/me/size-charts/${historyCopy.id}/confirm`, {});
   await clientA.fetch(`/orders/${different.orderId}/inspection-instructions`,
     {body:"Use my explicitly confirmed copy", measurement_spec_version_id:historyCopy.id}, "POST", 201);
+});
+
+test("UX-C04: historical waiting cases disappear only with exact successor lineage, not a new staff question",async()=>{
+  const fx=await createPaidOrderFixture("Legacy replacement");
+  const {body:original}=await clientA.fetch(`/orders/${fx.orderId}/inspection-instructions`,
+    {body:"请在原范围内检查封口。",category:"general_note"},"POST",201);
+  const id=original.instruction_id;
+  await supportClient.fetch(`/staff/instructions/${id}/assess`,{
+    action:"send_for_customer_authorization",executable_assessment:"executable_as_is",assessment_note_en:"Please review."});
+  const {body:replacement}=await supportClient.fetch(`/staff/instructions/${id}/supersede`,{reason:"Update original wording."});
+  // Reproduce the historical writer only in this isolated fixture. Never rewrite this row on a GET.
+  await pool.query(`update tickets set state='waiting_customer',resolved_at=null,
+    details=details-'superseded_by_instruction_id' where id=$1`,[original.id]);
+  await pool.query("update order_inspection_instructions set ticket_id=null where id=$1",[replacement.successor_id]);
+  const pending=async()=> (await clientA.fetch("/actions")).body.rows.some((row:any)=>
+    row.kind==="support"&&row.id===original.id);
+  assert.equal(await pending(),false);
+  assert.equal((await clientA.fetch("/cases/"+original.id)).body.state,"waiting_customer");
+  await pool.query(`update tickets set details=details-'instruction_id' where id=$1`,[original.id]);
+  assert.equal(await pending(),true);
+  await pool.query(`update tickets set details=details||jsonb_build_object('instruction_id',$2::text) where id=$1`,[original.id,id]);
+  const current=(await clientA.fetch("/cases/"+original.id)).body;
+  await adminClient.fetch("/staff/tickets/"+original.id+"/events",{
+    kind:"reply",revision:current.revision,body:"Please confirm a separate observation in this conversation.",
+    reply_by:new Date(Date.now()+3600_000).toISOString()});
+  assert.equal(await pending(),true);
 });

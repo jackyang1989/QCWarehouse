@@ -1,3 +1,4 @@
+import { projectInstructionHolds } from "./instruction-delta";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { type DB } from "../db";
@@ -2685,6 +2686,7 @@ export async function listStaffQueue(db: DB, actor: Actor, rawQuery: unknown) {
     )
   ).rows;
 
+  await projectInstructionHolds(db,tasks);
   const paidGaps = await queuePaidScopeGaps(db,tasks);
   return { batches, tasks:tasks.map(task=>({...task,...queueAction(task,actor,paidGaps.get(task.order_line_id))})) };
 }

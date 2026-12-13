@@ -4,6 +4,11 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { Action, ErrorBlock, Panel, request, Tag, useLoad, type Row } from "./ui";
 
+const blankProcedure = {
+  label_en: "", label_zh: "", method_en: "", method_zh: "",
+  result_type: "observation", unit: "cm", requires_photo: true,
+};
+
 export function AdminInstructionsDesk({ actor: _actor }: { actor: Row }) {
   const [statusFilter, setStatusFilter] = useState("");
   const [selectedId, setSelectedId] = useState("");
@@ -26,6 +31,8 @@ export function AdminInstructionsDesk({ actor: _actor }: { actor: Row }) {
   const [assessNoteZh, setAssessNoteZh] = useState("");
   const [feeWaiverApproved, setFeeWaiverApproved] = useState(false);
   const [feeWaiverReason, setFeeWaiverReason] = useState("");
+  const [includeProcedure, setIncludeProcedure] = useState(false);
+  const [procedure, setProcedure] = useState(blankProcedure);
   const [supersedeReason, setSupersedeReason] = useState("");
   const [applicationMode, setApplicationMode] = useState<
     "auto" | "in_place_task_update" | "retest_attempt_required" | "post_publish_revision_queue"
@@ -48,6 +55,8 @@ export function AdminInstructionsDesk({ actor: _actor }: { actor: Row }) {
     setAssessNoteZh("");
     setFeeWaiverApproved(false);
     setFeeWaiverReason("");
+    setIncludeProcedure(false);
+    setProcedure(blankProcedure);
     setSupersedeReason("");
     setApplicationMode("auto");
     setApplyNote("");
@@ -69,6 +78,21 @@ export function AdminInstructionsDesk({ actor: _actor }: { actor: Row }) {
   const previewBlockers: string[] = Array.isArray(applyPreviewLoad.data?.blockers)
     ? applyPreviewLoad.data.blockers
     : [];
+  const assessedChecks: Row[] = Array.isArray(instr?.proposed_scope_delta?.fulfillment_checks)
+    ? instr.proposed_scope_delta.fulfillment_checks : [];
+  const schedule = instr?.proposed_scope_delta?.schedule;
+  const paymentHeld = instr?.status === "awaiting_payment" && !["open", "expired"].includes(instr.charge_payment_state);
+  const procedureCode = "custom_" + String(instr?.id).replaceAll("-", "").slice(0, 18);
+  const additional = includeProcedure && actionChoice !== "reject";
+  const { unit, ...check } = procedure;
+  const platform = responsibility === "platform_error" || instr?.category === "platform_correction";
+  const invalidProcedure = additional && (
+    ![check.label_en, check.label_zh, check.method_en, check.method_zh].every(value => value.trim()) ||
+    actionChoice !== "send_for_customer_authorization" ||
+    !["executable_as_is", "executable_with_fee"].includes(executability) ||
+    Number(feeDeltaDollars)<0 || (platform && Number(feeDeltaDollars)>0) ||
+    (Number(feeDeltaDollars)>0) !== (executability==="executable_with_fee")
+  );
   const liveStage: string = detailLoad.data?.live_execution_stage ?? instr?.execution_stage_at_assessment ?? "pre_inspection";
 
   return (
@@ -178,6 +202,18 @@ export function AdminInstructionsDesk({ actor: _actor }: { actor: Row }) {
                   员工中文译文状态：<strong>{String(instr.staff_translation_status)}</strong>
                   {instr.staff_translation_text ? ` — ${String(instr.staff_translation_text)}` : ""}
                 </p>
+                {assessedChecks.length > 0 && <ul>{assessedChecks.map(({module_code, check}) => check && (
+                  <li key={module_code} style={{overflowWrap:"anywhere"}}>
+                    <strong>{check.label_zh} / {check.label_en}</strong> · {check.method_zh} / {check.method_en}
+                    {" · "}{check.result_type==="measurement"?"实测 ("+check.unit+")":"文字观察"}
+                    {check.requires_photo?" · 须附本项照片":" · 无需照片"}
+                  </li>
+                ))}</ul>}
+                {schedule && <p className="small">
+                  已排目标任务：{schedule.target_count} · 费用变更：{(Number(instr.fee_delta_cents)/100).toFixed(2)} USD ·
+                  时限变更：{schedule.business_days} 个工作日
+                  {schedule.proposed_due_at && <> · 预计整单交期：{new Date(schedule.proposed_due_at).toLocaleString("zh-CN")}</>}
+                </p>}
                 {instr.customer_assessment_locale && (
                   <p className="small muted" style={{ marginTop: 4 }}>
                     客户评估译文（{String(instr.customer_assessment_locale)}）：{" "}
@@ -323,6 +359,39 @@ export function AdminInstructionsDesk({ actor: _actor }: { actor: Row }) {
                       </label>
                     </div>
 
+                    {actionChoice !== "reject" && <fieldset>
+                      <legend>追加检查项目</legend>
+                      <label className="row">
+                        <input type="checkbox" checked={includeProcedure} onChange={(event) => {
+                          setIncludeProcedure(event.target.checked);
+                          if (event.target.checked) setActionChoice("send_for_customer_authorization");
+                        }} />
+                        为目标样品新增必填实测或观察项
+                      </label>
+                      {additional && <>
+                        <p className="small">仅适用于已编译、未开始的单件任务。请人工核对中英文项目、方法和单位，客户授权后还须绑定任务。</p>
+                        <div className="grid2">
+                          <label>项目名称（英文）<input maxLength={120} required value={procedure.label_en}
+                            onChange={e => setProcedure({...procedure, label_en:e.target.value})} /></label>
+                          <label>项目名称（中文）<input maxLength={120} required value={procedure.label_zh}
+                            onChange={e => setProcedure({...procedure, label_zh:e.target.value})} /></label>
+                          <label>执行方法（英文）<textarea maxLength={200} required value={procedure.method_en}
+                            onChange={e => setProcedure({...procedure, method_en:e.target.value})} /></label>
+                          <label>执行方法（中文）<textarea maxLength={200} required value={procedure.method_zh}
+                            onChange={e => setProcedure({...procedure, method_zh:e.target.value})} /></label>
+                          <label>结果类型<select value={procedure.result_type} onChange={e => setProcedure({...procedure, result_type:e.target.value})}>
+                            <option value="observation">文字观察</option><option value="measurement">数值实测</option>
+                          </select></label>
+                          {procedure.result_type === "measurement" && <label>实测单位<select value={unit} onChange={e => setProcedure({...procedure, unit:e.target.value})}>
+                            {["mm","cm","g","kg","count"].map(code => <option key={code} value={code}>{code === "count" ? "个数" : code}</option>)}
+                          </select></label>}
+                        </div>
+                        <label className="row"><input type="checkbox" checked={procedure.requires_photo}
+                          onChange={e => setProcedure({...procedure, requires_photo:e.target.checked})} />要求对应实物和检查项的照片</label>
+                        {invalidProcedure && <p className="small">请填写完整双语定义并选客户授权。增收费用时应选“需补差价”，平台纠错不能加收。</p>}
+                      </>}
+                    </fieldset>}
+
                     <label>
                       评估说明（English / 客户授权依据）
                       <textarea rows={2} value={assessNoteEn} onChange={(e) => setAssessNoteEn(e.target.value)} />
@@ -351,10 +420,21 @@ export function AdminInstructionsDesk({ actor: _actor }: { actor: Row }) {
                     <div className="actions">
                       <Action
                         primary
+                        disabled={detailLoad.refreshing || !!detailLoad.error || invalidProcedure || assessNoteEn.trim().length < 2 ||
+                          !Number.isInteger(Number(slaDays)) || !Number.isFinite(Number(feeDeltaDollars))}
                         run={async () => {
                           await request(`/staff/instructions/${String(instr.id)}/assess`, "POST", {
                             expected_revision: Number(instr.revision),
                             action: actionChoice,
+                            ...(additional ? {
+                              category: platform ? "platform_correction" : "paid_scope_change",
+                              proposed_scope_delta: {
+                                add_modules: [procedureCode],
+                                fulfillment_checks: [{module_code: procedureCode, check: {
+                                  ...check, ...(check.result_type === "measurement" ? {unit} : {}),
+                                }}],
+                              },
+                            } : {}),
                             executable_assessment: executability,
                             responsibility_party: responsibility,
                             fee_delta_cents: Math.round(Number(feeDeltaDollars || 0) * 100),
@@ -388,6 +468,11 @@ export function AdminInstructionsDesk({ actor: _actor }: { actor: Row }) {
                     <div className="notice" style={{ marginTop: 8 }}>
                       <strong>阻塞条件：</strong>
                       <span className="code">{previewBlockers.join(", ")}</span>
+                      {previewBlockers.includes("INSTRUCTION_VERSION_STALE") && <p>
+                        请先核对同单较早的任务绑定和交期。既有付款与授权必须保留，不能重复收费；
+                        如已批准版本无法应用，请在关联工单登记并交由主管与财务核对处理。
+                        <Link href="/admin/tickets">查看工单</Link>
+                      </p>}
                     </div>
                   )}
                   {previewTasks.length > 0 && (
@@ -426,6 +511,9 @@ export function AdminInstructionsDesk({ actor: _actor }: { actor: Row }) {
                       <div className="actions">
                         <Action
                           primary
+                          disabled={detailLoad.refreshing || !!detailLoad.error || applyPreviewLoad.refreshing ||
+                            !!applyPreviewLoad.error || previewBlockers.length>0 ||
+                            (!!schedule && !["auto","in_place_task_update"].includes(applicationMode))}
                           run={async () => {
                             await request(`/staff/instructions/${String(instr.id)}/apply`, "POST", {
                               expected_instruction_revision: Number(instr.revision),
@@ -490,6 +578,8 @@ export function AdminInstructionsDesk({ actor: _actor }: { actor: Row }) {
               {["assessed", "awaiting_acceptance", "awaiting_payment"].includes(String(instr.status)) && (
                 <div className="card" style={{ padding: 10 }}>
                   <strong>作废并生成替代版本 (§91.5)</strong>
+                  {paymentHeld && <p role="status">当前付款正在核验、已结清或状态不明，不能作废重发。请先核对账款。
+                    <button className="button sm" type="button" onClick={detailLoad.reload}>刷新状态</button></p>}
                   <div className="row" style={{ gap: 8, marginTop: 6 }}>
                     <input
                       value={supersedeReason}
@@ -497,10 +587,13 @@ export function AdminInstructionsDesk({ actor: _actor }: { actor: Row }) {
                       placeholder="作废重发原因"
                     />
                     <Action
-                      run={async () => {
+                      idempotent key={String(instr.revision) + ":" + supersedeReason}
+                      disabled={detailLoad.refreshing || !!detailLoad.error || paymentHeld || supersedeReason.trim().length < 2}
+                      run={async (attempt) => {
                         const res = await request(`/staff/instructions/${String(instr.id)}/supersede`, "POST", {
-                          reason: supersedeReason || "Superseded for updated quote",
-                        });
+                          expected_revision: Number(instr.revision),
+                          reason: supersedeReason.trim(),
+                        }, attempt);
                         setSelectedId(String(res.successor_id));
                         setNotice("已作废旧版并生成新版等待重评。");
                         listLoad.reload();

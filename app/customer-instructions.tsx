@@ -6,7 +6,7 @@ import { useLocale } from "./i18n-client";
 import { CustomerSizeChartPanel } from "./customer-size-chart-panel";
 import { instructionModules } from "../packages/core/instruction-scope";
 import { confirmedInstructionSpecs, instructionChargeIsOpen, instructionTarget, linesForInstruction } from "./order-action-targets";
-import { Action, ErrorBlock, Panel, request, Tag, useLoad, type Row } from "./ui";
+import { Action, ErrorBlock, Panel, request, RequestError, Tag, useLoad, type Row } from "./ui";
 
 type Labels=Record<string,[string,string]>;
 const CATEGORY_LABELS: Labels = {
@@ -30,6 +30,10 @@ const LABELS:Labels={
   declined:["Declined","已拒绝"],superseded:["Replaced","已被替换"],expired:["Expired","已过期"],
   pre_inspection:["Before inspection","质检前"],inspection_started:["In progress","质检中"],
   qa_submitted:["Submitted for review","已提交复核"],report_published:["Report published","报告已发布"],
+  customer_requested:["Requested by customer","客户申请"],platform_error:["Platform correction","平台纠错"],
+  shared_clarification:["Joint clarification","双方澄清"],ai_draft:["Draft, pending review","草稿，待复核"],
+  executable_as_is:["Can proceed as assessed","按评估执行"],executable_with_fee:["Fee adjustment","涉及费用调整"],
+  requires_new_retest:["New retest required","须重新复测"],post_publish_revision_only:["Report revision only","仅限报告修订"],
   same_locale:["Not needed","无需翻译"],pending:["Pending","处理中"],manual_required:["Manual review needed","待人工核对"],
   translated:["Translated","已翻译"],confirmed:["Confirmed","已确认"],failed:["Failed","未成功"],none:["None","无"],
   in_place_pre_inspection:["Before inspection","检前更新"],in_progress_append_only:["Added during inspection","检中追加"],
@@ -199,6 +203,17 @@ export function CustomerOrderInstructionsPanel({
             const instrGroup=instr.service_group_id??instrLine?.options?.service_group_id;
             const confirmed=specs.error?[]:confirmedInstructionSpecs(specs.data?.specs,orderId,{...instr,service_group_id:instrGroup});
             const diff=instr.spec_diff_summary;
+            const schedule=instr.proposed_scope_delta?.schedule;
+            const procedures:Row[]=Array.isArray(instr.proposed_scope_delta?.fulfillment_checks)
+              ? instr.proposed_scope_delta.fulfillment_checks : [];
+            const dateText=(value:string)=>new Date(value).toLocaleString(locale,{dateStyle:"medium",timeStyle:"short"});
+            const riskText=locale==="zh-CN"?instr.risk_summary_zh??instr.risk_summary_en:instr.risk_summary_en??instr.risk_summary_zh;
+            const highRisk=instr.high_risk_flags?.length>0 || instr.fee_delta_cents!==0 ||
+              ["paid_scope_change","benchmark_change","spec_correction"].includes(instr.category) ||
+              instr.retest_required || instr.post_publish_revision_required || instr.destructive_test_risk || instr.objective_measurement_only;
+            const needsTranslation=highRisk && !instr.customer_assessment_translation_confirmed_at &&
+              (["pending","ai_draft","manual_required","failed"].includes(instr.customer_assessment_translation_status) ||
+                (instr.customer_assessment_locale==="zh-CN" && (!instr.customer_assessment_translation_status || instr.customer_assessment_translation_status==="none")));
             const attachedSpec=confirmed.find(s=>s.id===instr.measurement_spec_version_id);
             const adjustments: [string,Row][]=[
               [copy("Unit","单位"),diff?.unit_changed],[copy("Measurement basis","测量口径"),diff?.basis_changed],
@@ -247,6 +262,29 @@ export function CustomerOrderInstructionsPanel({
                     </li>)}
                   </ul>}
                 </div>}
+
+                {(procedures.length>0 || schedule || instr.executable_assessment) && (
+                  <div className="small" style={{overflowWrap:"anywhere"}}>
+                    <strong>{copy("Assessment details","评估明细")}</strong>
+                    {instr.executable_assessment && <p>{label(instr.executable_assessment)}
+                      {instr.responsibility_party && " · "+label(instr.responsibility_party)}
+                      {instr.retest_required && " · "+label("retest_attempt_required")}</p>}
+                    {instr.status!=="awaiting_acceptance" && <p>
+                      {copy("Fee adjustment: ","费用变更：")}{(Number(instr.fee_delta_cents)/100).toFixed(2)} USD
+                      {instr.sla_impact_business_days!==0 && " · "+instr.sla_impact_business_days+copy(" business day(s)"," 个工作日")}
+                    </p>}
+                    {riskText && <p>{copy("Risk: ","风险：")}{riskText}</p>}
+                    {procedures.length>0 && <ul>{procedures.map(({module_code,check})=>check && <li key={module_code}>
+                      <strong>{copy(check.label_en,check.label_zh)}</strong> · {copy(check.method_en,check.method_zh)}
+                      {" · "}{check.result_type==="measurement"?copy("Measurement","实测")+" ("+(check.unit==="count"?copy("count","个数"):check.unit)+")":copy("Observation","文字观察")}
+                      {" · "}{check.requires_photo?copy("Photo required","须附照片"):copy("No photo required","无需照片")}
+                    </li>)}</ul>}
+                    {schedule?.target_count>0 && <p>{copy("Affected tasks: ","涉及任务数：")}{schedule.target_count}</p>}
+                    {schedule && schedule.business_days!==0 && <p>{copy("Order deadline: ","整单交期：")}
+                      {schedule.current_due_at && dateText(schedule.current_due_at)+" → "}
+                      {schedule.proposed_due_at?dateText(schedule.proposed_due_at):copy("To be set when scheduled","排期后确定")}</p>}
+                  </div>
+                )}
 
                 {instr.ticket_id && (
                   <p className="small muted">
@@ -351,6 +389,8 @@ export function CustomerOrderInstructionsPanel({
                         : ""}
                     </p>
 
+                    {instr.quote_expires_at && <p className="small">{copy("Offer expires: ","报价有效期至：")}{dateText(instr.quote_expires_at)}</p>}
+                    {needsTranslation && <p role="status">{copy("A translation is pending review. Check back before accepting.","译文待复核，请等待确认后再授权。")}</p>}
                     {instr.assessment_quote_expired?<p role="status">
                       {copy("This assessment expired. Ask support to reissue it or decline the offer below.","本次评估已过期，请联系此工单的客服重新评估，或在下方拒绝本次方案。")}
                     </p>:<div style={{ display: "grid", gap: 4, marginTop: 6 }}>
@@ -402,9 +442,12 @@ export function CustomerOrderInstructionsPanel({
 
                     <div className="actions" style={{ marginTop: 8, flexWrap: "wrap", gap: 8 }}>
                       {!instr.assessment_quote_expired&&<Action
-                        disabled={listLoad.refreshing}
+                        idempotent key={JSON.stringify([key,ack.highRisk,ack.destructive,ack.objective,ack.postPublish])}
+                        disabled={listLoad.refreshing || needsTranslation || !ack.highRisk ||
+                          (instr.destructive_test_risk&&!ack.destructive) || (instr.objective_measurement_only&&!ack.objective) ||
+                          (instr.post_publish_revision_required&&!ack.postPublish)}
                         primary
-                        run={async () => {
+                        run={async (attempt) => {
                           await request(`/me/instructions/${String(instr.id)}/authorize`, "POST", {
                             decision: "accept",
                             expected_version: Number(instr.version),
@@ -412,6 +455,15 @@ export function CustomerOrderInstructionsPanel({
                             confirm_destructive: ack.destructive,
                             confirm_objective_only: ack.objective,
                             confirm_post_publish_revision: ack.postPublish,
+                          },attempt).catch(error=>{
+                            if(error instanceof RequestError && error.code==="INSTRUCTION_VERSION_STALE") {
+                              listLoad.reload();
+                              throw new Error(copy(
+                                "The schedule or task changed, or another accepted change is still pending. Check the linked case and request an updated offer before trying again.",
+                                "任务或交期已更新，或先前确认的变更尚待应用。请通过关联工单申请重新评估，再确认最新报价。",
+                              ));
+                            }
+                            throw error;
                           });
                           setNotice(copy("Authorization saved.","授权已记录。"));
                           listLoad.reload();
@@ -438,14 +490,15 @@ export function CustomerOrderInstructionsPanel({
                       </select>
 
                       <Action
+                        idempotent key={JSON.stringify([key,ack.exitAction,ack.declineReason,locale])}
                         disabled={listLoad.refreshing}
-                        run={async () => {
+                        run={async (attempt) => {
                           await request(`/me/instructions/${String(instr.id)}/authorize`, "POST", {
                             decision: "decline",
                             expected_version: Number(instr.version),
                             exit_action: ack.exitAction,
                             decline_reason: ack.declineReason || copy("Customer declined scope assessment","客户拒绝本次范围评估"),
-                          });
+                          },attempt);
                           setNotice(copy("Instruction declined and original scope/exit option recorded.","已拒绝本次评估，已记录保留原范围或退出的选择。"));
                           listLoad.reload();
                           onChanged?.();
@@ -477,16 +530,17 @@ export function CustomerOrderInstructionsPanel({
                     copy("The current quote could not be verified. Check with support before paying.","无法确认当前报价，付款前请先联系客服。")}</p>}
                 </div>}
 
-                {!(instr.status==="awaiting_payment"&&["processing","settled"].includes(instr.charge_payment_state))&&
+                {!(instr.status==="awaiting_payment"&&!["open","expired"].includes(instr.charge_payment_state))&&
                   ["requested", "clarification", "assessed", "awaiting_acceptance", "awaiting_payment"].includes(
                   String(instr.status),
                 ) && (
                   <div className="actions" style={{ marginTop: 8 }}>
                     <Action
-                      run={async () => {
+                      idempotent disabled={listLoad.refreshing}
+                      run={async (attempt) => {
                         await request(`/me/instructions/${String(instr.id)}/cancel`, "POST", {
                           expected_revision: Number(instr.revision),
-                        });
+                        },attempt);
                         setNotice(copy("Instruction request cancelled.","本次质检要求已取消。"));
                         listLoad.reload();
                         onChanged?.();

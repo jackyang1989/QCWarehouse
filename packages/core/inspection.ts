@@ -1,3 +1,4 @@
+import { assignedInstructionChecks, projectInstructionHolds } from "./instruction-delta";
 import { loadScopedOrderTasks, taskMatchesInstructionScope, type InstructionScope } from "./instruction-scope";
 import { applyPaidScope, assertOriginalPaidScopeValid, hydratePaidTask } from "./paid-scope-recovery";
 import { assignedCommercialVideos, commercialVideoDeliveries, loadCommercialVideoEvidence, purchasedCommercialVideos } from "./commercial-video";
@@ -197,10 +198,25 @@ async function lockedTask(db:DB,actor:Actor,id:string) {
   await inspectionTaskWarehouse(db,id,actor);
   await hydratePaidTask(db,task,true);
   await hydrateReinspection(db,task,actor);
+  await loadInstructionChecks(db,task);
   return task;
 }
 
-type TaskModuleScope = { reinspection?: unknown; commerce_cart_id?: unknown; line_attributes?: unknown; commercial_snapshot?: unknown; compiled_modules?: unknown; functional_test_groups?: number[]; carton_package_id?: string | null };
+type AdditionalChecks = Awaited<ReturnType<typeof assignedInstructionChecks>>;
+async function loadInstructionChecks(db:DB,task:Record<string,any>) {
+  if(!task.id||task.instruction_checks||task.reinspection||task.carton_package_id) return;
+  if(Array.isArray(task.active_instruction_ids)&&!task.active_instruction_ids.length) return;
+  task.instruction_checks=await assignedInstructionChecks(db,task.id);
+}
+
+function taskSpecialChecks(task:TaskModuleScope) {
+  return [
+    ...(task.commerce_cart_id&&!task.carton_package_id?specialInspectionChecks(task.line_attributes):[]),
+    ...(task.instruction_checks??[]),
+  ];
+}
+
+type TaskModuleScope = { instruction_checks?:AdditionalChecks; reinspection?: unknown; commerce_cart_id?: unknown; line_attributes?: unknown; commercial_snapshot?: unknown; compiled_modules?: unknown; functional_test_groups?: number[]; carton_package_id?: string | null };
 
 function taskHasDimensionalChecks(task: TaskModuleScope) {
   if ((task.line_attributes as Record<string, any> | null)?.paid_scope_blocked?.includes("M02")) return false;
@@ -220,7 +236,7 @@ export function executionTemplate(task: TaskModuleScope & { content?: unknown })
       "This carton task does not have a frozen purchased inspection.", 409);
     return { ...template, checks: visual.flatMap(scope => scope.checks), shots: [], order_shots: [] };
   }
-  const specialChecks = task.commerce_cart_id ? specialInspectionChecks(task.line_attributes) : [];
+  const specialChecks = taskSpecialChecks(task);
   if (!purchase && weighing === undefined && !visual.length) return { ...template, checks:[...template.checks,...specialChecks] };
   const dimensional = taskHasDimensionalChecks(task);
   const checks = template.checks.filter(check =>
@@ -324,6 +340,7 @@ export async function evaluateCompleteness(
   db:DB,
   t:{id?:string;group_id?:string|null;content?:unknown;line_attributes?:unknown;declared_fields?:unknown}&Record<string,any>
 ):Promise<{ok:boolean;missing:MissingCompletenessItem[]}> {
+  await loadInstructionChecks(db,t);
   const template=executionTemplate(t);
   const fixedPointIds = new Set(t.commerce_cart_id ? purchasedMeasurement(t.line_attributes,t.commercial_snapshot)?.points.map(point => point.point_id) : []);
   const weighing = t.commerce_cart_id ? purchasedWeighing(t.line_attributes) : undefined;
@@ -360,7 +377,7 @@ export async function evaluateCompleteness(
     `select id,component,shot_code from media_assets where task_id=$1 and status='ready' and kind<>'commercial_photo' and shot_code is not null`,
     [t.id]
   )).rows;
-  const specialKeys = new Set(t.commerce_cart_id && !t.carton_package_id ? specialInspectionChecks(t.line_attributes).map(check => check.key) : []);
+  const specialKeys = new Set(taskSpecialChecks(t).map(check => check.key));
   const visualResultIds = allResults.filter(row => row.is_final && (visualChecks.has(row.item_key) || specialKeys.has(row.item_key))).map(row => row.id);
   const visualPhotoResultIds = new Set((await loadVisualPhotos(db, visualResultIds)).map(photo => photo.result_id));
 
@@ -642,7 +659,7 @@ export async function evaluateCompleteness(
 export async function checkTaskCompleteness(db:DB,actor:Actor,id:string) {
   role(actor,"inspector","reviewer","warehouse_admin","super_admin","support");
   const warehouses=await resolveScopedWarehouses(db,actor);
-  const t=await one(db,`select t.id,t.order_line_id,t.revision,t.group_id,t.template_version_id,t.compiled_modules,t.functional_test_groups,t.carton_package_id,carton.code carton_code,v.content,t.sampling_plan_version_id,o.commerce_cart_id,o.commercial_snapshot,o.paid_at,
+  const t=await one(db,`select t.id,t.order_line_id,t.revision,t.group_id,t.template_version_id,t.active_instruction_ids,t.compiled_modules,t.functional_test_groups,t.carton_package_id,carton.code carton_code,v.content,t.sampling_plan_version_id,o.commerce_cart_id,o.commercial_snapshot,o.paid_at,
     l.attributes line_attributes,e.declared_fields,
     task_scope.warehouse_id task_warehouse_id,${inspectionWarehouseAllowed("$2")} warehouse_allowed
     from inspection_tasks t join template_versions v on v.id=t.template_version_id
@@ -1156,7 +1173,9 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
   // The order-wide sale record can contain another sample's demonstrations
   // or unverified recovery material. It is evidence for the server, not work
   // instructions. Only the hydrated current assignment supplies video slots.
+  await projectInstructionHolds(db, [t]);
   const visible={...t};
+  delete visible.instruction_checks; // Public task content includes the rendered procedure, not hydration state.
   const sale=t.commercial_snapshot;
   if(frozenModuleCoverage(t.line_attributes,"M10") || sale?.commercial_videos ||
       (Array.isArray(sale?.groups) && sale.groups.some((g:Record<string,unknown>)=>g?.commercial_videos))) {
@@ -1264,8 +1283,13 @@ export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
     guard(!wi.current_assignee_id || wi.current_assignee_id===actor.id,"TASK_ASSIGNED_TO_OTHER","This task is assigned to another inspector.",403);
   }
   if(t.reinspection) await requireReinspectionDispatch(db,id,actor);
-  const blocked=(await db.query(`select 1 from order_blocks where order_id=$1 and resolved_at is null
-    and ($2::uuid is null or reason<>'report_correction_freeze' or object_key is distinct from $2::uuid::text) limit 1`,[t.order_id,t.reinspection_case_id])).rowCount;
+  const blocks=(await db.query<{reason:string;object_key:string|null}>(
+    `select reason,object_key from order_blocks where order_id=$1 and resolved_at is null
+      and ($2::uuid is null or reason<>'report_correction_freeze' or object_key is distinct from $2::uuid::text)`,
+    [t.order_id,t.reinspection_case_id])).rows;
+  const projection = {id:t.id, order_id:t.order_id, state:t.state, order_blocks:blocks.map(b=>b.reason), instruction_application_pending:false};
+  await projectInstructionHolds(db, [projection]);
+  const blocked = projection.order_blocks.length > 0 || projection.instruction_application_pending;
   await assertCartonTaskAccess(db,actor,t);
   guard(t.state==="READY" && ((!t.reinspection && !t.reinspection_case_id && t.order_state==="queued") || taskOrderAllowsResults(t)) && !blocked,"TASK_UNAVAILABLE","The task is already claimed or blocked.");
   if (!t.reinspection && !t.carton_package_id && t.commerce_cart_id && purchasedVisualInspections(t.line_attributes).length) {
@@ -1349,7 +1373,7 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
   guard(t.state==="IN_PROGRESS" && t.assignee_id===actor.id && taskOrderAllowsResults(t),"TASK_UNAVAILABLE","This task is not assigned to you.");
   const template=executionTemplate(t),members=await components(db,t);
   const visualChecks = new Map(assignedVisualInspections(t).flatMap(scope => scope.checks).map(check => [check.key, check]));
-  const specialKeys = new Set(t.commerce_cart_id && !t.carton_package_id ? specialInspectionChecks(t.line_attributes).map(check => check.key) : []);
+  const specialKeys = new Set(taskSpecialChecks(t).map(check => check.key));
 
   const weighing = t.commerce_cart_id ? purchasedWeighing(t.line_attributes) : undefined;
   if (weighing && t.compiled_modules?.includes("M05") &&

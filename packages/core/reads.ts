@@ -1,3 +1,4 @@
+import { projectInstructionHolds } from "./instruction-delta";
 import type { DB } from "../db";
 import { z } from "zod";
 import { instructionChargeJoins, instructionPaymentSql, openMismatchSql, receiptDecisionSql } from "./customer-order-actions";
@@ -368,6 +369,16 @@ export async function customerActions(db:DB,actor:Actor,page?:number) {
         where ic.ticket_id=k.id and ic.state=$3) decision_required) incident
       where k.org_id=$1 and (incident.decision_required or (k.state='waiting_customer'
         and not exists(select 1 from actionable_instructions i where i.ticket_id=k.id and i.order_id=k.order_id)
+        and not exists(
+          select 1 from order_inspection_instructions old_i
+          join order_inspection_instructions successor on successor.id=old_i.superseded_by_id
+            and successor.org_id=old_i.org_id and successor.order_id=old_i.order_id and successor.id<>old_i.id
+          join order_instruction_versions v on v.instruction_id=successor.id and v.org_id=successor.org_id
+            and v.event_type='created_from_supersede' and v.snapshot->>'supersedes_instruction_id'=old_i.id::text
+          where old_i.ticket_id=k.id and old_i.org_id=k.org_id and old_i.order_id=k.order_id and old_i.status='superseded'
+            and k.details->>'instruction_id'=old_i.id::text
+            and not exists(select 1 from ticket_events newer where newer.ticket_id=k.id and newer.actor_type='staff'
+              and newer.kind='message' and newer.created_at>v.created_at))
         and not exists(select 1 from open_mismatches m where m.order_id=k.order_id and k.category='receipt_mismatch'
           and k.details->>'expected_item_id'=m.expected_id::text and k.details->>'item_id'=m.item_id::text)))
     union all select s.id,'scope','scope_review',o.public_no,null,
@@ -1152,6 +1163,7 @@ export async function warehouseDesk(db:DB,actor:Actor) {
         or (t.reinspection_case_id is null and (o.state in ('queued','inspecting','qa_review','on_hold')
           or (t.carton_package_id is not null and o.state in ('awaiting_samples','samples_ready')))))
     order by ${queueOrderSql}`,[await resolveScopedWarehouses(db,actor)])).rows:[];
+  await projectInstructionHolds(db,tasks);
   const paidGaps=await queuePaidScopeGaps(db,tasks);
   for(const task of tasks) Object.assign(task,queueAction(task,actor,paidGaps.get(task.order_line_id)));
   Object.assign(metrics,{

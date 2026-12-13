@@ -902,8 +902,10 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
         {data.paused&&` · ${data.qa_return_handover_required===true
           ? say("复核退回：待主管重派并扫码接班。","QA return: supervisor reassignment and scan required.")
           : `${locale==="zh-CN"?"派工暂停、交接或关闭":"Dispatch paused, handing over or closed"} ${data.pause_reason??""}`}`}
-        {data.order_blocks?.length>0&&` · ${data.order_blocks.join(" / ")}`}
-        {data.blocked&&!paidScopeBlocked&&!data.order_blocks?.length&&!data.paused&&` · ${data.order_state}`}
+        {data.instruction_application_pending&&" · "+say("请主管先绑定已批准的变更，再开检。","Ask a supervisor to apply the approved change before starting.")}
+        {data.order_blocks?.length>0&&" · "+data.order_blocks.map((reason:string) =>
+          reason==="instruction_payment_pending"?say("等待补款","Awaiting supplemental payment"):reason).join(" / ")}
+        {data.blocked&&!data.instruction_application_pending&&!paidScopeBlocked&&!data.order_blocks?.length&&!data.paused&&` · ${data.order_state}`}
       </div>}
       {(data.skill_ready===false||data.calibration_ready===false)&&<p className="notice warning">
         {locale==="zh-CN"?"本批次编译时资质或设备校准未齐。正式现场开工前须核实，不得将任务领取当作资质批准。":"Batch qualifications or calibration were incomplete at compilation. Claiming does not approve on-site work."}
