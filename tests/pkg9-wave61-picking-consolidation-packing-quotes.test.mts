@@ -825,11 +825,13 @@ test("T61-3 (R07 / §62.1 Prepaid Label & Switches): Channel defaults/MFA toggle
   const customerQuote=await custA.client.fetch(`/quotes/${prepaidQuoteId}`);
   const orderQuote=await custA.client.fetch(`/orders/${uninspOrd.orderId}/quotes/${prepaidQuoteId}`);
   const batchQuote=(await custA.client.fetch(`/dispatch-batches/${prepaidBatchId}`)).body.quotes.find((quote:{id:string})=>quote.id===prepaidQuoteId);
+  const shipmentQuote=(await custA.client.fetch("/me/outbound-shipments")).body.items.find((item:{job:{id:string}})=>item.job.id===preJobId)?.active_quote;
   const customerOrder=await custA.client.fetch(`/orders/${uninspOrd.orderId}`);
   assert.equal(customerQuote.body.unified_dispatch_billing,true);
   assert.equal(orderQuote.body.unified_dispatch_billing,true);
   assert.equal(customerOrder.body.quotes.find((quote:{id:string})=>quote.id===prepaidQuoteId)?.unified_dispatch_billing,true);
-  for (const quote of [customerQuote.body,orderQuote.body,batchQuote]) {
+  for (const quote of [customerQuote.body,orderQuote.body,batchQuote,shipmentQuote]) {
+    assert.equal(quote.id,prepaidQuoteId);
     assert.equal(quote.snapshot.billing_mode,"prepaid_seller_label");
     assert.equal(quote.snapshot.parcels[0].amount_cents,0);
     assert.equal(quote.amount_cents,preQuoted.body.quote.amount_cents);

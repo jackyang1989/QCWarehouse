@@ -14,7 +14,7 @@ import {
   uuid,
   type Actor,
 } from "./common";
-import { checkCurrentAddressSelection, sameItems } from "./dispatch";
+import { checkCurrentAddressSelection, customerDispatchQuoteSnapshot, sameItems } from "./dispatch";
 import {
   convertCnyCentsToUsdCents,
   issueFormalDispatchFreightQuote,
@@ -1081,10 +1081,12 @@ async function loadJobFullDetail(db: DB, jobRow: Record<string, unknown>, includ
   const quote = jobRow.active_quote_version_id
     ? (
         await db.query<Record<string, unknown>>(
-          `SELECT id, batch_id, revision, freight_quote_snapshot_id, snapshot, amount_cents, expires_at::text, accepted_at::text
-           FROM dispatch_quote_versions
-           WHERE id = $1`,
-          [jobRow.active_quote_version_id],
+          `SELECT q.id, q.batch_id, q.revision, q.freight_quote_snapshot_id,
+                  ${customer ? customerDispatchQuoteSnapshot : "q.snapshot"} snapshot,
+                  q.amount_cents, q.expires_at::text, q.accepted_at::text
+           FROM dispatch_quote_versions q JOIN dispatch_batches b ON b.id=q.batch_id
+           WHERE q.id=$1 AND b.id=$2 AND b.org_id=$3`,
+          [jobRow.active_quote_version_id,batchId,jobRow.org_id],
         )
       ).rows[0] ?? null
     : null;
