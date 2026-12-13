@@ -878,7 +878,7 @@ test("PKG-3 Wave 18 (TASK-191): AI providers, encrypted secrets, capability prob
   await pool.query("update ai_provider_instances set daily_budget_cents=500,monthly_budget_cents=5000 where id=$1",
     [compatInstId]);
 
-  async function recovered(opts: { fallback?: boolean; rateId?: string|null; wrongAttempt?: boolean; wrongHold?: boolean } = {}) {
+  async function recovered(opts: { fallback?: boolean; rateId?: string|null; wrongAttempt?: boolean; wrongHold?: boolean; internal?: boolean } = {}) {
     const job = randomUUID(), model = opts.fallback ? compatModelId : officialModelId;
     const instance = opts.fallback ? compatInstId : endpoint.instance_id;
     const rateId = opts.rateId === undefined ? (opts.fallback ? fallbackRateId : endpoint.rate_id) : opts.rateId;
@@ -887,9 +887,10 @@ test("PKG-3 Wave 18 (TASK-191): AI providers, encrypted secrets, capability prob
       `insert into ai_translation_jobs(id,idempotency_key,request_hash,purpose_code,tenant_scope_key,
          entity_type,entity_id,source_locale,target_locale,route_version_id,prompt_version_id,glossary_hash,
          cost_center,status,attempts,created_by)
-       values($1,$2,$3,$4,'w18','category_label_draft',$5,'en-US','zh-CN',$6,$7,$3,
+       values($1,$2,$3,$4,$9,'category_label_draft',$5,'en-US','zh-CN',$6,$7,$3,
          'operating_expense','unknown_outcome',1,$8)`,
-      [job, randomUUID(), sha256(job), purpose, randomUUID(), route.id, prompt.id, endpoint.created_by]);
+      [job, randomUUID(), sha256(job), purpose, randomUUID(), route.id, prompt.id, endpoint.created_by,
+        opts.internal ? "internal:staff" : "w18"]);
     const event = (await pool.query(
       `insert into outbox_events(type,payload,pool,outcome_state)
        values('ai.translate',$1,'translation_batch','unknown_outcome') returning id`, [{job_id:job,purpose_code:purpose}])).rows[0];
@@ -1325,6 +1326,128 @@ test("PKG-3 Wave 18 (TASK-191): AI providers, encrypted secrets, capability prob
       billing_period:"2026-11",billed_cents:3},"POST",409);
     assert.equal(await reviewCount(confirmed),1);
     assert.deepEqual(await status(confirmed),{status:"settled",settled_cents:15});
+  });
+
+  const verified = async (cents: number, fallback = false) => {
+    const h = await recovered({fallback, internal: true});
+    const line = proposedLine(h, cents);
+    const { submission } = await finance.fetch(stagePath, line, "POST", 201);
+    const approved = await admin1.fetch(reviewPath, decision(line, submission.submission_id), "POST", 201);
+    assert.equal(approved.review.status, "manual_verified");
+    return { h, line, command: { instance_id: h.instance_id, reservation_id: h.reservation_id, evidence_id: approved.evidence_id } };
+  };
+  // As in A08, the provider side is synthetic. Exercise the real finance
+  // handlers against the worker's atomic reservation + receipt shape.
+  const verifiedReceipt = (h: Hold, cents: number|null, request: string|null, fallback = false, currency = "USD") =>
+    transaction(async db => {
+      const changed = await db.query(`update ai_budget_reservations
+        set status=case when $2::int is null then 'unknown_pending' when $2=0 then 'released' else 'settled' end,
+            settled_cents=$2, settled_at=case when $2::int is null then null else clock_timestamp() end
+        where id=$1 and status='unknown_pending'`, [h.reservation_id, cents]);
+      assert.equal(changed.rowCount, 1);
+      return (await db.query(`insert into ai_invocations (
+          attempt_key, logical_task_id, reservation_id, instance_id, model_id, rate_version_id, purpose_code,
+          invocation_kind, environment, actor_user_id, entity_type, entity_id, cost_center, cost_attribution_id,
+          source_locale, target_locale, provider_request_id, used_fallback_route, status, usage_source,
+          input_tokens, output_tokens, cost_cents, cost_status, currency)
+        select $1,j.id,$3,p.id,$5,$6,j.purpose_code,'production_translation',p.environment,j.created_by,
+          j.entity_type,j.entity_id,j.cost_center,j.cost_attribution_id,j.source_locale,j.target_locale,$7,$8,
+          case when $9::int is null then 'timeout_unknown' else 'succeeded' end,
+          case when $9::int is null then 'unknown' else 'provider_reported' end,
+          case when $9::int is not null then 120 end, case when $9::int is not null then 45 end, $9,
+          case when $9::int is null then 'unknown_pending' else 'estimated' end, $10
+        from ai_translation_jobs j join ai_provider_instances p on p.id=$4 where j.id=$2 returning *`,
+      [h.key,h.job,h.reservation_id,h.instance_id,h.model,h.rateId,request,fallback,cents,currency])).rows[0];
+    });
+
+  await suite.test("A14: manual verification survives a late estimate or unknown usage until separately reconciled", async () => {
+    const calls = mockUpstreamCalls;
+    for (const [actual, estimate, fallback] of [[17,3,false], [0,null,true], [5,0,false]] as const) {
+      const { h, line, command } = await verified(actual, fallback);
+      const raw = await verifiedReceipt(h, estimate, estimate === null ? null : line.provider_attempt_ref, fallback);
+      const dates = async () => (await pool.query(`select period_day::text, period_month, settled_at::text
+        from ai_budget_reservations where id=$1`,[h.reservation_id])).rows[0];
+      const prior = await dates();
+      const posted = await open(h);
+      assert.ok(posted, "a real receipt cannot hide independently verified, unconsumed evidence");
+      assert.equal(posted.reconciliation_state, "ready");
+      assert.equal(posted.evidence_source, "manual_verified");
+      assert.equal(posted.evidence_id, command.evidence_id);
+      assert.equal(posted.receipt_invocation_id, raw.id);
+      assert.equal(posted.receipt_cost_status, raw.cost_status);
+      assert.equal(posted.receipt_cost_cents, estimate);
+      assert.equal(posted.can_submit_evidence, false);
+      assert.equal(posted.pending_submission, null);
+      assert.ok(!JSON.stringify(posted).includes(line.provider_attempt_ref));
+      assert.ok(!JSON.stringify(posted).includes(sha256(line.provider_attempt_ref)));
+      assert.equal((await status(h)).settled_cents, estimate);
+      await finance.fetch(reconcile, {instance_id:h.instance_id,invocation_id:raw.id,
+        billing_period:line.billing_period,billed_cents:actual}, "POST", 409);
+      await reviewer.fetch(reconcile, command, "POST", 403);
+      await finance.fetch(reconcile, {...command,evidence_id:randomUUID()}, "POST", 409);
+      const before = (await finance.fetch("/staff/admin/ai/overview")).metrics;
+      const attempts = await Promise.all([simultaneous(finance, reconcile, command), simultaneous(admin1, reconcile, command)]);
+      assert.deepEqual(attempts.map(r=>r.status).sort(), [201,409]);
+      const { adjustment } = attempts.find(r=>r.status===201)!.data;
+      assert.equal(adjustment.invocation_id, null);
+      assert.equal(adjustment.evidence_id, command.evidence_id);
+      assert.equal(adjustment.provider_invoice_ref, line.provider_invoice_ref);
+      assert.equal(adjustment.billing_period, line.billing_period);
+      assert.equal(adjustment.currency, "USD");
+      assert.equal(adjustment.billed_cents, actual);
+      assert.equal(await open(h), undefined);
+      assert.deepEqual(await status(h), {status:actual ? "settled" : "released", settled_cents:actual});
+      const next = await dates();
+      assert.ok(next.settled_at);
+      assert.deepEqual(next, {...prior,settled_at:prior.settled_at ?? next.settled_at});
+      assert.deepEqual((await pool.query("select * from ai_invocations where id=$1", [raw.id])).rows[0], raw);
+      const current = (await finance.fetch("/staff/admin/ai/invocations")).invocations.find((v:any)=>v.id===raw.id);
+      assert.equal(current.receipt_cost_status, raw.cost_status);
+      assert.equal(current.cost_status, "reconciled");
+      const after = (await finance.fetch("/staff/admin/ai/overview")).metrics;
+      assert.equal(after.total_calls, before.total_calls);
+      assert.equal(after.reconciled_billed_cents, before.reconciled_billed_cents + actual);
+      assert.equal(after.estimated_cost_cents, before.estimated_cost_cents - (estimate ?? 0));
+      assert.equal(after.unknown_pending_count, before.unknown_pending_count - Number(estimate === null));
+      const log = (await pool.query("select after from audit_events where action='ai_cost_reconciled' and entity_id=$1",
+        [adjustment.id])).rows;
+      assert.equal(log.length, 1);
+      assert.equal(log[0].after.receipt_invocation_id, raw.id);
+      assert.equal(log[0].after.receipt_cost_cents, estimate);
+      assert.ok(!JSON.stringify(log).includes(line.provider_attempt_ref));
+    }
+    assert.equal(mockUpstreamCalls,calls);
+  });
+
+  await suite.test("A15: a verified line cannot be bypassed with a free-form invocation or invoice header", async () => {
+    const { h, line, command } = await verified(11);
+    const raw = await verifiedReceipt(h, null, "req-mismatched");
+    const legacy = {instance_id:h.instance_id,billing_period:line.billing_period,billed_cents:41};
+    await finance.fetch(reconcile, {...legacy,invocation_id:raw.id}, "POST", 409);
+    await finance.fetch(reconcile, {...legacy,provider_invoice_ref:line.provider_invoice_ref.toLowerCase()}, "POST", 409);
+    const conflict = await open(h);
+    assert.equal(conflict.reconciliation_state, "receipt_reference_conflict");
+    assert.equal(conflict.can_submit_evidence, false);
+    assert.ok(!JSON.stringify(conflict).includes("req-mismatched"));
+    await finance.fetch(reconcile, command, "POST", 409);
+    assert.deepEqual(await status(h), {status:"unknown_pending",settled_cents:null});
+    assert.deepEqual((await pool.query("select * from ai_invocations where id=$1",[raw.id])).rows[0],raw);
+    assert.equal((await pool.query(`select 1 from ai_cost_reconciliation_adjustments
+      where reservation_id=$1 or invocation_id=$2`,[h.reservation_id,raw.id])).rowCount,0);
+  });
+
+  await suite.test("A16: a conflicting key, route, rate or currency cannot authorize a verified adjustment", async () => {
+    for (const mismatch of ["key", "leg", "rate", "currency"]) {
+      const { h, command } = await verified(13);
+      const other = mismatch==="key" ? {...h,key:h.key.replace(":a1:",":a2:")}
+        : mismatch==="rate" ? {...h,rateId:otherRateId} : h;
+      const raw = await verifiedReceipt(other, null, null, mismatch==="leg", mismatch==="currency" ? "EUR" : "USD");
+      assert.notEqual((await open(h))?.reconciliation_state, "ready");
+      await finance.fetch(reconcile, command, "POST", 409);
+      await finance.fetch(reconcile, {instance_id:h.instance_id,invocation_id:raw.id,billed_cents:1,
+        billing_period:"2026-11"}, "POST", 409);
+      assert.deepEqual(await status(h), {status:"unknown_pending",settled_cents:null});
+    }
   });
 
   await suite.test("A09: a proven no-charge line frees capacity under the same lock; actuals can exceed the original cap", async () => {

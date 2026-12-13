@@ -1445,6 +1445,8 @@ export async function runSyntheticTranslationTest(
 // The recovery audit is immutable. A retry can advance job.attempts or change
 // the job's state, but can never redirect an older hold to a different leg.
 // Reading and posting use this same selection, under a reservation lock for POST.
+// A receipt supersedes a pending proposal (113), not an independently verified
+// line. Only a single canonical receipt can accompany that unconsumed line.
 async function openAiReservationHolds(db: DB, actor: Actor, reservationId?: string) {
   return (await db.query(
     `select r.id as reservation_id, r.instance_id, r.model_id, r.rate_version_id, r.purpose_code,
@@ -1453,6 +1455,7 @@ async function openAiReservationHolds(db: DB, actor: Actor, reservationId?: stri
             split_part(r.reservation_key, ':', 4) as leg, r.created_at,
             e.id as evidence_id, e.billing_period, e.provider_invoice_ref, e.provider_line_ref,
             e.billed_cents, e.outcome, e.currency, e.verified_at,
+            v.id as receipt_invocation_id, v.cost_status as receipt_cost_status, v.cost_cents as receipt_cost_cents,
             case when s.status='manual_verified' and s.evidence_id=e.id then 'manual_verified' end as evidence_source,
             not exists (select 1 from ai_reservation_billing_evidence any_line
               where any_line.reservation_id=r.id) as can_submit_evidence,
@@ -1464,7 +1467,10 @@ async function openAiReservationHolds(db: DB, actor: Actor, reservationId?: stri
               'submitted_at',s.submitted_at, 'can_review',s.submitted_by<>$3::uuid
             ) end as pending_submission,
             case
-              when rv.id is null or rv.approved_by is null or rv.currency <> 'USD'
+              when v.provider_request_id is not null and
+                encode(sha256(convert_to(v.provider_request_id,'UTF8')),'hex') <> s.provider_attempt_sha256
+                then 'receipt_reference_conflict'
+              when rv.id is null or rv.approved_by is null or rv.currency <> 'USD' or v.currency <> rv.currency
                 or rv.rate_source not in ('official_schedule','contract_rate')
                 or rv.input_micros_per_1k_tokens is null or rv.output_micros_per_1k_tokens is null
                 or e.currency <> rv.currency then 'budget_unit_unverified'
@@ -1478,6 +1484,7 @@ async function openAiReservationHolds(db: DB, actor: Actor, reservationId?: stri
             end as reconciliation_state
      from ai_budget_reservations r
      join ai_models m on m.id=r.model_id and m.instance_id=r.instance_id
+     join ai_provider_instances i on i.id=r.instance_id
      join audit_events a on a.action='category_translation_outcome_unknown' and a.actor_type='system'
        and a.actor_id is null and a.entity_type='ai_translation_jobs'
        and a.after->>'error_code'='AI_LEASE_OUTCOME_UNKNOWN'
@@ -1498,11 +1505,28 @@ async function openAiReservationHolds(db: DB, actor: Actor, reservationId?: stri
        and e.recovery_audit_id=a.id and e.verified_at>=a.at and e.verified_at<=clock_timestamp()
      left join ai_billing_evidence_submissions s on s.reservation_id=r.id and s.instance_id=r.instance_id
        and s.recovery_audit_id=a.id and s.status in ('pending','manual_verified')
-     where r.status='unknown_pending' and r.settled_cents is null and r.settled_at is null
-       and ($2::uuid is null or r.id=$2)
-       and not exists (select 1 from ai_invocations v where v.reservation_id=r.id
-         or v.attempt_key in (r.reservation_key,r.reservation_key||'-fail',r.reservation_key||':exc'))
-       and not exists (select 1 from ai_cost_reconciliation_adjustments d where d.reservation_id=r.id)
+     left join ai_invocations v on v.attempt_key=r.reservation_key
+     where ($2::uuid is null or r.id=$2)
+       and (v.id is null or (
+         s.status='manual_verified' and s.evidence_id=e.id
+         and j.tenant_scope_key='internal:staff' and j.cost_center='operating_expense' and j.cost_attribution_id is null
+         and v.reservation_id=r.id and v.logical_task_id=j.id and v.instance_id=r.instance_id
+         and v.environment=i.environment and v.model_id=r.model_id and v.rate_version_id=r.rate_version_id
+         and v.used_fallback_route=(split_part(r.reservation_key, ':', 4)='fallback')
+         and v.purpose_code=r.purpose_code and v.invocation_kind='production_translation'
+         and not v.cache_hit and v.status<>'budget_blocked' and v.usage_source<>'cache_zero'
+         and v.cost_center=j.cost_center and v.cost_attribution_id is null and v.actor_user_id=j.created_by
+         and v.entity_type=j.entity_type and v.entity_id=j.entity_id
+         and v.source_locale=j.source_locale and v.target_locale=j.target_locale
+         and ((v.cost_status='unknown_pending' and v.cost_cents is null)
+           or (v.cost_status='estimated' and v.cost_cents is not null))
+       ))
+       and ((r.status='unknown_pending' and r.settled_cents is null and r.settled_at is null)
+         or (v.cost_status='estimated' and r.settled_cents=v.cost_cents and r.settled_at is not null
+           and r.status=case when v.cost_cents=0 then 'released' else 'settled' end))
+       and not exists (select 1 from ai_invocations other where other.id is distinct from v.id
+         and (other.reservation_id=r.id or other.attempt_key in (r.reservation_key||'-fail',r.reservation_key||':exc')))
+       and not exists (select 1 from ai_cost_reconciliation_adjustments d where d.reservation_id=r.id or d.invocation_id=v.id)
      order by r.created_at, r.id`,
     [categoryLabelEntity, reservationId ?? null, actor.id],
   )).rows.map(row => {
@@ -1515,12 +1539,12 @@ async function lockOpenAiHold(db: DB, actor: Actor, input: {reservation_id:strin
   // Do not acquire a translation job/queue lock here. The receipt writer may
   // already hold those locks. A fresh statement after FOR UPDATE observes
   // any real invocation committed by that writer while we waited.
-  await one(db, "select id from ai_budget_reservations where id=$1 and instance_id=$2 for update",
+  const previous = await one(db, "select status, settled_cents from ai_budget_reservations where id=$1 and instance_id=$2 for update",
     [input.reservation_id, input.instance_id]);
   const rows = await openAiReservationHolds(db, actor, input.reservation_id);
   const hold = rows[0];
   guard(rows.length === 1 && hold, "AI_HOLD_NOT_OPEN", "Refresh the pending reservations before reconciling.");
-  return hold;
+  return { ...hold, previous };
 }
 
 async function reconcileAiReservationHold(db: DB, actor: Actor, input: z.infer<typeof holdReconciliationSchema>) {
@@ -1539,13 +1563,17 @@ async function reconcileAiReservationHold(db: DB, actor: Actor, input: z.infer<t
               billed_cents, currency, 1, $2 from ai_reservation_billing_evidence where id=$3
      returning *`, [uuid(), actor.id, hold.evidence_id]);
   const result = await db.query(
-    `update ai_budget_reservations set status=$2, settled_cents=$3, settled_at=clock_timestamp()
-     where id=$1 and status='unknown_pending' and settled_cents is null and settled_at is null`,
-    [hold.reservation_id, status, adjustment.billed_cents]);
+    `update ai_budget_reservations set status=$2, settled_cents=$3, settled_at=coalesce(settled_at,clock_timestamp())
+     where id=$1 and status=$4 and settled_cents is not distinct from $5`,
+    [hold.reservation_id, status, adjustment.billed_cents, hold.previous.status, hold.previous.settled_cents]);
   guard(result.rowCount === 1, "AI_HOLD_NOT_OPEN", "The reservation has changed.");
   await audit(db, actor, "ai_cost_reconciled", "ai_cost_reconciliation_adjustments", adjustment.id, {
     instance_id: hold.instance_id, reservation_id: hold.reservation_id, evidence_id: hold.evidence_id,
     evidence_source: hold.evidence_source,
+    ...(hold.receipt_invocation_id ? {
+      receipt_invocation_id: hold.receipt_invocation_id, receipt_cost_status: hold.receipt_cost_status,
+      receipt_cost_cents: hold.receipt_cost_cents, previous_reservation: hold.previous,
+    } : {}),
     recovery_audit_id: hold.recovery_audit_id, job_id: hold.job_id, attempt: hold.attempt, leg: hold.leg,
     status, reserved_cents: hold.reserved_cents, billed_cents: adjustment.billed_cents,
     billing_period: adjustment.billing_period, currency: adjustment.currency,
@@ -1670,28 +1698,43 @@ export async function recordAiCostReconciliation(
 
 async function recordAiInvoiceAdjustment(db: DB, actor: Actor, input: z.infer<typeof invoiceSchema>) {
   // A legacy invoice lacks a line ID. It cannot safely be combined with
-  // already recorded lines of that invoice as if they were extra charges.
+  // recorded lines or independently verified lines awaiting consumption.
   if (input.provider_invoice_ref) {
     const booked = await db.query(
       `select 1 from ai_cost_reconciliation_adjustments
-       where instance_id=$1 and evidence_id is not null and lower(provider_invoice_ref)=lower($2)`,
+       where instance_id=$1 and evidence_id is not null and lower(provider_invoice_ref)=lower($2)
+       union all select 1 from ai_billing_evidence_submissions
+       where instance_id=$1 and status='manual_verified' and lower(provider_invoice_ref)=lower($2) limit 1`,
       [input.instance_id, input.provider_invoice_ref]);
-    guard(!booked.rowCount, "AI_INVOICE_SCOPE_CONFLICT", "This invoice already has verified line adjustments.");
+    guard(!booked.rowCount, "AI_INVOICE_SCOPE_CONFLICT", "This invoice already has verified lines.");
   }
   let linkedReservationId: string | null = null;
   if (input.invocation_id) {
-    const invRow = await one<{ id: string; reservation_id: string | null }>(
+    // Keep the same global -> instance -> reservation order as direct
+    // reconciliation. A receipt cannot redirect a verified line to free text.
+    const locked = await db.query(
+      `select r.id from ai_budget_reservations r join ai_invocations v on v.reservation_id=r.id
+       where v.id=$1 and v.instance_id=$2 and r.instance_id=v.instance_id for update of r`,
+      [input.invocation_id, input.instance_id]);
+    const invRow = await one<{ id: string; reservation_id: string | null; attempt_key: string }>(
       db,
-      "select id, reservation_id from ai_invocations where id = $1 and instance_id = $2 for update",
+      "select id, reservation_id, attempt_key from ai_invocations where id = $1 and instance_id = $2 for update",
       [input.invocation_id, input.instance_id],
     );
     linkedReservationId = invRow.reservation_id;
+    guard(!linkedReservationId || locked.rows[0]?.id === linkedReservationId, "AI_EVIDENCE_CONFLICT",
+      "The invocation no longer matches the selected provider reservation.");
     const prior = await db.query(
       `select 1 from ai_cost_reconciliation_adjustments d
        left join ai_invocations v on v.id=d.invocation_id
        where d.invocation_id=$1 or d.reservation_id=$2 or v.reservation_id=$2`,
       [invRow.id, linkedReservationId]);
     guard(!prior.rowCount, "AI_ATTEMPT_RECONCILED", "This attempt already has a reconciliation.");
+    const verified = await db.query(
+      `select 1 from ai_billing_evidence_submissions s join ai_budget_reservations r on r.id=s.reservation_id
+       where s.status='manual_verified' and (s.reservation_id=$1 or r.reservation_key=$2) limit 1`,
+      [linkedReservationId, invRow.attempt_key]);
+    guard(!verified.rowCount, "AI_EVIDENCE_CONFLICT", "Use the independently verified line for this attempt.");
   }
 
   const adj = await one(
