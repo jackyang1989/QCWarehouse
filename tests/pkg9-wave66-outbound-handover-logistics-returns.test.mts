@@ -828,6 +828,7 @@ test("T66-1 (SHP-02 / UX-W10): Manual CaiNiao copy sheet, payment unlock gate, b
 
   const cost = {actual_shipping_cost_cny_cents: 1245, external_ref: "QCW-W66-BILL-TEST", voucher_note: "隔离测试运费回执"};
   const costPath = `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/actual-cost`;
+  assert.equal((await custA.client.fetch(`/dispatch-batches/${packed.dispatchBatchId}`)).body.pickup_channel,null);
   await whAdmin2.client.fetch(costPath, cost, "POST", 403);
   await inspectorStaff.client.fetch(costPath, cost, "POST", 403);
   const ledgerBefore=await pool.query("SELECT id FROM finance_cost_ledger_entries WHERE external_ref=$1",[cost.external_ref]);
@@ -1651,6 +1652,7 @@ test("T66-5 (RBAC / SHP-04 / DB-55000): Unauthorized role/warehouse blocks, disa
   const cancelBody={item_ids:cancelItem.itemIds,exit_channel:"customer_self_pickup",pickup_appointment:appointment("customer_self_pickup")};
   const cancelPlan=await custA.client.fetch("/me/dispatch/consolidate",cancelBody,"POST",201);
   const batchId=cancelPlan.body.dispatch_batch_id;
+  assert.equal((await custA.client.fetch("/dispatch-batches/"+batchId)).body.pickup_channel,"customer_self_pickup");
   const beforeQuote=(await pool.query("SELECT state,revision FROM dispatch_batches WHERE id=$1",[batchId])).rows[0];
   const parcels=[{item_ids:cancelItem.itemIds,weight_g:800}];
   const rate=(await pool.query("SELECT id FROM shipping_rate_versions WHERE effective_at<=now() ORDER BY version DESC LIMIT 1")).rows[0];
