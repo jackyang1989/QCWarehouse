@@ -40,7 +40,7 @@ export function AdminBackupsDesk() {
   return <BackupOverviewPanel overview={useLoad("/staff/admin/backups/overview")} />;
 }
 
-export async function settleBackupOverviewWrite(write: () => Promise<unknown>, reload: () => void) {
+export async function settleBackupOverviewWrite(write: () => Promise<unknown>, reload: () => void, keepFieldErrors = true) {
   try {
     await write();
     reload();
@@ -49,7 +49,7 @@ export async function settleBackupOverviewWrite(write: () => Promise<unknown>, r
     // A local/field validation failure did not change eligibility; preserve
     // the operator's entered form. Access, conflict and transport failures
     // must discard the previous action flags immediately.
-    if (error instanceof RequestError && error.status !== 422) reload();
+    if (error instanceof RequestError && (error.status !== 422 || !keepFieldErrors)) reload();
     return { ok: false, error: error instanceof Error ? error.message : String(error) } as const;
   }
 }
@@ -75,14 +75,14 @@ export function BackupOverviewPanel({ overview }: { overview: ReturnType<typeof 
   useEffect(() => {
     if (unavailable) { setNotice(undefined); setErr(undefined); }
   }, [unavailable]);
-  const perform = async (write: () => Promise<unknown>, success: string) => {
+  const perform = async (write: () => Promise<unknown>, success: string, keepFieldErrors = true) => {
     if (!d || inFlight.current) return;
     inFlight.current = true;
     setWriting(true);
     setNotice(undefined);
     setErr(undefined);
     try {
-      const result = await settleBackupOverviewWrite(write, overview.reload);
+      const result = await settleBackupOverviewWrite(write, overview.reload, keepFieldErrors);
       if (result.ok) setNotice(success);
       else setErr(result.error);
     } finally {
@@ -229,7 +229,7 @@ export function BackupOverviewPanel({ overview }: { overview: ReturnType<typeof 
                   await request("/staff/admin/backups/runs", "POST", {
                     trigger_kind: text(f, "trigger_kind") || "manual",
                   });
-                }, copy("备份已登记。等待受控运维执行器验证独立副本与隔离恢复。", "Backup registered. The separate copy and isolated recovery still require verification."))}
+                }, copy("备份已登记。等待受控运维执行器验证独立副本与隔离恢复。", "Backup registered. The separate copy and isolated recovery still require verification."), false)}
               >
                 <div className="grid two">
                   <label>{copy("触发类型", "Trigger")}<select name="trigger_kind" defaultValue="manual">

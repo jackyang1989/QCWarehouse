@@ -797,6 +797,9 @@ test("T74-7 PAGE-M28 shows only current verified recovery evidence and does not 
   writes.length = 0;
   await settleBackupOverviewWrite(async () => { throw new RequestError("Missing reason", "VALIDATION_FAILED", 422); }, reload);
   assert.deepEqual(writes, [], "Validation must not erase entered fields by reloading the overview");
+  await settleBackupOverviewWrite(async () => { throw new RequestError("Backup target changed", "BACKUP_TARGET_SAME_AS_PRIMARY", 422); }, reload, false);
+  assert.deepEqual(writes, ["reload"], "Registration has no target field; a rejected saved target must refresh current eligibility");
+  writes.length = 0;
   assert.deepEqual(await settleBackupOverviewWrite(async () => { writes.push("write succeeded"); }, reload), { ok: true });
   assert.deepEqual(writes, ["write succeeded", "reload"]);
 });
