@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
+import { formatAiBillingMinor } from "./ai-billing-money";
 import { useLocale } from "./i18n-client";
 import { ErrorBlock, Field, Form, Panel, request, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
 
@@ -314,8 +315,14 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
                 <div className="metric">
                   <span>{copy("Reconciled category translation expenses", "已核销的类目翻译费用")}</span>
                   <strong>{Object.keys(aiExpenses.reconciled_by_currency ?? {}).length
-                    ? fmtMoneyMap(aiExpenses.reconciled_by_currency)
+                    ? Object.entries(aiExpenses.reconciled_by_currency).map(([currency, amount]) =>
+                        formatAiBillingMinor(amount, currency, copy)).join(" / ")
                     : copy("No verified amount", "暂无已核实金额")}</strong>
+                  {Object.keys(aiExpenses.estimated_by_currency ?? {}).length > 0 && <small>
+                    {copy("Separate call estimates", "调用估算（单列）")}{": "}
+                    {Object.entries(aiExpenses.estimated_by_currency).map(([currency, amount]) =>
+                      formatAiBillingMinor(amount, currency, copy)).join(" / ")}
+                  </small>}
                   <small>{copy(
                     `Unknown costs: ${aiExpenses.unknown_reservation_count} reserved without a receipt · ${aiExpenses.unknown_invocation_count ?? 0} recorded calls`,
                     `待核费用：${aiExpenses.unknown_reservation_count} 笔无回执预占 · ${aiExpenses.unknown_invocation_count ?? 0} 次已有调用记录`,
