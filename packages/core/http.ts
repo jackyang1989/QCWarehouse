@@ -3159,7 +3159,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     return json(await transaction(db=>getAdminNotificationCenterOverview(db,actorRequired(actor))));
   }
   if(path==="/staff/admin/notifications/rules") {
-    if(method==="GET") return json(await transaction(db=>listNotificationAutomationRules(db,actorRequired(actor))));
+    if(method==="GET") return json(await transaction(db=>listNotificationAutomationRules(db,actorRequired(actor),hash(getCookie(req,"session")??""))));
     if(method==="POST") return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createNotificationAutomationRuleDraft(db,a,b),201);
   }
   const publishRuleRoute=path.match(/^\/staff\/admin\/notifications\/rules\/([a-f0-9-]{36})\/publish$/i);

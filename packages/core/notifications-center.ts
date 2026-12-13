@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { DB } from "../db";
 import { requireStaffMfa } from "./auth";
-import { audit, code, guard, lock, one, role, uuid, type Actor } from "./common";
+import { Problem, audit, code, guard, lock, one, role, uuid, type Actor } from "./common";
 import { emitCommunicationEvent, recomputeNotificationMasterStatus, SCOPED_SUPPORT_FILTER_SQL } from "./communications";
 import { retryEmailDelivery } from "./email";
 import { requireStaffPermission } from "./rbac-admin";
@@ -128,14 +128,66 @@ export async function getAdminNotificationCenterOverview(db: Pick<DB, "query">, 
   };
 }
 
-export async function listNotificationAutomationRules(db: Pick<DB, "query">, actor: Actor) {
-  await requireStaffPermission(db, actor, "notifications.read_scoped");
-  const rows = (
-    await db.query(
-      `SELECT * FROM notification_automation_rules ORDER BY event_type ASC, version DESC`,
-    )
-  ).rows;
-  return { rules: rows };
+const RULE_PUBLISH_MFA_MINUTES = 15;
+type RuleRow = {
+  id: string; rule_code: string; version: number; status: string; created_by: string | null;
+  event_type: string; audience_resolver: string; is_mandatory_transactional: boolean; enabled: boolean; channels: string[];
+};
+
+function guardRequiredDestination(previous: Pick<RuleRow, "is_mandatory_transactional" | "event_type" | "audience_resolver"> | undefined,
+  target: Pick<RuleRow, "event_type" | "audience_resolver">) {
+  guard(!previous?.is_mandatory_transactional ||
+    (previous.event_type === target.event_type && previous.audience_resolver === target.audience_resolver),
+    "MANDATORY_NOTIFICATION_RULE", "A required notification cannot be redirected to another event or audience.", 409);
+}
+
+export async function listNotificationAutomationRules(db: DB, actor: Actor, sessionHash: string) {
+  const effective = await requireStaffPermission(db, actor, "notifications.read_scoped");
+  const canCreate = effective.permissions.includes("notifications.templates");
+  let mfaFresh = false;
+  if (canCreate) {
+    try {
+      await requireStaffMfa(db, actor, sessionHash, RULE_PUBLISH_MFA_MINUTES);
+      mfaFresh = true;
+    } catch (error) {
+      if (!(error instanceof Problem && error.code === "STAFF_REAUTH_REQUIRED")) throw error;
+    }
+  }
+  const rows = (await db.query<RuleRow>(
+    `SELECT * FROM notification_automation_rules ORDER BY event_type ASC, version DESC`,
+  )).rows;
+  // Never expose template bodies or unpublished candidates through rule access.
+  const templates = canCreate ? (await db.query<{ template_code: string; locales: string[] }>(
+    `SELECT template_code, array_agg(locale ORDER BY locale) AS locales
+     FROM notification_templates WHERE status='published' GROUP BY template_code ORDER BY template_code`,
+  )).rows : [];
+  const active = new Map(rows.filter(r => r.status === "published").map(r => [r.rule_code, r]));
+  const required = new Set(rows.filter(r => r.is_mandatory_transactional).map(r => r.rule_code));
+  const rules = rows.map(row => {
+    const previous = active.get(row.rule_code);
+    const own = row.created_by === actor.id;
+    let blocked: string | null = null;
+    if (canCreate && row.status !== "retired") {
+      if (previous && row.version < previous.version) blocked = "VERSION_CONFLICT";
+      else {
+        try {
+          guardRequiredDestination(previous, row);
+          guardNotificationRuleClass(row, previous?.is_mandatory_transactional, required.has(row.rule_code));
+        } catch (error) {
+          if (!(error instanceof Problem && error.code === "MANDATORY_NOTIFICATION_RULE")) throw error;
+          blocked = error.code;
+        }
+      }
+    }
+    const canVersion = canCreate && !blocked && (row.status === "published" || row.status === "draft");
+    if (row.status === "draft" && canCreate && !blocked) {
+      if (own) blocked = "SELF_REVIEW_FORBIDDEN";
+      else if (!mfaFresh) blocked = "STAFF_REAUTH_REQUIRED";
+    }
+    return { ...row, is_author: own, can_create_version: canVersion, publish_blocker: blocked,
+      can_publish: canCreate && row.status === "draft" && !blocked && !!row.created_by };
+  });
+  return { viewer_id: actor.id, can_create: canCreate, mfa_fresh: mfaFresh, templates, rules };
 }
 
 function guardNotificationRuleClass(
@@ -224,21 +276,9 @@ export async function publishNotificationAutomationRule(
   sessionHash: string,
 ) {
   await requireStaffPermission(db, actor, "notifications.templates");
-  await requireStaffMfa(db, actor, sessionHash, 15);
+  await requireStaffMfa(db, actor, sessionHash, RULE_PUBLISH_MFA_MINUTES);
 
-  const target = await one<{
-    id: string;
-    rule_code: string;
-    version: number;
-    event_type: string;
-    audience_resolver: string;
-    observed_active_id: string | null;
-    status: string;
-    created_by: string | null;
-    is_mandatory_transactional: boolean;
-    channels: string[];
-    enabled: boolean;
-  }>(db, `SELECT r.id, r.rule_code, r.version, r.event_type, r.audience_resolver, r.status, r.created_by,
+  const target = await one<RuleRow & { observed_active_id: string | null }>(db, `SELECT r.id, r.rule_code, r.version, r.event_type, r.audience_resolver, r.status, r.created_by,
                 r.is_mandatory_transactional, r.channels, r.enabled,
                 (SELECT a.id FROM notification_automation_rules a
                    WHERE a.rule_code=r.rule_code AND a.status='published') AS observed_active_id
@@ -256,9 +296,7 @@ export async function publishNotificationAutomationRule(
      FROM notification_automation_rules WHERE rule_code=$1 AND status='published' FOR UPDATE`, [target.rule_code])).rows[0];
   guard((previous?.id ?? null) === target.observed_active_id && (!previous || target.version > previous.version),
     "VERSION_CONFLICT", "The active notification rule changed. Review a newer draft.", 409);
-  guard(!previous?.is_mandatory_transactional ||
-    (previous.event_type === target.event_type && previous.audience_resolver === target.audience_resolver),
-    "MANDATORY_NOTIFICATION_RULE", "A required notification cannot be redirected to another event or audience.", 409);
+  guardRequiredDestination(previous, target);
   const priorMandatory = (
     await db.query<{ has_mandatory: boolean | null }>(
       `SELECT bool_or(is_mandatory_transactional) AS has_mandatory FROM notification_automation_rules WHERE rule_code = $1 AND id <> $2`,

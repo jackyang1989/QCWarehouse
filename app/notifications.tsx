@@ -9,7 +9,7 @@ import type { Actor } from "../packages/core/common";
 import { t } from "../packages/core/i18n/messages";
 import type { EnabledLocale } from "../packages/core/locale-contract";
 import { billingChargePath, billingQuotePath } from "../packages/core/portal-routes";
-import { Action, Empty, ErrorBlock, Field, Form, Panel, request, Tag, Table, text, useLoad, useWorkspaceStamp, type Row } from "./ui";
+import { Action, checked, Empty, ErrorBlock, Field, Form, ModalDrawer, Panel, request, RequestError, Tag, Table, text, useLoad, useWorkspaceStamp, type Row } from "./ui";
 
 const noticeTitles: Record<string, string> = {
   "account.registered": "Your workspace is ready",
@@ -585,7 +585,8 @@ export function StaffNotificationInbox({ actor, area }: { actor: Actor; area: "w
         )} {t(locale, "bell.todoNotice")}</p>
       </div>
       <StaffPersonalInbox key={actor.id} />
-      {!warehouse && canReadScopedHistory && <StaffCommunicationCenter key={actor.id + ":" + isSuperAdmin} isSuperAdmin={isSuperAdmin} />}
+      {!warehouse && canReadScopedHistory && <StaffCommunicationCenter key={actor.id + ":" + isSuperAdmin} isSuperAdmin={isSuperAdmin} viewerId={actor.id} />}
+      {!warehouse && !canReadScopedHistory && <CustomStaffRules key={actor.id} viewerId={actor.id} />}
     </>
   );
 }
@@ -676,7 +677,7 @@ function StaffNoticeDetail({ id, close }: { id: string; close: () => void }) {
   </Panel>;
 }
 
-function StaffCommunicationCenter({ isSuperAdmin }: { isSuperAdmin: boolean }) {
+function StaffCommunicationCenter({ isSuperAdmin, viewerId }: { isSuperAdmin: boolean; viewerId: string }) {
   const { copy, term, count } = useStaffWords();
   const [channel, filterChannel] = useState("all");
   const [traceId, selectTrace] = useState<string | null>(null);
@@ -748,7 +749,7 @@ function StaffCommunicationCenter({ isSuperAdmin }: { isSuperAdmin: boolean }) {
       }</StaffReadout>
     </Panel>
     <StaffCampaigns reload={reload} />
-    <StaffRules />
+    <StaffRules viewerId={viewerId} />
     {isSuperAdmin && <StaffChannelConfig />}
   </>;
 }
@@ -853,24 +854,317 @@ function StaffCampaigns({ reload }: { reload: () => void }) {
   </Panel>;
 }
 
-function StaffRules() {
+const rulePath = "/staff/admin/notifications/rules";
+const ruleAudiences: Record<string, StaffCopy> = {
+  order_owner_customer: ["Order owner", "订单所属客户"],
+  ticket_assignee_staff: ["Ticket assignee", "工单负责人"],
+  support_queue_staff: ["Support queue", "客服队列"],
+  warehouse_admins_scoped: ["Warehouse admins in scope", "授权范围内的仓库管理员"],
+  active_super_admins: ["Active super admins", "在岗超级管理员"],
+  target_staff_user: ["Assigned staff member", "指定员工"],
+  finance_admins: ["Finance admins", "财务管理员"],
+};
+const ruleRoles: Record<string, StaffCopy> = {
+  support: ["Support", "客服"], warehouse_admin: ["Warehouse admin", "仓库管理员"],
+  finance: ["Finance", "财务"], super_admin: ["Super admin", "超级管理员"],
+};
+const ruleStops: Record<string, StaffCopy> = {
+  statement_paid: ["Bill settled", "账单已结清"], statement_cancelled: ["Bill cancelled", "账单已取消"],
+  statement_superseded: ["Bill replaced", "账单已替换"], task_approved: ["Task approved", "任务已通过审批"],
+  carton_handed_over: ["Carton handed over", "箱件已交接"],
+};
+
+type RuleDialog = { mode: "new" } | { mode: "version" | "details"; id: string } | null;
+type RuleSave = (body: Row, key?: string, publish?: Row) => Promise<void>;
+
+function useRuleWords() {
+  const words = useStaffWords();
+  const describe = (items: Record<string, StaffCopy>, key: string) => Object.hasOwn(items, key) ? words.copy(...items[key]) : key;
+  return { ...words, describe };
+}
+
+// Copy only editable fields. A new version keeps its code and class; a required
+// notice also keeps its event and audience. Version, owner and approval come from the API.
+export function notificationRuleInput(f: FormData, base?: Row) {
+  const required = base ? base.is_mandatory_transactional : checked(f, "is_mandatory_transactional");
+  const locked = base?.is_mandatory_transactional === true;
+  return {
+    rule_code: base?.rule_code ?? text(f, "rule_code"),
+    event_type: locked ? base.event_type : text(f, "event_type"),
+    is_mandatory_transactional: required,
+    audience_resolver: locked ? base.audience_resolver : text(f, "audience_resolver"),
+    channels: f.getAll("channels").map(String), template_code: text(f, "template_code"),
+    locale_fallback: text(f, "locale_fallback"), delay_minutes: Number(text(f, "delay_minutes")),
+    max_attempts: Number(text(f, "max_attempts")), merge_window_minutes: Number(text(f, "merge_window_minutes")),
+    quiet_hours: { enabled: checked(f, "quiet_enabled"), start_hour: Number(text(f, "start_hour")),
+      end_hour: Number(text(f, "end_hour")), timezone: text(f, "timezone") },
+    stop_conditions: f.getAll("stop_conditions").map(String), escalation_role: text(f, "escalation_role") || null,
+    rate_limit_per_hour: Number(text(f, "rate_limit_per_hour")), enabled: required || checked(f, "enabled"),
+    note: text(f, "note") || undefined,
+  };
+}
+
+function RuleEventWarning({ rows, event, code }: { rows: Row[]; event: string; code?: string }) {
+  const { copy } = useStaffWords();
+  const active = rows.filter(r => r.status === "published" && r.enabled === true && r.event_type === event.trim() && r.rule_code !== code);
+  if (!active.length) return null;
+  return <p className="notice" role="status">{copy(
+    "This event already has an enabled rule. Prefer a new version of the existing rule. Multiple matches may not run together:",
+    "该事件已有启用规则，建议从现行规则创建新版。多条规则不保证同时执行：")} {active.map(r => r.rule_code).join(", ")}</p>;
+}
+
+function RuleDraftForm({ base, data, save }: { base?: Row; data: Row; save: RuleSave }) {
+  const { copy, term, describe } = useRuleWords();
+  const events = useId();
+  const [event, setEvent] = useState<string>(base?.event_type ?? "");
+  const [enabled, setEnabled] = useState(base?.enabled !== false);
+  const [mandatory, setMandatory] = useState(base?.is_mandatory_transactional === true);
+  const locked = base?.is_mandatory_transactional === true;
+  const quiet = base?.quiet_hours;
+  const keepTemplate = base && !data.templates.some((tpl: Row) => tpl.template_code === base.template_code);
+  const channels = [...new Set<string>([...(base?.channels ?? []), "in_app", "email", "whatsapp"])];
+  const stops = [...new Set<string>([...(base?.stop_conditions ?? []), ...Object.keys(ruleStops)])];
+  return <Form idempotent label={copy("Save rule draft", "保存规则草稿")} run={async (f, key) => {
+    const body = notificationRuleInput(f, base);
+    if (!base && data.rules.some((row: Row) => row.rule_code === body.rule_code)) {
+      throw new Error(copy("This code exists. Open its current version to create a new draft.", "此编号已存在，请从当前版本新建草稿。"));
+    }
+    if (!body.channels.length) throw new Error(copy("Choose at least one channel.", "请至少选择一个渠道。"));
+    if (body.is_mandatory_transactional && !body.channels.some(ch => ch === "in_app" || ch === "email")) {
+      throw new Error(copy("Required notices need in-app delivery or email.", "必达通知须保留站内或邮件渠道。"));
+    }
+    if (body.stop_conditions.length > 16) throw new Error(copy("Choose up to 16 stop conditions.", "最多可选 16 个停止条件。"));
+    try { new Intl.DateTimeFormat("en-US", { timeZone: body.quiet_hours.timezone }); }
+    catch { throw new Error(copy("Enter a valid time zone, such as Asia/Shanghai.", "请输入有效时区，例如 Asia/Shanghai。")); }
+    await save(body, key);
+  }}>
+    <div className="fields">
+      <label>{copy("Rule code", "规则编号")}
+        <input name="rule_code" required readOnly={!!base} pattern="[A-Z0-9._\-]{3,64}" minLength={3} maxLength={64} defaultValue={base?.rule_code} />
+        <small>{copy("3–64: A–Z, 0–9, period, hyphen or underscore", "3–64 位大写字母、数字、点、连字符或下划线")}</small>
+      </label>
+      <label>{copy("Event code", "事件代码")}
+        <input name="event_type" list={events} required readOnly={locked} minLength={2} maxLength={80} value={event} onChange={e => setEvent(e.target.value)} />
+        <datalist id={events}>{[...new Set<string>(data.rules.map((r: Row) => r.event_type))].map(code => <option key={code} value={code} />)}</datalist>
+        <small>{copy("Use an event emitted by the application.", "请使用业务系统实际触发的事件。")}</small>
+      </label>
+      <label>{copy("Audience", "接收对象")}
+        <select name="audience_resolver" required disabled={locked} defaultValue={base?.audience_resolver ?? ""}>
+          <option value="">{copy("Select audience", "选择接收对象")}</option>
+          {Object.keys(ruleAudiences).map(key => <option key={key} value={key}>{describe(ruleAudiences, key)}</option>)}
+        </select>
+      </label>
+      <label>{copy("Template / published languages", "模板 / 已发布语言")}
+        <select name="template_code" required defaultValue={base?.template_code ?? ""}>
+          <option value="">{copy("Select a published template", "选择已发布模板")}</option>
+          {keepTemplate && <option value={base.template_code}>{base.template_code} · {copy("Current rule only", "仅沿用当前规则")}</option>}
+          {data.templates.map((tpl: Row) => <option key={tpl.template_code} value={tpl.template_code}>{tpl.template_code} · {tpl.locales.join(" / ")}</option>)}
+        </select>
+      </label>
+      <label>{copy("Fallback language", "回退语言")}
+        <select name="locale_fallback" defaultValue={base?.locale_fallback ?? "en-US"}>
+          <option value="en-US">{copy("English", "英语")}</option><option value="zh-CN">{copy("Simplified Chinese", "简体中文")}</option>
+        </select>
+      </label>
+      <label>{copy("Escalation role", "升级处理岗位")}
+        <select name="escalation_role" defaultValue={base?.escalation_role ?? ""}>
+          <option value="">{copy("None", "无")}</option>
+          {Object.keys(ruleRoles).map(key => <option key={key} value={key}>{describe(ruleRoles, key)}</option>)}
+        </select>
+      </label>
+    </div>
+    <RuleEventWarning rows={data.rules} event={event} code={base?.rule_code} />
+    <div className="actions">
+      <label className="check"><input type="checkbox" name="is_mandatory_transactional" disabled={!!base}
+        checked={mandatory} onChange={e => setMandatory(e.target.checked)} />{copy("Required notice", "必达通知")}</label>
+      <label className="check"><input type="checkbox" name="enabled" disabled={mandatory}
+        checked={mandatory || enabled} onChange={e => setEnabled(e.target.checked)} />{copy("Enabled when published", "发布后启用")}</label>
+    </div>
+    <fieldset style={{ minWidth: 0 }}>
+      <legend>{copy("Channels", "渠道")}</legend>
+      <div className="actions">{channels.map(ch => <label className="check" key={ch}>
+        <input type="checkbox" name="channels" value={ch} defaultChecked={base ? base.channels.includes(ch) : ch === "in_app"} />{term(ch)}
+      </label>)}</div>
+      <small>{copy("Required notices must keep in-app or email. WhatsApp still requires approval, consent and a verified channel.",
+        "必达通知须保留站内或邮件。WhatsApp 仍须满足模板审批、收件人授权和渠道核验要求。")}</small>
+    </fieldset>
+    <div className="fields">
+      <Field label={copy("Delay (minutes)", "延迟（分钟）")} name="delay_minutes" type="number" min={0} max={43200} value={base?.delay_minutes ?? 0} />
+      <Field label={copy("Maximum attempts", "最多尝试次数")} name="max_attempts" type="number" min={1} max={20} value={base?.max_attempts ?? 5} />
+      <Field label={copy("Merge window (minutes)", "合并窗口（分钟）")} name="merge_window_minutes" type="number" min={0} max={1440} value={base?.merge_window_minutes ?? 0} />
+      <Field label={copy("Hourly limit", "每小时上限")} name="rate_limit_per_hour" type="number" min={1} max={10000} value={base?.rate_limit_per_hour ?? 60} />
+    </div>
+    <label className="check"><input type="checkbox" name="quiet_enabled" defaultChecked={quiet?.enabled ?? false} />{copy("Use quiet hours", "启用静默时段")}</label>
+    <div className="fields three">
+      <Field label={copy("Start hour (0–23)", "开始小时（0–23）")} name="start_hour" type="number" min={0} max={23} value={quiet?.start_hour ?? 22} />
+      <Field label={copy("End hour (0–23)", "结束小时（0–23）")} name="end_hour" type="number" min={0} max={23} value={quiet?.end_hour ?? 8} />
+      <label>{copy("Time zone", "时区")}<input name="timezone" required minLength={2} maxLength={64} defaultValue={quiet?.timezone ?? "Asia/Shanghai"} /></label>
+    </div>
+    <fieldset style={{ minWidth: 0 }}>
+      <legend>{copy("Stop conditions", "停止条件")}</legend>
+      <div className="actions">{stops.map(key => <label className="check" key={key}>
+        <input type="checkbox" name="stop_conditions" value={key} defaultChecked={base?.stop_conditions.includes(key) ?? false} />
+        {describe(ruleStops, key)}
+      </label>)}</div>
+    </fieldset>
+    <label>{copy("Review note", "审核备注")}<textarea name="note" maxLength={500} defaultValue={base?.note ?? ""} /></label>
+    <p className="muted small">{copy("Saving creates a separate draft. It does not send notices or change the published version.",
+      "保存仅创建独立草稿，不发通知，也不替换已发布版本。")}</p>
+  </Form>;
+}
+
+function RuleReview({ rule, current, publish, save }: { rule: Row; current?: Row; publish: boolean; save: RuleSave }) {
+  const { copy, term, describe } = useRuleWords();
+  const stamp = useWorkspaceStamp();
+  const yes = (value: boolean) => value ? copy("Yes", "是") : copy("No", "否");
+  const fields: [string, (r: Row) => string][] = [
+    [copy("Event", "事件"), r => r.event_type],
+    [copy("Audience", "接收对象"), r => describe(ruleAudiences, r.audience_resolver)],
+    [copy("Required / enabled", "必达 / 启用"), r => yes(r.is_mandatory_transactional) + " / " + yes(r.enabled)],
+    [copy("Channels", "渠道"), r => r.channels.map(term).join(", ")],
+    [copy("Template / fallback", "模板 / 回退语言"), r => r.template_code + " · " + r.locale_fallback],
+    [copy("Delay / merge (minutes)", "延迟 / 合并（分钟）"), r => r.delay_minutes + " / " + r.merge_window_minutes],
+    [copy("Max attempts / hourly limit", "尝试次数 / 每小时上限"), r => r.max_attempts + " / " + r.rate_limit_per_hour],
+    [copy("Quiet hours", "静默时段"), r => !r.quiet_hours ? term(null) :
+      yes(r.quiet_hours.enabled) + " · " + r.quiet_hours.start_hour + ":00–" + r.quiet_hours.end_hour + ":00 · " + r.quiet_hours.timezone],
+    [copy("Stop conditions", "停止条件"), r => r.stop_conditions.map((key: string) => describe(ruleStops, key)).join(", ") || "—"],
+    [copy("Escalation role", "升级处理岗位"), r => r.escalation_role ? describe(ruleRoles, r.escalation_role) : "—"],
+    [copy("Review note", "审核备注"), r => r.note || "—"],
+    [copy("Created by", "创建人"), r => r.created_by || "—"],
+    [copy("Created", "创建时间"), r => stamp(r.created_at)],
+    [copy("Approved by", "批准人"), r => r.approved_by || "—"],
+  ];
+  const compare = current && current.id !== rule.id ? [current, rule] : [rule];
+  return <>
+    <Table headers={[copy("Setting", "设置"), ...compare.map(r => term(r.status) + " v" + r.version)]}
+      rows={fields.map(([title, display]) => [title, ...compare.map(r => <span key={r.id} style={staffSnapshotStyle}>{display(r)}</span>)])} />
+    {publish && <Form idempotent label={copy("Approve and publish", "批准并发布")} run={(_, key) => save({}, key, rule)}>
+      <p className="notice">{copy("Publishing replaces the active version of this rule, if any. Delivery still depends on the event source, channel and recipient eligibility.",
+        "发布将替换同编号的现行版本。实际投递仍取决于业务事件、渠道和收件资格。")}</p>
+      <label className="check"><input type="checkbox" required name="confirmed" />
+        {copy("I reviewed the audience, template and delivery settings for", "我已复核接收对象、模板及投递设置：")} {rule.rule_code} v{rule.version}
+      </label>
+    </Form>}
+  </>;
+}
+
+function StaffRules({ viewerId }: { viewerId: string }) {
+  const load = useLoad(rulePath);
+  const [dialog, select] = useState<RuleDialog>(null);
+  return <NotificationRuleDesk viewerId={viewerId} load={load} dialog={dialog} select={select} />;
+}
+
+function CustomStaffRules({ viewerId }: { viewerId: string }) {
+  const access = useLoad("/staff/me/effective-permissions");
+  if (access.refreshing || access.error || access.data?.user_id !== viewerId
+    || !Array.isArray(access.data?.permissions) || !access.data.permissions.includes("notifications.read_scoped")) return null;
+  return <StaffRules viewerId={viewerId} />;
+}
+
+function ruleFailure(code: string | undefined, status?: number): StaffCopy {
+  if (code === "STAFF_REAUTH_REQUIRED") return ["Sign in with MFA again before publishing.", "请重新登录并完成多因素验证后再发布。"];
+  if (code === "SELF_REVIEW_FORBIDDEN") return ["Another authorized reviewer must approve your draft.", "本人草稿须由另一位有权限的员工审批。"];
+  if (code === "VERSION_CONFLICT" || code === "INVALID_STATE") return ["The rule version changed. Review the current version.", "规则版本已变化，请核对当前版本。"];
+  if (code === "MANDATORY_NOTIFICATION_RULE") return ["Check the required notice class, event, audience and core channels.", "请核对必达属性、事件、受众与主渠道，不能跨级或改派必达通知。"];
+  if (status === 401 || status === 403) return ["Your session or permission changed. Sign in and check your access.", "登录状态或权限已变化，请重新登录并核对权限。"];
+  if (status === 400 || status === 422) return ["Check the rule fields and try again.", "请核对规则字段后重试。"];
+  if (status === 409) return ["The update conflicted with another change. Check the rule history.", "提交发生冲突，请核对规则历史。"];
+  return ["The result is unconfirmed. Check the refreshed versions before retrying.", "操作结果尚未确认，请先核对刷新后的版本，避免重复提交。"];
+}
+
+export function NotificationRuleDesk({ viewerId, load, dialog, select }: {
+  viewerId: string; load: ReturnType<typeof useLoad>; dialog: RuleDialog; select: (next: RuleDialog) => void;
+}) {
   const { copy, term } = useStaffWords();
-  const rules = useLoad("/staff/admin/notifications/rules");
-  return <Panel title={copy("Event rules & required notifications", "事件触发规则与必达通知保护")}
-    subtitle={copy("Required security and transaction notices cannot be disabled globally. Publishing a rule requires independent approval and MFA.",
-      "安全与交易必达通知不能全局停用。规则草稿发布前须独立审批并进行多因素认证。")}>
-    <StaffReadout load={rules} valid={data => Array.isArray(data.rules)}>{data =>
-      <Table
-        headers={[copy("Rule ID", "规则编号"), copy("Event", "事件"), copy("Version / status", "版本 / 状态"), copy("Required", "必达"), copy("Channels", "渠道")]}
-        empty={copy("No notification rules yet.", "暂无通知规则。")}
-        rows={data.rules.map((r: Row) => [
-          <span className="code" key={r.id}>{r.rule_code}</span>, r.event_type,
-          "v" + r.version + " · " + term(r.status),
-          r.is_mandatory_transactional ? <Tag tone="red">{copy("Required", "必达不可关")}</Tag> : <Tag tone="gray">{copy("Configurable", "可配置")}</Tag>,
-          (r.channels ?? []).map(term).join(", "),
-        ])}
-      />
-    }</StaffReadout>
+  const [feedback, notify] = useState<{ message: StaffCopy; error?: boolean } | null>(null);
+  const inFlight = useRef(false);
+  function open(next: RuleDialog) {
+    if (inFlight.current) return;
+    select(next);
+    notify(null);
+  }
+  const reload = () => { select(null); load.reload(); };
+  const save: RuleSave = async (body, key, publish) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    try {
+      const response = await request(publish ? rulePath + "/" + publish.id + "/publish" : rulePath, "POST", body, key);
+      const confirmed = response?.id && Number.isInteger(response.version) && (publish
+        ? response.status === "published" && response.id === publish.id && response.version === publish.version && response.approved_by === viewerId
+        : response.status === "draft" && response.rule_code === body.rule_code && response.created_by === viewerId);
+      if (!confirmed) throw new RequestError("Unconfirmed rule response.");
+      const version = response.rule_code + " v" + response.version;
+      notify({ message: publish ? ["Published " + version + ".", "已发布 " + version + "。"]
+        : ["Draft " + version + " saved for independent approval.", "已保存草稿 " + version + "，待他人审批。"] });
+    } catch (error) {
+      const e = error instanceof RequestError ? error : undefined;
+      const message = ruleFailure(e?.code, e?.status);
+      if (e?.status === 400 || e?.status === 422) throw new Error(copy(...message));
+      notify({ error: true, message });
+    } finally { inFlight.current = false; }
+    reload();
+  };
+  const cellButton = { maxWidth: "100%", whiteSpace: "normal", height: "auto", paddingBlock: 6 } as const;
+  const valid = (d: Row) => !load.interrupted && !load.denied && d.viewer_id === viewerId
+    && typeof d.can_create === "boolean" && typeof d.mfa_fresh === "boolean"
+    && Array.isArray(d.templates) && d.templates.every((tpl: Row) => tpl?.template_code && Array.isArray(tpl.locales))
+    && Array.isArray(d.rules) && d.rules.every((r: Row) => r?.id && r.rule_code && Number.isInteger(r.version)
+      && typeof r.event_type === "string" && typeof r.enabled === "boolean" && typeof r.is_mandatory_transactional === "boolean"
+      && Array.isArray(r.channels) && Array.isArray(r.stop_conditions));
+  return <Panel id="notification-rules" title={copy("Event rules & required notifications", "事件触发规则与必达通知保护")}
+    subtitle={copy("Required security and transaction notices cannot be disabled globally. Publishing requires independent review and MFA in the last 15 minutes.",
+      "安全与交易必达通知不能全局停用。规则须由另一位有权限的员工审批，发布需在 15 分钟内完成过多因素验证。")}>
+    {feedback && (feedback.error ? <ErrorBlock error={copy(...feedback.message)} /> : <p className="notice" role="status">{copy(...feedback.message)}</p>)}
+    <StaffReadout load={load} valid={valid}>{data => {
+      const rows: Row[] = data.rules;
+      const canCreate = data.can_create === true;
+      const canStart = canCreate && data.templates.length > 0;
+      const canExtend = (r: Row) => canCreate && r.can_create_version === true && ["draft", "published"].includes(r.status);
+      const canPublish = (r: Row) => canCreate && r.status === "draft" && data.mfa_fresh === true && r.can_publish === true
+        && r.is_author === false && !!r.created_by && r.created_by !== viewerId && r.publish_blocker === null;
+      const selected = dialog && dialog.mode !== "new" ? rows.find(r => r.id === dialog.id) : undefined;
+      const editing = dialog?.mode === "new" ? canStart : dialog?.mode === "version" && selected && canExtend(selected);
+      const show = dialog?.mode === "details" && selected;
+      const publish = !!show && canPublish(show);
+      return <>
+        <div className="actions">
+          {canStart && <button type="button" className="button sm primary" onClick={() => open({ mode: "new" })}>{copy("Create rule", "新建规则")}</button>}
+          <button type="button" className="button sm" onClick={() => { notify(null); reload(); }}>{copy("Refresh rules", "刷新规则")}</button>
+          {!canCreate && <small>{copy("Read-only access", "仅可查看")}</small>}
+          {canCreate && !canStart && <small>{copy("Publish a template before creating a new rule.", "新建规则前请先发布模板。")}</small>}
+          {canCreate && data.mfa_fresh === false && rows.some(r => r.publish_blocker === "STAFF_REAUTH_REQUIRED") && <Link className="button sm" style={cellButton} href="/staff/login?next=%2Fadmin%2Fnotifications">
+            {copy("Sign in with MFA to publish", "重新登录并验证后发布")}</Link>}
+        </div>
+        <Table headers={[copy("Rule / event", "规则 / 事件"), copy("Version / status", "版本 / 状态"), copy("Delivery", "投递设置"),
+          copy("Template / channels", "模板 / 渠道"), copy("Actions", "操作")]}
+          empty={copy("No notification rules yet.", "暂无通知规则。")}
+          rows={rows.map(r => [
+            <span className="cell-stack" key={r.id}><strong className="code">{r.rule_code}</strong><small className="muted">{r.event_type}</small></span>,
+            <span className="cell-stack"><strong>v{r.version} · {term(r.status)}</strong>
+              {r.publish_blocker && <small>{copy(...ruleFailure(r.publish_blocker))}</small>}</span>,
+            <span className="cell-stack"><Tag tone={r.is_mandatory_transactional ? "red" : "gray"}>
+              {r.is_mandatory_transactional ? copy("Required", "必达不可关") : copy("Configurable", "可配置")}</Tag>
+              <small>{r.enabled ? copy("Enabled", "启用") : copy("Disabled", "停用")}</small></span>,
+            <span className="cell-stack"><span className="code">{r.template_code}</span><small>{r.channels.map(term).join(", ")}</small></span>,
+            <div className="actions">
+              <button type="button" style={cellButton} className={"button sm" + (canPublish(r) ? " primary" : "")} onClick={() => open({ mode: "details", id: r.id })}>
+                {canPublish(r) ? copy("Review & publish", "审核并发布") : copy("Details", "详情")}</button>
+              {canExtend(r) && <button type="button" style={cellButton} className="button sm" onClick={() => open({ mode: "version", id: r.id })}>
+                {copy("New version", "新建版本")}</button>}
+            </div>,
+          ])} />
+        {(show || editing) && <ModalDrawer open wide onClose={() => open(null)}
+          title={editing ? selected ? copy("New version", "新建版本") : copy("Create rule", "新建规则")
+            : publish ? copy("Review rule draft", "审核规则草稿") : copy("Rule details", "规则详情")}
+          subtitle={selected && <span className="code">{selected.rule_code} v{selected.version} · {term(selected.status)}</span>}>
+          <div style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+            {editing && <RuleDraftForm key={selected?.id ?? "new"} base={selected} data={data} save={save} />}
+            {show && show.status === "draft" && <RuleEventWarning rows={rows} event={show.event_type} code={show.rule_code} />}
+            {show && <RuleReview rule={show} current={rows.find(r => r.rule_code === show.rule_code && r.status === "published")} publish={publish} save={save} />}
+          </div>
+        </ModalDrawer>}
+      </>;
+    }}</StaffReadout>
   </Panel>;
 }
 

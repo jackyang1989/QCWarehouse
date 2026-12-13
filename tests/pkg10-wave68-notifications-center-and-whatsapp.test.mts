@@ -1024,3 +1024,107 @@ test("T68-8 PAGE-M27: replace one active rule atomically, preserve historical ap
   }
   assert.deepEqual(await active(), beforeLegacy);
 });
+
+test("T68-9 PAGE-M27: bilingual rule desk follows effective access, author, live MFA and independently published versions", async () => {
+  const { createElement: h } = await import("react");
+  const { renderToStaticMarkup: render } = await import("react-dom/server");
+  const { LocaleContext } = await import("../app/locale-context");
+  const { NotificationRuleDesk, notificationRuleInput } = await import("../app/notifications");
+  const path = "/staff/admin/notifications/rules";
+  const get = async (client: Client) => (await client.fetch(path)).body;
+  const desk = (data: any, dialog: Parameters<typeof NotificationRuleDesk>[0]["dialog"], locale: "en-US" | "zh-CN" = "en-US",
+    state: Record<string, unknown> = {}) => render(h(LocaleContext.Provider, { value: { locale, saving: false, switchLocale: async () => {} } },
+      h(NotificationRuleDesk, { viewerId: data.viewer_id, load: { data, refreshing: false, interrupted: false, denied: false,
+        error: "", reload: () => assert.fail(), ...state }, dialog, select: () => assert.fail() })));
+  const read = await get(supportStaff.client);
+  assert.equal(read.can_create, false);
+  assert.deepEqual(read.templates, []);
+  assert(read.rules.length > 0 && read.rules.every((r: any) => !r.can_publish && !r.can_create_version));
+  await receiverStaff.client.fetch(path, undefined, "GET", 403);
+  const start = await get(superAdmin1.client);
+  assert.equal(start.viewer_id, superAdmin1.userId);
+  assert.equal(start.can_create, true);
+  assert.equal(start.mfa_fresh, true);
+  assert.deepEqual(start.templates.find((t: any) => t.template_code === "order.inspection_started"),
+    { template_code: "order.inspection_started", locales: ["en-US", "zh-CN"] });
+  assert(start.templates.every((row: any) => Object.keys(row).sort().join(",") === "locales,template_code"));
+  assert(!JSON.stringify(start).includes(sha256(superAdmin1.client.jar.get("session")!)));
+  for (const state of [{ error: "offline", interrupted: true }, { denied: true, error: "forbidden" }, { refreshing: true },
+    { data: { ...start, viewer_id: superAdmin2.userId } }, { data: { ...start, can_create: "true" } }]) {
+    assert.doesNotMatch(desk(start, { mode: "new" }, "en-US", state), /RULE\.ACCOUNT|Create rule|New version|<form/);
+  }
+  for (const locale of ["en-US", "zh-CN"] as const) {
+    const zh = locale === "zh-CN";
+    const readonly = desk(read, { mode: "version", id: read.rules[0].id }, locale);
+    assert(readonly.includes(zh ? "仅可查看" : "Read-only access"));
+    assert.doesNotMatch(readonly, /<form|Create rule|New version|Approve and publish|新建规则|新建版本|批准并发布/);
+    const create = desk(start, { mode: "new" }, locale);
+    assert(create.includes(zh ? "保存规则草稿" : "Save rule draft"));
+    for (const field of ["rule_code", "event_type", "audience_resolver", "channels", "template_code", "locale_fallback",
+      "is_mandatory_transactional", "enabled", "delay_minutes", "max_attempts", "merge_window_minutes", "rate_limit_per_hour",
+      "quiet_enabled", "start_hour", "end_hour", "timezone", "stop_conditions", "escalation_role", "note"]) {
+      assert(create.includes('name="' + field + '"'), field);
+    }
+    assert.match(create, /value="order.inspection_started"/);
+  }
+
+  const form = new FormData();
+  for (const [key, value] of Object.entries({ rule_code: "RULE.W68.DESK", event_type: "fixture.rule_desk",
+    audience_resolver: "order_owner_customer", channels: "in_app", template_code: "order.inspection_started",
+    locale_fallback: "zh-CN", delay_minutes: "35", max_attempts: "4", merge_window_minutes: "12", rate_limit_per_hour: "30",
+    quiet_enabled: "on", start_hour: "21", end_hour: "7", timezone: "Asia/Shanghai", stop_conditions: "statement_paid",
+    escalation_role: "support", enabled: "on", note: "Review <draft> & retain" })) form.set(key, value);
+  form.append("stop_conditions", "statement_cancelled");
+  const body = notificationRuleInput(form);
+  await supportStaff.client.fetch(path, body, "POST", 403);
+  const draft = (await superAdmin1.client.fetch(path, body, "POST", 201)).body;
+  assert.equal(draft.version, 1);
+  assert.equal(draft.status, "draft");
+  assert.deepEqual(draft.quiet_hours, { enabled: true, start_hour: 21, end_hour: 7, timezone: "Asia/Shanghai" });
+  assert.deepEqual(draft.stop_conditions, ["statement_paid", "statement_cancelled"]);
+  const details = { mode: "details", id: draft.id } as const;
+  const owner = await get(superAdmin1.client);
+  const row = (data: any, id = draft.id) => data.rules.find((r: any) => r.id === id);
+  assert.equal(row(owner).is_author, true);
+  assert.equal(row(owner).can_publish, false);
+  assert.equal(row(owner).publish_blocker, "SELF_REVIEW_FORBIDDEN");
+  assert.doesNotMatch(desk(owner, details), /Approve and publish/);
+  const oldMfa = await createStaff(["super_admin"], "desk-stale", false);
+  const stale = await get(oldMfa.client);
+  assert.equal(stale.mfa_fresh, false);
+  assert.equal(row(stale).can_publish, false);
+  assert.equal(row(stale).publish_blocker, "STAFF_REAUTH_REQUIRED");
+  assert.match(desk(stale, details), /\/staff\/login\?next=%2Fadmin%2Fnotifications/);
+  assert.doesNotMatch(desk(stale, details), /Approve and publish/);
+  const approval = await get(superAdmin2.client);
+  assert.equal(row(approval).can_publish, true);
+  assert.equal(row(approval).is_author, false);
+  assert.match(desk(approval, details), /Approve and publish/);
+  assert.match(desk(approval, details, "zh-CN"), /批准并发布/);
+  await superAdmin2.client.fetch(path + "/" + draft.id + "/publish", {});
+  const published = await get(superAdmin1.client);
+  const current = row(published);
+  assert.equal(current.status, "published");
+  assert.equal(current.can_publish, false);
+  const extension = desk(published, { mode: "version", id: draft.id });
+  assert.match(extension, /name="delay_minutes"[^>]*value="35"/);
+  assert.match(extension, /Review &lt;draft&gt; &amp; retain/);
+  assert.match(extension, /name="quiet_enabled"[^>]*checked/);
+  form.set("rule_code", "RULE.DIFFERENT");
+  form.set("is_mandatory_transactional", "on");
+  form.set("delay_minutes", "80");
+  const next = (await superAdmin1.client.fetch(path, notificationRuleInput(form, current), "POST", 201)).body;
+  assert.equal(next.rule_code, draft.rule_code);
+  assert.equal(next.is_mandatory_transactional, false);
+  assert.equal(next.delay_minutes, 80);
+  assert.equal(next.version, 2);
+  const comparison = desk(await get(superAdmin2.client), { mode: "details", id: next.id });
+  assert.match(comparison, /Published v1/);
+  assert.match(comparison, /Draft v2/);
+  await superAdmin2.client.fetch(path + "/" + next.id + "/publish", {});
+  const final = await get(superAdmin1.client);
+  assert.equal(row(final).status, "retired");
+  assert.equal(row(final).can_create_version, false);
+  assert.equal(row(final, next.id).status, "published");
+  assert.equal(row(final, next.id).approved_by, superAdmin2.userId);
+});
