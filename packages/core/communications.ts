@@ -354,6 +354,7 @@ export async function resolveRecipientLocale(
 }
 
 function mapEmailStateToChannelState(state: string, errorCode: string | null): string {
+  if (state === "cancelled" && errorCode === "BILLING_REMINDER_UNAVAILABLE") return "cancelled";
   if (errorCode === "ADDRESS_SUPPRESSED") return "suppressed";
   if (["queued", "submitted", "delivered", "deferred", "bounced", "complained", "unknown"].includes(state)) {
     return state;

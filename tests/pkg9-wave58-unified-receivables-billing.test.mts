@@ -2123,6 +2123,41 @@ test("T58-24: a packed shipment cannot open or issue a separate PayPal freight i
 async function discrepancyLegs(id:string) {
   return (await pool.query(`SELECT * FROM billing_payment_intents WHERE discrepant_checkout_id=$1`,[id])).rows;
 }
+async function assertStatementReview(id:string,expected:boolean) {
+  const customer=(await custA.client.fetch("/me/billing/unified")).body;
+  const finance=(await financeStaff.client.fetch("/staff/billing/obligations?org_id="+custA.orgId)).body;
+  for (const data of [customer,finance]) {
+    const st=data.statements.find((row:{id:string})=>row.id===id);
+    assert.equal(st.payment_review_required,expected);
+    assert.doesNotMatch(JSON.stringify(st),/stripe_amount_review|verified_nonbookable_cash|provider_data/);
+  }
+  const foreign=(await custB.client.fetch("/me/billing/unified")).body;
+  assert(!foreign.statements.some((row:{id:string})=>row.id===id));
+}
+
+async function assertBlockedLinkIssue(id:string) {
+  await assertStatementReview(id,true);
+  const snapshot=async()=> (await pool.query(`SELECT s.*,
+    (SELECT jsonb_agg(to_jsonb(l) ORDER BY l.statement_version) FROM billing_payment_links l
+      WHERE l.statement_id=s.id) AS links,
+    (SELECT count(*)::int FROM billing_payment_reminders m WHERE m.statement_id=s.id) AS reminders
+    FROM billing_statements s WHERE s.id=$1`,[id])).rows;
+  const before=await snapshot();
+  const tail=`/billing/statements/${id}/payment-links`;
+  const results=await Promise.all([
+    custA.client.fetch("/me"+tail,{purpose:"statement_checkout"},"POST",409),
+    financeStaff.client.fetch("/staff"+tail,{purpose:"statement_checkout"},"POST",409),
+    financeStaff.client.fetch(`/staff/billing/statements/${id}/reminders/schedule`,
+      {stages:[{stage_code:"new_attempt",delay_hours:0}]},"POST",409),
+  ]);
+  for(const r of results) {
+    assert.equal(r.body.error.code,"CHECKOUT_UNAVAILABLE");
+    assert(!r.body.payment_url);
+  }
+  await custB.client.fetch("/me"+tail,{purpose:"statement_checkout"},"POST",404);
+  assert.deepEqual(await snapshot(),before);
+}
+
 async function signedSummary(statementId:string) {
   const issued=(await custA.client.fetch(`/me/billing/statements/${statementId}/payment-links`,
     {purpose:"statement_checkout"},"POST",201)).body;
@@ -2396,6 +2431,7 @@ test("T58-28 QC-AUD-003: only a proved pre-114 processed paid mismatch blocks re
   assert.equal(unchanged[0].provider_data.checkout_url,affected.session.url);
   await expectBlockedDiscrepancy(affected);
   await oldLink.read("payment_review"); await oldLink.denied();
+  await assertBlockedLinkIssue(affected.statement.id);
   const review=async()=> (await financeStaff.client.fetch("/staff/billing/refunds")).body.pending
     .filter((p:{statement_no:string})=>p.statement_no===affected.statement.statement_no);
   const prior=await review();
@@ -2415,6 +2451,7 @@ test("T58-28 QC-AUD-003: only a proved pre-114 processed paid mismatch blocks re
   }
   const unrelatedLink=await signedSummary(other.statement.id);
   await unrelatedLink.read("payable");
+  await assertStatementReview(other.statement.id,false);
   assert.equal((await custA.client.fetch(other.checkoutPath,requestStripe)).body.checkout_url,other.session.url);
   assert.equal((await sendBillingCash(other,Math.floor(Date.now()/1000))).status,200);
   await unrelatedLink.read("paid");
@@ -2430,9 +2467,9 @@ test("T58-28 QC-AUD-003: only a proved pre-114 processed paid mismatch blocks re
     {reason:"Submit revised statement; do not re-charge unresolved funds"});
   await drainBillingWorkers();
   await oldLink.read("revoked");
+  await assertStatementReview(affected.statement.id,false);
   const replacement=await prepareBillingCheckout(872,affected.obligation);
-  const newLink=await signedSummary(replacement.statement.id);
-  await newLink.read("payment_review"); await newLink.denied();
+  await assertBlockedLinkIssue(replacement.statement.id);
   await expectBlockedDiscrepancy({...affected,...replacement});
   assert.equal((await statementIntents(replacement.statement.id)).length,0);
   assert.equal((await review()).length,1);
@@ -2458,9 +2495,112 @@ test("T58-28 QC-AUD-003: only a proved pre-114 processed paid mismatch blocks re
   await expectBlockedDiscrepancy({...affected,...replacement});
   await drainBillingWorkers();
   assert.equal((await discrepancyLegs(affected.intent.id))[0].state,"refunded");
+  await assertStatementReview(replacement.statement.id,false);
+  const newLink=await signedSummary(replacement.statement.id);
   await newLink.read("payable");
   const fresh=(await custA.client.fetch(replacement.checkoutPath,requestStripe)).body;
   assert(fresh.checkout_url && fresh.checkout_url!==affected.session.url);
   assert.equal((await pool.query("SELECT paid_cents FROM receivable_obligations WHERE id=$1",
     [affected.obligation])).rows[0].paid_cents,0);
+
+  // A replacement link may legitimately have been issued BEFORE the old
+  // discrepancy was discovered; it must stop showing a CTA and cannot be replaced.
+  const previous=await openBillingCheckout(874);
+  await financeStaff.client.fetch(`/staff/billing/statements/${previous.statement.id}/cancel`,
+    {reason:"Revised invoice predates the discovery of the old mismatch"});
+  await drainBillingWorkers();
+  const newer=await prepareBillingCheckout(874,previous.obligation);
+  const issued=await signedSummary(newer.statement.id);
+  await issued.read("payable");
+  await historical(previous,mockDiscrepancy(previous,846));
+  await issued.read("payment_review"); await issued.denied();
+  await assertBlockedLinkIssue(newer.statement.id);
+  await issued.read("payment_review");
+});
+
+// A payment request can turn unsafe between scheduling, dispatch, notification
+// and mail claim. Submit only the unrelated, still payable email to a local stub.
+test("T58-29 QC-AUD-003: stop review reminders before outbox, inbox and email transport; unrelated bill delivers once",async(t)=>{
+  const {workPoolOnce}=await import("../packages/core/worker");
+  const {deliverEmailOnce}=await import("../packages/core/email");
+  const schedule=async(id:string,stage:string):Promise<string>=>
+    (await financeStaff.client.fetch(`/staff/billing/statements/${id}/reminders/schedule`,
+      {stages:[{stage_code:stage,delay_hours:0}]},"POST",201)).body.reminders[0].id;
+  const dispatch=()=>financeStaff.client.fetch("/staff/billing/reminders/run",{},"POST",200);
+  const reminder=async(id:string)=>(await pool.query(
+    "SELECT state,stop_reason,outbox_event_id FROM billing_payment_reminders WHERE id=$1",[id])).rows[0];
+  const email=async(id:string)=>(await pool.query(`SELECT d.id,d.state,d.error_code,c.state AS channel_state,d.provider_message_id
+    FROM notifications n JOIN email_deliveries d ON d.notification_id=n.id
+    JOIN notification_channel_deliveries c ON c.legacy_email_delivery_id=d.id
+    WHERE n.dedupe_key='billing.payment_reminder:'||$1::text`,[id])).rows[0];
+  const env={...process.env};
+  const attempts:string[]=[];
+  t.mock.method(globalThis,"fetch",async(url:string,init:RequestInit)=>{
+    assert.equal(url,"https://api.postmarkapp.com/email");
+    attempts.push(JSON.parse(String(init.body)).Metadata.delivery_id);
+    return Response.json({ErrorCode:0,MessageID:randomUUID()});
+  });
+  Object.assign(process.env,{EMAIL_PROVIDER:"postmark",POSTMARK_SERVER_TOKEN:"in-process-fixture-only",EMAIL_FROM:"fixture@qcw.test"});
+  try {
+    // The campaign producer can reuse a template; it is NOT a payment event.
+    const {emitCommunicationEvent}=await import("../packages/core/communications");
+    const campaignKey=`cmp:${randomUUID()}:${custA.userId}`;
+    await transaction(db=>emitCommunicationEvent(db,{sourceKind:"manual_targeted",eventType:"billing.payment_reminder",
+      entityType:"notifications",entityId:custA.userId,dedupeKey:campaignKey,createdBy:superAdmin.userId,
+      metadata:{explicit_subject:"Account update",explicit_body:"An unrelated account update."},channels:["email"],
+      recipients:[{userId:custA.userId,kind:"customer",orgId:custA.orgId}]}));
+    const campaign=(await pool.query(`SELECT d.id FROM notifications n JOIN email_deliveries d ON d.notification_id=n.id
+      WHERE n.dedupe_key=$1 AND n.template='billing.payment_reminder' AND d.state='queued'`,[campaignKey])).rows[0];
+    assert(campaign);
+    // A second administrator publishes a new template for actual reminders.
+    const author=await createStaff(["super_admin"],"notification-rule-w58");
+    const rules="/staff/admin/notifications/rules";
+    const draft=(await author.client.fetch(rules,{rule_code:"RULE.BILLING.REMINDER_24H",event_type:"billing.payment_reminder",
+      audience_resolver:"order_owner_customer",channels:["in_app","email"],template_code:"billing.reminder.custom",
+      stop_conditions:["statement_paid","statement_cancelled","statement_superseded"]},"POST",201)).body;
+    await superAdmin.client.fetch(`${rules}/${draft.id}/publish`,{},"POST",200);
+    const held=await openBillingCheckout(892), valid=await openBillingCheckout(893);
+    const issued=await signedSummary(held.statement.id);
+    await issued.read("payable");
+    const late=await schedule(held.statement.id,"before_hold"), normal=await schedule(valid.statement.id,"normal");
+    await dispatch();
+    assert.equal((await reminder(late)).state,"queued");
+    assert.equal((await reminder(normal)).state,"queued");
+    for(let i=0;i<60;i++){
+      if((await reminder(late)).state==="sent" && (await reminder(normal)).state==="sent") break;
+      assert.equal(await workPoolOnce("delivery_notification"),true);
+    }
+    const blocked=await email(late), healthy=await email(normal);
+    assert.equal(blocked.state,"queued");assert.equal(healthy.state,"queued");
+    assert.equal((await pool.query(`SELECT n.template FROM notifications n JOIN email_deliveries d ON d.notification_id=n.id
+      WHERE d.id=$1`,[blocked.id])).rows[0].template,"billing.reminder.custom");
+    const queued=await schedule(held.statement.id,"already_queued");
+    await dispatch();
+    assert.equal((await reminder(queued)).state,"queued");
+    const scheduled=await schedule(held.statement.id,"still_scheduled");
+    assert.equal((await reminder(scheduled)).state,"scheduled");
+    const event=mockDiscrepancy(held,850);
+    assert.equal((await sendSignedWebhook(event,WHSEC_B)).status,409);
+    await issued.read("payment_review");
+    await assertBlockedLinkIssue(held.statement.id);
+    await dispatch();
+    assert.deepEqual(await reminder(scheduled),{state:"stopped_canceled",stop_reason:"payment_review",outbox_event_id:null});
+    await drainBillingWorkers();
+    const stopped=await reminder(queued);
+    assert(stopped.outbox_event_id);
+    assert.deepEqual([stopped.state,stopped.stop_reason],["stopped_canceled","payment_review"]);
+    assert.equal((await pool.query(`SELECT 1 FROM notifications WHERE payload->>'event_id'=ANY($1::text[])`,[[scheduled,queued]])).rowCount,0);
+    for(let i=0;i<60 && await deliverEmailOnce();i++){ /* bounded re-drain */ }
+    assert.deepEqual(await email(late),{id:blocked.id,state:"cancelled",error_code:"BILLING_REMINDER_UNAVAILABLE",
+      channel_state:"cancelled",provider_message_id:null});
+    assert.equal(attempts.filter(id=>id===blocked.id).length,0);
+    assert.equal((await email(normal)).state,"submitted");
+    assert.equal(attempts.filter(id=>id===healthy.id).length,1);
+    assert.equal(attempts.filter(id=>id===campaign.id).length,1);
+    await issued.read("payment_review");
+  } finally {
+    for(const key of ["EMAIL_PROVIDER","POSTMARK_SERVER_TOKEN","EMAIL_FROM"]) {
+      if(env[key]===undefined) delete process.env[key]; else process.env[key]=env[key];
+    }
+  }
 });

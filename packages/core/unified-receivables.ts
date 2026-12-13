@@ -1168,34 +1168,50 @@ export async function cancelOrExpireSecondaryStatement(
   return updated;
 }
 
-// Shared by checkout authorization and the strictly read-only public summary.
-export async function hasUnresolvedSecondaryCheckout(db: DB, orgId: string, statementId: string) {
-  // A local deadline or canceled statement is not a provider rejection. Do
-  // not replace an uncertain charge on this obligation, including re-packing
-  // that issues a fresh version of the same outbound freight/handling bill.
-  const unknown = await db.query(`
-    SELECT 1 FROM billing_payment_intents p
-    LEFT JOIN (${legacySecondaryReviewSql}) old ON old.id=p.id
-    WHERE p.org_id=$2 AND p.provider='stripe' AND (
-      old.id IS NOT NULL OR
-      (p.provider_ref IS NULL AND p.provider_data ? 'checkout_submitted_at'
-        AND NOT (p.statement_id=$1 AND p.state='requires_payment' AND p.checkout_expires_at>clock_timestamp()))
-      OR (p.provider_data ? 'stripe_amount_review' AND NOT EXISTS (
-        SELECT 1 FROM billing_payment_intents cash WHERE cash.discrepant_checkout_id=p.id
-          AND cash.state='refunded' AND cash.amount_cents=(SELECT sum(r.amount_cents) FROM billing_refunds r
-            WHERE r.payment_intent_id=cash.id AND r.state='succeeded' AND r.currency=cash.currency
-              AND r.merchant_instance_id=cash.merchant_instance_id AND r.provider_ref IS NOT NULL)
-      )))
-      AND (p.statement_id=$1 OR EXISTS (
-        SELECT 1 FROM billing_statement_items prev
-        JOIN receivable_obligations o ON o.id=prev.obligation_id
-        JOIN billing_statement_items cur ON cur.statement_id=$1 AND cur.is_active
-        JOIN receivable_obligations n ON n.id=cur.obligation_id
-        WHERE prev.statement_id=p.statement_id AND (n.id=o.id OR
-          (o.dispatch_batch_id=n.dispatch_batch_id AND o.source_ref_type=n.source_ref_type
-            AND n.source_ref_type IN ('dispatch_pack_freight','dispatch_pack_material_handling')))
-      )) LIMIT 1`,[statementId,orgId]);
-  return Boolean(unknown.rowCount);
+type PaymentReviewTarget = { id:string; org_id:string };
+
+// Resolve one authorized page of statements in one read, never one query per
+// displayed line. The checkout path retains its own ordinary processing/replay
+// semantics, while issue/reminders and the public summary also suppress those.
+export async function secondaryPaymentReviewIds(db:DB, targets:readonly PaymentReviewTarget[], includeProcessing=true) {
+  if (!targets.length) return new Set<string>();
+  const matches = await db.query<{id:string}>(`
+    WITH requested AS (
+      SELECT * FROM unnest($1::uuid[],$2::uuid[]) AS scoped(id,org_id)
+    ), legacy AS (${legacySecondaryReviewSql})
+    SELECT DISTINCT s.id
+    FROM requested s JOIN billing_payment_intents p ON p.org_id=s.org_id
+    LEFT JOIN legacy old ON old.id=p.id
+    WHERE ($3::boolean AND p.statement_id=s.id AND p.state='processing') OR
+      (p.provider='stripe' AND (
+        old.id IS NOT NULL OR
+        (p.provider_ref IS NULL AND p.provider_data ? 'checkout_submitted_at'
+          AND NOT (p.statement_id=s.id AND p.state='requires_payment' AND p.checkout_expires_at>clock_timestamp()))
+        OR (p.provider_data ? 'stripe_amount_review' AND NOT EXISTS (
+          SELECT 1 FROM billing_payment_intents cash WHERE cash.discrepant_checkout_id=p.id
+            AND cash.state='refunded' AND cash.amount_cents=(SELECT sum(r.amount_cents) FROM billing_refunds r
+              WHERE r.payment_intent_id=cash.id AND r.state='succeeded' AND r.currency=cash.currency
+                AND r.merchant_instance_id=cash.merchant_instance_id AND r.provider_ref IS NOT NULL)
+        )))
+        AND (p.statement_id=s.id OR EXISTS (
+          SELECT 1 FROM billing_statement_items prev
+          JOIN receivable_obligations o ON o.id=prev.obligation_id AND o.org_id=s.org_id
+          JOIN billing_statement_items cur ON cur.statement_id=s.id AND cur.is_active
+          JOIN receivable_obligations n ON n.id=cur.obligation_id AND n.org_id=s.org_id
+          WHERE prev.statement_id=p.statement_id AND (n.id=o.id OR
+            (o.dispatch_batch_id=n.dispatch_batch_id AND o.source_ref_type=n.source_ref_type
+              AND n.source_ref_type IN ('dispatch_pack_freight','dispatch_pack_material_handling')))
+        )))`,[targets.map(t=>t.id),targets.map(t=>t.org_id),includeProcessing]);
+  return new Set(matches.rows.map(row=>row.id));
+}
+
+export async function hasUnresolvedSecondaryCheckout(db: DB, orgId: string, statementId: string, includeProcessing=true) {
+  return (await secondaryPaymentReviewIds(db,[{id:statementId,org_id:orgId}],includeProcessing)).has(statementId);
+}
+
+async function withPaymentReview<T extends PaymentReviewTarget & {state:string}>(db:DB, statements:T[]) {
+  const reviewing=await secondaryPaymentReviewIds(db,statements.filter(s=>s.state==="open"));
+  return statements.map(s=>({...s,payment_review_required:reviewing.has(s.id)}));
 }
 
 export async function initiateSecondaryStatementCheckout(
@@ -1306,7 +1322,7 @@ export async function initiateSecondaryStatementCheckout(
     `UPDATE billing_payment_intents SET state='canceled', checkout_stop_reason='session_deadline', updated_at=now()
      WHERE statement_id=$1 AND provider='stripe' AND state='requires_payment'
        AND checkout_expires_at <= clock_timestamp()`, [st.id]);
-  guard(!await hasUnresolvedSecondaryCheckout(db,orgId,st.id),
+  guard(!await hasUnresolvedSecondaryCheckout(db,orgId,st.id,false),
     "CHECKOUT_UNAVAILABLE","Confirm the previous checkout with the original merchant before paying.",409);
   let existingOpen: Record<string,unknown> | undefined = (
     await db.query<Record<string, unknown>>(
@@ -3400,7 +3416,7 @@ export async function getCustomerUnifiedBillingOverview(db: DB, actor: Actor) {
   ).rows;
 
   const statements = (
-    await db.query(
+    await db.query<PaymentReviewTarget & {state:string}>(
       `SELECT s.*, m.instance_code,
               COALESCE((
                 SELECT jsonb_agg(jsonb_build_object(
@@ -3434,7 +3450,7 @@ export async function getCustomerUnifiedBillingOverview(db: DB, actor: Actor) {
 
   return {
     obligations,
-    statements,
+    statements:await withPaymentReview(db,statements),
     summary: {
       open_receivables_cents: openCents,
       paid_total_cents: paidCents,
@@ -3482,7 +3498,7 @@ export async function listStaffObligationsAndStatements(db: DB, actor: Actor, or
     )
   ).rows;
   const statements = (
-    await db.query(
+    await db.query<PaymentReviewTarget & {state:string}>(
       `SELECT s.*, m.instance_code
        FROM billing_statements s
        JOIN merchant_instances m ON m.id = s.merchant_instance_id
@@ -3491,7 +3507,7 @@ export async function listStaffObligationsAndStatements(db: DB, actor: Actor, or
       [orgId ?? null],
     )
   ).rows;
-  return { obligations, statements };
+  return { obligations, statements:await withPaymentReview(db,statements) };
 }
 
 export async function listStaffSecondaryRefundsAndDisputes(db: DB, actor: Actor) {

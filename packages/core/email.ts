@@ -213,6 +213,29 @@ async function notifyEmailChannelAlert(db: DB, deliveryId: string, errorCode: st
   });
 }
 
+// The reminder outbox may already have emitted an in-app notice while payment
+// was still possible. Recheck its own statement at email claim, even on a retry;
+// the short authorization transaction ends before the provider is contacted.
+async function currentBillingReminder(db:DB, notificationId:string) {
+  const target=(await db.query<{id:string;org_id:string}>(`
+    SELECT r.statement_id AS id,r.org_id
+    FROM notifications n
+    JOIN billing_payment_reminders r ON n.dedupe_key='billing.payment_reminder:'||r.id::text
+      AND n.payload->>'statement_id'=r.statement_id::text AND n.payload->>'event_id'=r.id::text
+    JOIN customer_receiving_profiles c ON c.org_id=r.org_id AND c.user_id=n.user_id
+    WHERE n.id=$1 AND r.state='sent'`,[notificationId])).rows[0];
+  if (!target) return false;
+  await lock(db,"org:"+target.org_id);
+  const current=await db.query(`SELECT 1 FROM billing_statements s
+      WHERE s.id=$1 AND s.org_id=$2 AND s.state='open' AND s.expires_at>clock_timestamp()
+        AND NOT EXISTS (SELECT 1 FROM billing_statement_items i JOIN receivable_obligations o ON o.id=i.obligation_id
+          WHERE i.statement_id=s.id AND i.is_active AND o.quote_expires_at<=clock_timestamp())
+      FOR SHARE OF s`,[target.id,target.org_id]);
+  if (!current.rowCount) return false;
+  const {hasUnresolvedSecondaryCheckout}=await import("./unified-receivables");
+  return !await hasUnresolvedSecondaryCheckout(db,target.org_id,target.id);
+}
+
 export async function deliverEmailOnce() {
   const claimed = await transaction(async (db) => {
       const row = (
@@ -223,12 +246,13 @@ export async function deliverEmailOnce() {
         attempt: number;
         user_id: string;
         template: string;
+        dedupe_key: string | null;
         payload: Record<string, unknown> | null;
         notification_locale: string | null;
         order_public_no: string | null;
         order_is_test: boolean;
       }>(
-        `select d.id, d.notification_id, d.address_snapshot, d.attempt, n.user_id, n.template, n.payload,
+        `select d.id, d.notification_id, d.address_snapshot, d.attempt, n.user_id, n.template, n.dedupe_key, n.payload,
                 n.locale as notification_locale, o.public_no as order_public_no, coalesce(o.is_test, false) as order_is_test
          from email_deliveries d
          join notifications n on n.id = d.notification_id
@@ -240,6 +264,14 @@ export async function deliverEmailOnce() {
       )
     ).rows[0];
     if (!row) return null;
+    // Billing rules may change templates; a manual campaign may reuse one.
+    // Scope this check to the dedicated event key, not to message content.
+    if (row.dedupe_key?.startsWith("billing.payment_reminder:") && !await currentBillingReminder(db,row.notification_id)) {
+      await db.query(`UPDATE email_deliveries SET state='cancelled',error_code='BILLING_REMINDER_UNAVAILABLE',
+        updated_at=now() WHERE id=$1 AND state='queued'`,[row.id]);
+      await syncEmailDeliveryState(db,row.id);
+      return { handled:true as const };
+    }
     const rawRecipient = decryptSecret(row.address_snapshot).trim().toLowerCase();
     const testInbox = row.order_is_test ? process.env.QCW_TEST_EMAIL_INBOX?.trim().toLowerCase() ?? "" : "";
     const effectiveRecipient = testInbox || rawRecipient;

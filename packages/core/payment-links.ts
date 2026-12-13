@@ -7,7 +7,7 @@ import { emitCommunicationEvent } from "./communications";
 import { stripeSettingsFromDb } from "./integrations";
 import { requireStaffPermission } from "./rbac-admin";
 import { canonicalJson } from "./report-facts";
-import { hasUnresolvedSecondaryCheckout, initiateSecondaryStatementCheckout, invalidatePaymentLinksAndRemindersForStatement } from "./unified-receivables";
+import { hasUnresolvedSecondaryCheckout, initiateSecondaryStatementCheckout, invalidatePaymentLinksAndRemindersForStatement, secondaryPaymentReviewIds } from "./unified-receivables";
 
 export const PAYMENT_LINK_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,128}$/;
 
@@ -214,6 +214,25 @@ function sanitizeCoarseDestinationCity(raw: unknown): string | null {
   return null;
 }
 
+// Authorization precedes lookup. Take the same organization -> statement
+// locks as checkout and settlement and then re-read the bound statement.
+async function lockedBillingStatement(db:DB, actor:Actor, statementId:string) {
+  const orgScope=actor.kind==="staff" ? null : organization(actor);
+  const pre=await db.query<{org_id:string}>(`SELECT org_id FROM billing_statements
+    WHERE id=$1 AND ($2::uuid IS NULL OR org_id=$2)`,[statementId,orgScope]);
+  const org=pre.rows[0]?.org_id;
+  guard(org,"NOT_FOUND","Billing statement not found.",404);
+  await lock(db,"org:"+org);
+  return one<{id:string;statement_no:string;org_id:string;currency:string;state:string;expires_at:Date}>(db,
+    `SELECT id,statement_no,org_id,currency,state,expires_at FROM billing_statements
+     WHERE id=$1 AND org_id=$2 FOR UPDATE`,[statementId,org]);
+}
+
+async function requireNoBillingReview(db:DB, statement:{org_id:string;id:string}) {
+  guard(!await hasUnresolvedSecondaryCheckout(db,statement.org_id,statement.id),
+    "CHECKOUT_UNAVAILABLE","Confirm the previous checkout with the original merchant before paying.",409);
+}
+
 export async function issueSignedPaymentLink(
   db: DB,
   actor: Actor,
@@ -228,24 +247,10 @@ export async function issueSignedPaymentLink(
     guard(actor.kind === "customer", "FORBIDDEN", "Sign in to issue a payment link.", 403);
   }
 
-  const st = (
-    await db.query<{
-      id: string;
-      statement_no: string;
-      org_id: string;
-      currency: "USD" | "CNY";
-      state: string;
-      expires_at: Date;
-    }>(
-      isStaff
-        ? `SELECT id, statement_no, org_id, currency, state, expires_at FROM billing_statements WHERE id = $1 FOR UPDATE`
-        : `SELECT id, statement_no, org_id, currency, state, expires_at FROM billing_statements WHERE id = $1 AND org_id = $2 FOR UPDATE`,
-      isStaff ? [statementId] : [statementId, organization(actor)!],
-    )
-  ).rows[0];
-  guard(st, "NOT_FOUND", `Billing statement '${statementId}' not found.`, 404);
+  const st=await lockedBillingStatement(db,actor,statementId);
   guard(st.state === "open", "STATEMENT_NOT_PAYABLE", `Statement '${st.statement_no}' is in state '${st.state}'.`, 409);
   guard(st.expires_at.getTime() > Date.now(), "STATEMENT_EXPIRED", "Statement has expired; request a new statement.", 409);
+  await requireNoBillingReview(db,st);
 
   const obMeta = (
     await db.query<{ id: string; quote_expires_at: Date | null }>(
@@ -607,12 +612,8 @@ export async function getPublicPaymentLinkSummary(
 
   // Do not replace an expired, revoked or already settled link's public state
   // with a review from a related statement. No provider or hold details escape.
-  const reviewing = ctx.effectiveStatus === "payable" && (
-    Boolean((await db.query(
-      `SELECT 1 FROM billing_payment_intents WHERE statement_id=$1 AND org_id=$2 AND state='processing' LIMIT 1`,
-      [ctx.stmt.id,ctx.stmt.org_id],
-    )).rowCount) || await hasUnresolvedSecondaryCheckout(db,ctx.stmt.org_id,ctx.stmt.id)
-  );
+  const reviewing = ctx.effectiveStatus === "payable" &&
+    await hasUnresolvedSecondaryCheckout(db,ctx.stmt.org_id,ctx.stmt.id);
   const status = reviewing ? "payment_review" : ctx.effectiveStatus;
 
   // Unallocated captures and their refunds are independent liabilities, not
@@ -892,17 +893,10 @@ export async function scheduleBillingPaymentReminders(
   }
   const input = scheduleReminderSchema.parse(rawInput ?? {});
 
-  const st = (
-    await db.query<{ id: string; org_id: string; state: string; expires_at: Date }>(
-      isStaff
-        ? `SELECT id, org_id, state, expires_at FROM billing_statements WHERE id = $1 FOR UPDATE`
-        : `SELECT id, org_id, state, expires_at FROM billing_statements WHERE id = $1 AND org_id = $2 FOR UPDATE`,
-      isStaff ? [statementId] : [statementId, organization(actor)!],
-    )
-  ).rows[0];
-  guard(st, "NOT_FOUND", `Billing statement '${statementId}' not found.`, 404);
+  const st=await lockedBillingStatement(db,actor,statementId);
   guard(st.state === "open", "STATEMENT_NOT_PAYABLE", `Cannot schedule reminders for '${st.state}' statement.`, 409);
   guard(st.expires_at.getTime() > Date.now(), "STATEMENT_EXPIRED", "Cannot schedule reminders for expired statement.", 409);
+  await requireNoBillingReview(db,st);
 
   const activeLink = (
     await db.query<{ id: string }>(
@@ -956,7 +950,7 @@ export async function dispatchDueBillingPaymentReminders(db: DB, rawAsOf?: strin
               bs.statement_no AS stmt_no, bs.state AS stmt_state, bs.expires_at AS stmt_expires_at,
               bs.currency, bs.total_cents
        FROM billing_payment_reminders r
-       JOIN billing_statements bs ON bs.id = r.statement_id
+       JOIN billing_statements bs ON bs.id = r.statement_id AND bs.org_id=r.org_id
        WHERE r.state = 'scheduled' AND r.scheduled_for <= $1
        ORDER BY r.scheduled_for ASC
        LIMIT 100
@@ -965,6 +959,8 @@ export async function dispatchDueBillingPaymentReminders(db: DB, rawAsOf?: strin
     )
   ).rows;
 
+  const reviewing=await secondaryPaymentReviewIds(db,dueRows.filter(row=>row.stmt_state==="open")
+    .map(row=>({id:row.statement_id,org_id:row.org_id})));
   let queued = 0;
   let stopped = 0;
   for (const row of dueRows) {
@@ -997,6 +993,11 @@ export async function dispatchDueBillingPaymentReminders(db: DB, rawAsOf?: strin
       continue;
     }
 
+    if (reviewing.has(row.statement_id)) {
+      await stopReminderForReview(db,row.id);
+      stopped++;
+      continue;
+    }
     const linkCode = row.payment_link_id
       ? (
           await db.query<{ link_code: string }>(`SELECT link_code FROM billing_payment_links WHERE id = $1`, [
@@ -1035,6 +1036,13 @@ export async function dispatchDueBillingPaymentReminders(db: DB, rawAsOf?: strin
   return { queued, stopped };
 }
 
+// Cancel only this reminder stage. A hold is not cancellation of the bill
+// or the signed link, nor does the eventual refund revive an old demand.
+async function stopReminderForReview(db:DB,id:string) {
+  await db.query(`UPDATE billing_payment_reminders SET state='stopped_canceled',stop_reason='payment_review',
+      stopped_at=now(),updated_at=now() WHERE id=$1 AND state IN ('scheduled','queued')`,[id]);
+}
+
 /**
  * Worker consumer for billing.payment_reminder outbox events.
  * Re-validates statement & obligation live state before sending any email/in-app notice.
@@ -1043,7 +1051,10 @@ export async function executeBillingPaymentReminderOutbox(db: DB, payload: Recor
   const reminderId = String(payload.reminder_id ?? "");
   const statementId = String(payload.statement_id ?? "");
   if (!reminderId || !statementId) return { skipped: true };
-
+  const org=(await db.query<{org_id:string}>(`SELECT org_id FROM billing_payment_reminders
+      WHERE id=$1 AND statement_id=$2`,[reminderId,statementId])).rows[0]?.org_id;
+  if (!org) return { skipped:true };
+  await lock(db,"org:"+org);
   const rem = (
     await db.query<{
       id: string;
@@ -1059,10 +1070,10 @@ export async function executeBillingPaymentReminderOutbox(db: DB, payload: Recor
               bs.state AS stmt_state, bs.expires_at AS stmt_expires_at,
               bs.statement_no AS stmt_no, bs.currency, bs.total_cents
        FROM billing_payment_reminders r
-       JOIN billing_statements bs ON bs.id = r.statement_id
-       WHERE r.id = $1 AND bs.id = $2
+       JOIN billing_statements bs ON bs.id = r.statement_id AND bs.org_id=r.org_id
+       WHERE r.id = $1 AND bs.id = $2 AND r.org_id=$3
        FOR UPDATE`,
-      [reminderId, statementId],
+      [reminderId, statementId,org],
     )
   ).rows[0];
 
@@ -1096,6 +1107,11 @@ export async function executeBillingPaymentReminderOutbox(db: DB, payload: Recor
       reason: `outbox_stopped_${outcome}`,
     });
     return { skipped: true, stopped_outcome: outcome };
+  }
+
+  if (await hasUnresolvedSecondaryCheckout(db,org,statementId)) {
+    await stopReminderForReview(db,reminderId);
+    return { skipped:true,stopped_outcome:"payment_review" };
   }
 
   const recipient = (
