@@ -5912,13 +5912,34 @@ test("Stocktake, warehouse incident compensation, stage refunds, dispute freezes
   // Open after-sales re-inspection ticket (afterSales.ticket_id) also blocks closure until resolved.
   const closeOpenTicket=await admin.fetch(`/staff/orders/${oMain.id}/close`,{},"POST",409);
   assert.equal(closeOpenTicket.error.code,"OPEN_AFTER_SALES_TICKET");
-  await admin.fetch(`/staff/tickets/${afterSales.ticket_id}/events`,{
-    kind:"resolve",
-    revision:1,
-    body:"Re-verified sleeve measurement and closed after-sales ticket.",
+  const casePath=`/cases/${afterSales.ticket_id}`;
+  const staffEvents=`/staff/tickets/${afterSales.ticket_id}/events`;
+  const staffReply=`/staff/support/tickets/${afterSales.ticket_id}/reply-translated`;
+  const currentCase=await c.fetch(casePath);
+  const internalNote="Stocktake and handover reviewed. No new physical measurement was taken.";
+  const deniedResolve=await admin.fetch(staffEvents,{
+    kind:"resolve",revision:currentCase.revision,body:internalNote,
+  },"POST",409);
+  assert.equal(deniedResolve.error.code,"INVALID_STATE");
+  assert.equal((await admin.fetch(`/staff/orders/${oMain.id}/close`,{},"POST",409)).error.code,"OPEN_AFTER_SALES_TICKET");
+  const resultText="The sample has already been handed to the carrier. It could not be measured again.";
+  const result=await admin.fetch(staffReply,{
+    revision:currentCase.revision,source_body:resultText,source_locale:"en-US",target_locale:"en-US",
+    review_result:true,confirm_high_risk:true,
+  },"POST",201);
+  const publicCase=await c.fetch(casePath);
+  assert.equal(publicCase.review_result_event_id,result.event_id);
+  assert.ok(publicCase.events.some((entry:{id:string;body:string})=>entry.id===result.event_id&&entry.body===resultText));
+  assert.doesNotMatch(JSON.stringify(publicCase),/Stocktake and handover reviewed/);
+  const solvedCase=await admin.fetch(staffEvents,{
+    kind:"resolve",revision:result.revision,body:internalNote,
   });
+  const closedCase=await c.fetch(casePath+"/confirm-or-reopen",{
+    action:"confirm_resolved",revision:solvedCase.revision,
+  });
+  assert.equal(closedCase.state,"closed");
 
-  // Now that all items of oMain are outbound, refunds settled, and after-sales tickets closed, closing the order succeeds
+  // Now all items are outbound, refunds are settled, and the customer closed the after-sales case.
   const closedMain=await admin.fetch(`/staff/orders/${oMain.id}/close`,{});
   assert.equal(closedMain.state,"closed");
 });
