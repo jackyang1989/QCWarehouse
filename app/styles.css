@@ -1657,10 +1657,15 @@ button.option-card.disabled, .option-card.disabled {
   font-weight: 750;
   cursor: pointer;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  overflow-wrap: anywhere;
 }
+/* Move the category below the question before it squeezes the text into a narrow column. */
+.faq-item summary > :first-child { flex: 1 1 24em; }
+.faq-item summary > .tag { max-width: 100%; white-space: normal; }
 .faq-item p { padding-top: 12px; font-size: 12px; margin: 0 0 10px; }
 
 .report-guide { display: grid; grid-template-columns: 1.25fr 1fr; gap: 24px; align-items: start; margin-block: 20px; }
