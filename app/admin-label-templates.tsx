@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useLocale } from "./locale-context";
 import { BilingualEntityPanel } from "./bilingual-editor";
 import { Action, Tag, request, useLoad } from "./ui";
 import { StatusBanner } from "./admin-labels";
@@ -100,17 +101,24 @@ type PrintJobItemRow = {
   last_error_message: string | null;
 };
 
-const LABEL_TYPE_LABELS: Record<string, string> = {
-  item: "实物标签 (Item)",
-  package: "入库包裹 (Package)",
-  location: "库位标签 (Location)",
-  reference_seal: "确认样封存 (Seal)",
-  exception_quarantine: "异常隔离 (Quarantine)",
-  outbound_carton: "出库箱贴 (Outbound)",
-  tote_station_device: "周转箱/工位/设备",
+const LABEL_TYPE_LABELS: Record<string, { label_zh: string; label_en: string }> = {
+  item: { label_zh: "实物标签 (Item)", label_en: "Item Label" },
+  package: { label_zh: "入库包裹 (Package)", label_en: "Inbound Parcel" },
+  location: { label_zh: "库位标签 (Location)", label_en: "Storage Location" },
+  reference_seal: { label_zh: "确认样封存 (Seal)", label_en: "Golden Sample Seal" },
+  exception_quarantine: { label_zh: "异常隔离 (Quarantine)", label_en: "Exception / Quarantine" },
+  outbound_carton: { label_zh: "出库箱贴 (Outbound)", label_en: "Outbound Carton" },
+  tote_station_device: { label_zh: "周转箱/工位/设备", label_en: "Tote / Station / Device" },
 };
 
 export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
+  const { locale } = useLocale();
+  const isZh = locale === "zh-CN";
+  const copy = (zh: string, en: string) => (isZh ? zh : en);
+  const pickLabelType = (t: string) => {
+    const entry = LABEL_TYPE_LABELS[t];
+    return entry ? (isZh ? entry.label_zh : entry.label_en) : t;
+  };
   const [tab, setTab] = useState<"templates" | "printers" | "jobs">("templates");
   const [notice, setNotice] = useState<{ tone: "success" | "error"; text: string } | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -230,38 +238,41 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
       <div className="panel">
         <div className="row between flexwrap">
           <div>
-            <h1>内部标签模板、打印桥接与扫码回读中心</h1>
+            <h1>{copy("内部标签模板、打印桥接与扫码回读中心", "Internal Label Templates, Print Bridge & Scan Readback")}</h1>
             <p className="muted">
-              管理 7 类仓库内部热敏标签（严格区分于外部承运商面单）、受控 127.0.0.1 本地打印桥接配置、100% 实际尺寸 PDF 备用打印、失败仅重试与扫码回读核验。
+              {copy(
+                "管理 7 类仓库内部热敏标签（严格区分于外部承运商面单）、受控 127.0.0.1 本地打印桥接配置、100% 实际尺寸 PDF 备用打印、失败仅重试与扫码回读核验。",
+                "Manages 7 internal thermal label types (kept strictly separate from carrier shipping labels), controlled 127.0.0.1 local bridge config, 100% scale PDF fallback, failed-only retry, and scan readback verification.",
+              )}
             </p>
           </div>
           <div className="actions">
             <button type="button" className={tab === "templates" ? "button primary" : "button"} onClick={() => setTab("templates")}>
-              1. 标签模板与排版 ({tplData?.items.length ?? 0})
+              {copy(`1. 标签模板与排版 (${tplData?.items.length ?? 0})`, `1. Label Templates & Layout (${tplData?.items.length ?? 0})`)}
             </button>
             <button type="button" className={tab === "printers" ? "button primary" : "button"} onClick={() => setTab("printers")}>
-              2. 打印/扫码设备配置 ({printersData?.items.length ?? 0})
+              {copy(`2. 打印/扫码设备配置 (${printersData?.items.length ?? 0})`, `2. Printers & Scanners (${printersData?.items.length ?? 0})`)}
             </button>
             <button type="button" className={tab === "jobs" ? "button primary" : "button"} onClick={() => setTab("jobs")}>
-              3. 打印队列与扫码回读 ({jobsData?.items.length ?? 0})
+              {copy(`3. 打印队列与扫码回读 (${jobsData?.items.length ?? 0})`, `3. Print Queue & Readback (${jobsData?.items.length ?? 0})`)}
             </button>
           </div>
         </div>
-        {notice && <StatusBanner tone={notice.tone} title={notice.tone === "success" ? "操作成功" : "操作提示"}>{notice.text}</StatusBanner>}
+        {notice && <StatusBanner tone={notice.tone} title={notice.tone === "success" ? copy("操作成功", "Success") : copy("操作提示", "Notice")}>{notice.text}</StatusBanner>}
       </div>
 
       {tab === "templates" && (
         <div className="grid cols-2">
           <div className="panel stack">
-            <h2>已配置内部标签模板（7 大业务品类）</h2>
+            <h2>{copy("已配置内部标签模板（7 大业务品类）", "Configured Label Templates (7 Types)")}</h2>
             <table>
               <thead>
                 <tr>
-                  <th>编码 / 名称</th>
-                  <th>类别</th>
-                  <th>尺寸 / DPI</th>
-                  <th>版本</th>
-                  <th>操作</th>
+                  <th>{copy("编码 / 名称", "Code / Name")}</th>
+                  <th>{copy("类别", "Category")}</th>
+                  <th>{copy("尺寸 / DPI", "Size / DPI")}</th>
+                  <th>{copy("版本", "Version")}</th>
+                  <th>{copy("操作", "Action")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -269,10 +280,10 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                   <tr key={tpl.id}>
                     <td>
                       <strong>{tpl.template_code}</strong>
-                      <div className="muted">{tpl.name_zh}</div>
+                      <div className="muted">{isZh ? tpl.name_zh : (tpl.name_en ?? tpl.name_zh)}</div>
                     </td>
                     <td>
-                      <Tag tone="blue">{LABEL_TYPE_LABELS[tpl.label_type] ?? tpl.label_type}</Tag>
+                      <Tag tone="blue">{pickLabelType(tpl.label_type)}</Tag>
                     </td>
                     <td>
                       {tpl.width_mm ?? 80}×{tpl.height_mm ?? 50}mm / {tpl.dpi ?? 203}DPI
@@ -280,7 +291,7 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                     <td>v{tpl.active_version_no ?? 1}</td>
                     <td>
                       <button type="button" className="button" onClick={() => { setSelectedTplId(tpl.id); setTestPrintRes(null); }}>
-                        编辑 / 预览
+                        {copy("编辑 / 预览", "Edit / Preview")}
                       </button>
                     </td>
                   </tr>
@@ -290,17 +301,17 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
 
             {canManage && (
               <div className="panel stack" style={{ background: "#f8fafc" }}>
-                <h3>新建内部标签模板</h3>
+                <h3>{copy("新建内部标签模板", "New Label Template")}</h3>
                 <div className="row flexwrap">
-                  <input placeholder="模板编码 (如 TPL-ITEM-02)" value={newTplCode} onChange={(e) => setNewTplCode(e.target.value)} />
+                  <input placeholder={copy("模板编码 (如 TPL-ITEM-02)", "Template code (e.g. TPL-ITEM-02)")} value={newTplCode} onChange={(e) => setNewTplCode(e.target.value)} />
                   <select value={newTplType} onChange={(e) => setNewTplType(e.target.value)}>
-                    {Object.entries(LABEL_TYPE_LABELS).map(([k, v]) => (
-                      <option key={k} value={k}>{v}</option>
+                    {Object.entries(LABEL_TYPE_LABELS).map(([k, entry]) => (
+                      <option key={k} value={k}>{isZh ? entry.label_zh : entry.label_en}</option>
                     ))}
                   </select>
                 </div>
                 <div className="row flexwrap">
-                  <input placeholder="中文名称" value={newTplNameZh} onChange={(e) => setNewTplNameZh(e.target.value)} />
+                  <input placeholder={copy("中文名称", "Chinese name")} value={newTplNameZh} onChange={(e) => setNewTplNameZh(e.target.value)} />
                   <input placeholder="English Name" value={newTplNameEn} onChange={(e) => setNewTplNameEn(e.target.value)} />
                 </div>
                 <Action
@@ -320,25 +331,25 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                     setNewTplNameZh("");
                     setNewTplNameEn("");
                     setSelectedTplId(created.template.id);
-                    setNotice({ tone: "success", text: `已新建内部标签模板 ${created.template.template_code}。` });
+                    setNotice({ tone: "success", text: copy(`已新建内部标签模板 ${created.template.template_code}。`, `Created label template ${created.template.template_code}.`) });
                     reload();
                   }}
                 >
-                  创建草稿模板
+                  {copy("创建草稿模板", "Create Draft Template")}
                 </Action>
               </div>
             )}
           </div>
 
           <div className="panel stack">
-            <h2>可视化布局检查、测试打印与版本发布</h2>
+            <h2>{copy("可视化布局检查、测试打印与版本发布", "Layout Inspector, Test Print & Versioning")}</h2>
             {!detailData ? (
-              <p className="muted">选择左侧模板查看可视化块级排版、测试条码（TEST-* 禁止进入正式库务）及不可变历史版本。</p>
+              <p className="muted">{copy("选择左侧模板查看可视化块级排版、测试条码（TEST-* 禁止进入正式库务）及不可变历史版本。", "Select a template on the left to inspect blocks, generate TEST-* preview barcodes, or manage immutable versions.")}</p>
             ) : (
               <>
                 <div className="row between flexwrap">
                   <div>
-                    <strong>{detailData.template.template_code}</strong> · {detailData.template.name_zh}
+                    <strong>{detailData.template.template_code}</strong> · {isZh ? detailData.template.name_zh : (detailData.template.name_en ?? detailData.template.name_zh)}
                   </div>
                   <div className="actions">
                     <Action
@@ -347,11 +358,11 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                           version_id: editingVerId || undefined,
                         });
                         setTestPrintRes(res);
-                        setNotice({ tone: "success", text: `已生成测试标签 ${res.test_code}（仅测试，不可用于正式入库/扫码）。` });
+                        setNotice({ tone: "success", text: copy(`已生成测试标签 ${res.test_code}（仅测试，不可用于正式入库/扫码）。`, `Generated test label ${res.test_code} (test-only; blocked from live floor scans).`) });
                         reload();
                       }}
                     >
-                      生成测试打印预览 (TEST-*)
+                      {copy("生成测试打印预览 (TEST-*)", "Generate Test Print (TEST-*)")}
                     </Action>
                     {canManage && selectedVersion?.status !== "draft" && (
                       <Action
@@ -359,11 +370,11 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                           await request(`/staff/admin/label-templates/${detailData.template.id}/versions`, "POST", {
                             base_version_id: editingVerId || undefined,
                           });
-                          setNotice({ tone: "success", text: "已基于当前版本创建可编辑草稿版本。" });
+                          setNotice({ tone: "success", text: copy("已基于当前版本创建可编辑草稿版本。", "Created editable draft revision from current version.") });
                           reload();
                         }}
                       >
-                        新建草稿版本
+                        {copy("新建草稿版本", "New Draft Revision")}
                       </Action>
                     )}
                   </div>
@@ -372,10 +383,10 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                 <div className="panel stack" style={{ background: "#f8fafc" }}>
                   <div className="row between flexwrap">
                     <strong>
-                      版本 v{selectedVersion?.version_no ?? 1} · 状态 <Tag tone={selectedVersion?.status === "published" ? "green" : "yellow"}>{selectedVersion?.status}</Tag>
+                      {copy("版本", "Version")} v{selectedVersion?.version_no ?? 1} · {copy("状态", "Status")} <Tag tone={selectedVersion?.status === "published" ? "green" : "yellow"}>{selectedVersion?.status}</Tag>
                     </strong>
                     <span className="muted">
-                      规格：{selectedVersion?.width_mm}×{selectedVersion?.height_mm}mm · 条码：{selectedVersion?.barcode_format}
+                      {copy("规格：", "Size: ")}{selectedVersion?.width_mm}×{selectedVersion?.height_mm}mm · {copy("条码：", "Barcode: ")}{selectedVersion?.barcode_format}
                     </span>
                   </div>
 
@@ -400,20 +411,20 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                     <div className="stack">
                       <div className="row flexwrap">
                         <label>
-                          纸张预设
+                          {copy("纸张预设", "Label preset")}
                           <select value={verSizePreset} onChange={(e) => setVerSizePreset(e.target.value)}>
                             <option value="compact_50x30">50×30mm</option>
                             <option value="standard_80x50">80×50mm</option>
                             <option value="shelf_100x60">100×60mm</option>
-                            <option value="custom">自定义 (mm)</option>
+                            <option value="custom">{copy("自定义 (mm)", "Custom (mm)")}</option>
                           </select>
                         </label>
                         <label>
-                          宽(mm)
+                          {copy("宽(mm)", "Width (mm)")}
                           <input type="number" value={verWidthMm} onChange={(e) => setVerWidthMm(Number(e.target.value))} style={{ width: 72 }} />
                         </label>
                         <label>
-                          高(mm)
+                          {copy("高(mm)", "Height (mm)")}
                           <input type="number" value={verHeightMm} onChange={(e) => setVerHeightMm(Number(e.target.value))} style={{ width: 72 }} />
                         </label>
                         <label>
@@ -425,23 +436,23 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                           </select>
                         </label>
                         <label>
-                          介质
+                          {copy("介质", "Media type")}
                           <select value={verMediaType} onChange={(e) => setVerMediaType(e.target.value)}>
-                            <option value="thermal_direct">热敏纸</option>
-                            <option value="thermal_transfer">热转印</option>
-                            <option value="pdf_sheet">PDF 纸张</option>
+                            <option value="thermal_direct">{copy("热敏纸", "Direct thermal")}</option>
+                            <option value="thermal_transfer">{copy("热转印", "Thermal transfer")}</option>
+                            <option value="pdf_sheet">{copy("PDF 纸张", "PDF sheet")}</option>
                           </select>
                         </label>
                         <label>
-                          条码格式
+                          {copy("条码格式", "Barcode format")}
                           <select value={verBarcodeFormat} onChange={(e) => setVerBarcodeFormat(e.target.value)}>
                             <option value="CODE_128B_AND_QR">Code-128B + QR</option>
-                            <option value="CODE_128B">仅 Code-128B</option>
-                            <option value="QR">仅 QR</option>
+                            <option value="CODE_128B">{copy("仅 Code-128B", "Code-128B only")}</option>
+                            <option value="QR">{copy("仅 QR", "QR only")}</option>
                           </select>
                         </label>
                         <label>
-                          默认份数
+                          {copy("默认份数", "Default copies")}
                           <input type="number" min={1} max={20} value={verDefaultCopies} onChange={(e) => setVerDefaultCopies(Number(e.target.value))} style={{ width: 64 }} />
                         </label>
                       </div>
@@ -458,20 +469,20 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                               default_copies: verDefaultCopies,
                               layout_blocks: blocksDraft,
                             });
-                            setNotice({ tone: "success", text: "草稿布局与尺寸规格已校验并保存（禁止隐私字段与快递面单元素）。" });
+                            setNotice({ tone: "success", text: copy("草稿布局与尺寸规格已校验并保存（禁止隐私字段与快递面单元素）。", "Validated and saved draft layout (PII and carrier-waybill elements prohibited).") });
                             reload();
                           }}
                         >
-                          校验并保存草稿
+                          {copy("校验并保存草稿", "Validate & Save Draft")}
                         </Action>
                         <Action
                           run={async () => {
                             await request(`/staff/admin/label-templates/versions/${selectedVersion.id}/publish`, "POST", {});
-                            setNotice({ tone: "success", text: "新版本已发布并锁定为不可变历史快照。" });
+                            setNotice({ tone: "success", text: copy("新版本已发布并锁定为不可变历史快照。", "Published and locked immutable template revision.") });
                             reload();
                           }}
                         >
-                          发布新版本
+                          {copy("发布新版本", "Publish Version")}
                         </Action>
                       </div>
                     </div>
@@ -482,11 +493,11 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                       <Action
                         run={async () => {
                           await request(`/staff/admin/label-templates/versions/${selectedVersion.id}/archive`, "POST", {});
-                          setNotice({ tone: "success", text: `版本 v${selectedVersion.version_no} 已归档。` });
+                          setNotice({ tone: "success", text: copy(`版本 v${selectedVersion.version_no} 已归档。`, `Archived version v${selectedVersion.version_no}.`) });
                           reload();
                         }}
                       >
-                        归档此已发布版本
+                        {copy("归档此已发布版本", "Archive Published Version")}
                       </Action>
                     </div>
                   )}
@@ -494,7 +505,7 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                   {canManage && (
                     <div className="row flexwrap">
                       <input
-                        placeholder="新副本模板编码（如 TPL-ITEM-CN01）"
+                        placeholder={copy("新副本模板编码（如 TPL-ITEM-CN01）", "Clone template code (e.g. TPL-ITEM-CN01)")}
                         value={cloneCode}
                         onChange={(e) => setCloneCode(e.target.value)}
                       />
@@ -504,11 +515,11 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                             template_code: cloneCode.trim(),
                           });
                           setCloneCode("");
-                          setNotice({ tone: "success", text: "已复制生成新草稿模板。" });
+                          setNotice({ tone: "success", text: copy("已复制生成新草稿模板。", "Cloned into a new draft template.") });
                           reload();
                         }}
                       >
-                        复制为新模板
+                        {copy("复制为新模板", "Clone Template")}
                       </Action>
                     </div>
                   )}
@@ -516,14 +527,14 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
 
                 {testPrintRes && (
                   <div className="panel stack">
-                    <strong>测试打印结果：{testPrintRes.test_code}</strong>
+                    <strong>{copy("测试打印结果：", "Test Print Output: ")}{testPrintRes.test_code}</strong>
                     <p className="muted">
-                      {testPrintRes.production_blocked_note} · <a href={testPrintRes.pdf_url} target="_blank" rel="noreferrer">打开测试 PDF (100% 实际尺寸)</a>
+                      {testPrintRes.production_blocked_note} · <a href={testPrintRes.pdf_url} target="_blank" rel="noreferrer">{copy("打开测试 PDF (100% 实际尺寸)", "Open Test PDF (100% Scale)")}</a>
                     </p>
-                    <img src={testPrintRes.png_url} alt="测试条码预览" style={{ maxWidth: 320, border: "1px solid #cbd5e1", borderRadius: 6 }} />
+                    <img src={testPrintRes.png_url} alt={copy("测试条码预览", "Test barcode preview")} style={{ maxWidth: 320, border: "1px solid #cbd5e1", borderRadius: 6 }} />
                     {testPrintRes.zpl_preview && (
                       <details>
-                        <summary>查看生成的 ZPL-II / TSPL2 预览指令</summary>
+                        <summary>{copy("查看生成的 ZPL-II / TSPL2 预览指令", "Inspect Generated ZPL-II / TSPL2 Preview")}</summary>
                         <pre style={{ fontSize: 11, overflowX: "auto" }}>{testPrintRes.zpl_preview}</pre>
                         {testPrintRes.tspl_preview && <pre style={{ fontSize: 11, overflowX: "auto" }}>{testPrintRes.tspl_preview}</pre>}
                       </details>
@@ -536,13 +547,13 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                     key={String(detailData.template.id)}
                     entityType="label_template"
                     entityId={String(detailData.template.id)}
-                    entityLabel={`${String(detailData.template.template_code)} · ${String(detailData.template.name_zh ?? "")}`}
+                    entityLabel={`${String(detailData.template.template_code)} · ${String(isZh ? (detailData.template.name_zh ?? "") : (detailData.template.name_en ?? detailData.template.name_zh ?? ""))}`}
                     purposeCode="CMS_TEMPLATE_TRANSLATION_DRAFT"
                     actor={actor}
                     fields={[
                       {
                         field_key: "name",
-                        label: "标签模板名称",
+                        label: copy("标签模板名称", "Label Template Name"),
                         source_text: String(detailData.template.name_zh ?? ""),
                       },
                     ]}
@@ -557,16 +568,16 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
       {tab === "printers" && (
         <div className="grid cols-2">
           <div className="panel stack">
-            <h2>仓库热敏打印机与扫码枪设备清单</h2>
-            <p className="muted">浏览器无法直接静默调用本地热敏驱动。未配对或离线设备自动回退至浏览器 PDF 100% 实际尺寸打印（关闭自动缩放与页眉页脚）。</p>
+            <h2>{copy("仓库热敏打印机与扫码枪设备清单", "Warehouse Thermal Printers & Scanners")}</h2>
+            <p className="muted">{copy("浏览器无法直接静默调用本地热敏驱动。未配对或离线设备自动回退至浏览器 PDF 100% 实际尺寸打印（关闭自动缩放与页眉页脚）。", "Browsers cannot silently invoke native thermal drivers. Unpaired or offline devices fall back automatically to 100% scale PDF printing (disable scaling and headers/footers).")}</p>
             <table>
               <thead>
                 <tr>
-                  <th>设备编码 / 仓库</th>
-                  <th>类型</th>
-                  <th>批准 / 在线</th>
-                  <th>打印模式</th>
-                  <th>选择</th>
+                  <th>{copy("设备编码 / 仓库", "Device / Warehouse")}</th>
+                  <th>{copy("类型", "Role")}</th>
+                  <th>{copy("批准 / 在线", "Approval / Online")}</th>
+                  <th>{copy("打印模式", "Print Mode")}</th>
+                  <th>{copy("选择", "Select")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -582,7 +593,7 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                       <Tag tone={dev.online_status === "online" ? "green" : "gray"}>{dev.online_status}</Tag>
                     </td>
                     <td>
-                      {dev.print_mode ?? "browser_pdf"} ({dev.protocol ?? "pdf"}) {dev.bridge_paired ? "· 已配对" : ""}
+                      {dev.print_mode ?? "browser_pdf"} ({dev.protocol ?? "pdf"}) {dev.bridge_paired ? copy("· 已配对", "· Paired") : ""}
                     </td>
                     <td>
                       <button
@@ -598,7 +609,7 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                           setPairResult(null);
                         }}
                       >
-                        配置
+                        {copy("配置", "Configure")}
                       </button>
                     </td>
                   </tr>
@@ -608,28 +619,28 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
           </div>
 
           <div className="panel stack">
-            <h2>设备打印协议与受控本地桥接配对</h2>
+            <h2>{copy("设备打印协议与受控本地桥接配对", "Print Protocol & Local Bridge Pairing")}</h2>
             {selectedDeviceId ? (
               <>
                 <label>
-                  打印通道模式
+                  {copy("打印通道模式", "Print channel mode")}
                   <select value={printMode} onChange={(e) => setPrintMode(e.target.value as "browser_pdf" | "local_bridge")}>
-                    <option value="browser_pdf">浏览器 PDF 100% 实际尺寸打印（通用必备）</option>
-                    <option value="local_bridge">受控本地打印桥接 127.0.0.1（一键直打）</option>
+                    <option value="browser_pdf">{copy("浏览器 PDF 100% 实际尺寸打印（通用必备）", "Browser 100% Scale PDF (universal baseline)")}</option>
+                    <option value="local_bridge">{copy("受控本地打印桥接 127.0.0.1（一键直打）", "Controlled Local Bridge 127.0.0.1 (direct print)")}</option>
                   </select>
                 </label>
                 <label>
-                  热敏协议 / 驱动
+                  {copy("热敏协议 / 驱动", "Thermal protocol / driver")}
                   <select value={protocol} onChange={(e) => setProtocol(e.target.value)}>
                     <option value="pdf">PDF (Browser 100%)</option>
                     <option value="zpl">ZPL-II (Zebra / 203-300 DPI)</option>
                     <option value="tspl">TSPL2 (TSC / Gprinter)</option>
                     <option value="system_driver">System Driver (CUPS/Spool)</option>
-                    <option value="unknown_unverified">Unknown / Unverified (待实机确认)</option>
+                    <option value="unknown_unverified">{copy("Unknown / Unverified (待实机确认)", "Unknown / Unverified (pending hardware)")}</option>
                   </select>
                 </label>
                 <label>
-                  分辨率 (DPI)
+                  {copy("分辨率 (DPI)", "Resolution (DPI)")}
                   <select value={dpi} onChange={(e) => setDpi(Number(e.target.value))}>
                     <option value={203}>203 DPI</option>
                     <option value={300}>300 DPI</option>
@@ -637,11 +648,11 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                   </select>
                 </label>
                 <label>
-                  本地打印桥接回环地址（仅限 127.0.0.1 / localhost）
+                  {copy("本地打印桥接回环地址（仅限 127.0.0.1 / localhost）", "Local print bridge loopback URL (127.0.0.1 / localhost only)")}
                   <input value={bridgeUrl} onChange={(e) => setBridgeUrl(e.target.value)} />
                 </label>
                 <label>
-                  桥接白名单系统打印机名称
+                  {copy("桥接白名单系统打印机名称", "Whitelisted OS printer name")}
                   <input value={whitelistPrinter} onChange={(e) => setWhitelistPrinter(e.target.value)} />
                 </label>
                 {canManage && (
@@ -655,35 +666,35 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                           bridge_endpoint_url: printMode === "local_bridge" ? bridgeUrl : null,
                           bridge_whitelist_printer_name: printMode === "local_bridge" ? whitelistPrinter : null,
                         });
-                        setNotice({ tone: "success", text: "打印机设备配置已更新。" });
+                        setNotice({ tone: "success", text: copy("打印机设备配置已更新。", "Printer configuration updated.") });
                         reload();
                       }}
                     >
-                      保存设备配置
+                      {copy("保存设备配置", "Save Printer Config")}
                     </Action>
                     <Action
                       run={async () => {
                         const res = await request(`/staff/admin/printers/${selectedDeviceId}/pair-bridge`, "POST", { ttl_minutes: 15 });
                         setPairResult(res);
-                        setNotice({ tone: "success", text: "已签发短期配对凭证与 HMAC 密钥（仅展示一次）。" });
+                        setNotice({ tone: "success", text: copy("已签发短期配对凭证与 HMAC 密钥（仅展示一次）。", "Issued short-lived bridge pairing token and HMAC key (shown once).") });
                         reload();
                       }}
                     >
-                      签发本地桥接短期配对凭证
+                      {copy("签发本地桥接短期配对凭证", "Issue Short-Lived Bridge Token")}
                     </Action>
                   </div>
                 )}
                 {pairResult && (
                   <div className="panel stack" style={{ background: "#f0fdf4" }}>
-                    <strong>一次性桥接配置摘要（请填入本地 Bridge 环境变量）</strong>
+                    <strong>{copy("一次性桥接配置摘要（请填入本地 Bridge 环境变量）", "One-Time Bridge Config Summary (Set in Local Bridge Env)")}</strong>
                     <div className="code">QCW_PRINT_WHITELIST={pairResult.whitelisted_printer_name}</div>
                     <div className="code">QCW_PRINT_BRIDGE_SECRET={pairResult.hmac_secret}</div>
-                    <div className="muted">配对令牌：{pairResult.pairing_token} · 过期：{pairResult.expires_at}</div>
+                    <div className="muted">{copy("配对令牌：", "Pairing token: ")}{pairResult.pairing_token} · {copy("过期：", "Expires: ")}{pairResult.expires_at}</div>
                   </div>
                 )}
               </>
             ) : (
-              <p className="muted">暂无已登记的打印机/扫码枪设备，请先在设备中心完成批准登记。</p>
+              <p className="muted">{copy("暂无已登记的打印机/扫码枪设备，请先在设备中心完成批准登记。", "No registered printer/scanner devices yet; approve devices in the facility equipment desk first.")}</p>
             )}
           </div>
         </div>
@@ -692,14 +703,14 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
       {tab === "jobs" && (
         <div className="grid cols-2">
           <div className="panel stack">
-            <h2>内部标签打印任务队列</h2>
+            <h2>{copy("内部标签打印任务队列", "Internal Label Print Queue")}</h2>
             <table>
               <thead>
                 <tr>
-                  <th>任务单号 / 模式</th>
-                  <th>类别</th>
-                  <th>数量与状态</th>
-                  <th>详情</th>
+                  <th>{copy("任务单号 / 模式", "Job No. / Mode")}</th>
+                  <th>{copy("类别", "Category")}</th>
+                  <th>{copy("数量与状态", "Counts & Status")}</th>
+                  <th>{copy("详情", "Details")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -708,19 +719,19 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                     <td>
                       <strong>{job.job_no}</strong>
                       <div className="muted">
-                        {job.effective_mode} {job.fallback_used ? "· 已回退PDF" : ""} {job.is_test ? "· TEST" : ""}
+                        {job.effective_mode} {job.fallback_used ? copy("· 已回退PDF", "· PDF fallback") : ""} {job.is_test ? "· TEST" : ""}
                       </div>
                     </td>
                     <td>{job.label_type}</td>
                     <td>
                       <Tag tone={job.status === "readback_verified" ? "green" : job.status.includes("failed") ? "red" : "blue"}>{job.status}</Tag>
                       <div className="muted">
-                        {job.verified_items}/{job.total_items} 已回读 · 失败 {job.failed_items}
+                        {copy(`${job.verified_items}/${job.total_items} 已回读 · 失败 ${job.failed_items}`, `${job.verified_items}/${job.total_items} read back · failed ${job.failed_items}`)}
                       </div>
                     </td>
                     <td>
                       <button type="button" className="button" onClick={() => setSelectedJobId(job.id)}>
-                        打开任务
+                        {copy("打开任务", "Open Job")}
                       </button>
                     </td>
                   </tr>
@@ -729,31 +740,31 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
             </table>
 
             <div className="panel stack" style={{ background: "#f8fafc" }}>
-              <h3>发起新打印任务</h3>
+              <h3>{copy("发起新打印任务", "Create Print Job")}</h3>
               <div className="row flexwrap">
                 <select value={jobLabelType} onChange={(e) => setJobLabelType(e.target.value)}>
-                  {Object.entries(LABEL_TYPE_LABELS).map(([k, v]) => (
-                    <option key={k} value={k}>{v}</option>
+                  {Object.entries(LABEL_TYPE_LABELS).map(([k, entry]) => (
+                    <option key={k} value={k}>{isZh ? entry.label_zh : entry.label_en}</option>
                   ))}
                 </select>
                 <select value={jobPrintMode} onChange={(e) => setJobPrintMode(e.target.value as "browser_pdf" | "local_bridge")}>
-                  <option value="browser_pdf">浏览器 PDF 100%</option>
-                  <option value="local_bridge">受控本地桥接 127.0.0.1</option>
+                  <option value="browser_pdf">{copy("浏览器 PDF 100%", "Browser 100% PDF")}</option>
+                  <option value="local_bridge">{copy("受控本地桥接 127.0.0.1", "Local Bridge 127.0.0.1")}</option>
                 </select>
                 <select value={jobDeviceId} onChange={(e) => setJobDeviceId(e.target.value)}>
-                  <option value="">默认 / 不指定设备</option>
+                  <option value="">{copy("默认 / 不指定设备", "Default / unassigned")}</option>
                   {(printersData?.items ?? []).filter((d) => d.device_role === "printer").map((d) => (
                     <option key={d.device_id} value={d.device_id}>{d.device_code} ({d.online_status})</option>
                   ))}
                 </select>
               </div>
               <input
-                placeholder="目标 UUID 列表（多个用英文逗号分隔）"
+                placeholder={copy("目标 UUID 列表（多个用英文逗号分隔）", "Target UUIDs (comma-separated)")}
                 value={jobTargetsCsv}
                 onChange={(e) => setJobTargetsCsv(e.target.value)}
               />
               <input
-                placeholder="重打原因（仅重打已有编码时必填）"
+                placeholder={copy("重打原因（仅重打已有编码时必填）", "Reprint reason (required when reprinting existing codes)")}
                 value={jobCreateReprintReason}
                 onChange={(e) => setJobCreateReprintReason(e.target.value)}
               />
@@ -774,19 +785,19 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                   } else {
                     setPendingBridgeDispatch(null);
                   }
-                  setNotice({ tone: "success", text: `打印任务 ${res.job.job_no} 已创建（${res.job.effective_mode}）。` });
+                  setNotice({ tone: "success", text: copy(`打印任务 ${res.job.job_no} 已创建（${res.job.effective_mode}）。`, `Created print job ${res.job.job_no} (${res.job.effective_mode}).`) });
                   reload();
                 }}
               >
-                生成打印任务
+                {copy("生成打印任务", "Create Print Job")}
               </Action>
             </div>
           </div>
 
           <div className="panel stack">
-            <h2>贴纸状态、失败仅重试、补打与扫码回读</h2>
+            <h2>{copy("贴纸状态、失败仅重试、补打与扫码回读", "Label Status, Failed-Only Retry, Reprint & Scan Readback")}</h2>
             {!jobDetailData ? (
-              <p className="muted">选择左侧打印任务查看每枚贴纸回读状态、PDF/ZPL/TSPL 指令与重打原因留痕。</p>
+              <p className="muted">{copy("选择左侧打印任务查看每枚贴纸回读状态、PDF/ZPL/TSPL 指令与重打原因留痕。", "Select a print job on the left to inspect per-label readback state, PDF/ZPL/TSPL payloads, and reprint audit logs.")}</p>
             ) : (
               <>
                 <div className="row between flexwrap">
@@ -796,7 +807,7 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                   <div className="actions">
                     {jobDetailData.job.pdf_url && (
                       <a className="button" href={jobDetailData.job.pdf_url} target="_blank" rel="noreferrer">
-                        打开 100% PDF
+                        {copy("打开 100% PDF", "Open 100% PDF")}
                       </a>
                     )}
                     {jobDetailData.job.failed_items > 0 && (
@@ -806,11 +817,11 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                           if (res.bridge_dispatch) {
                             setPendingBridgeDispatch({ jobId: jobDetailData.job.id, ...res.bridge_dispatch });
                           }
-                          setNotice({ tone: "success", text: "已仅针对失败贴纸重建下发指令，未重打成功贴纸。" });
+                          setNotice({ tone: "success", text: copy("已仅针对失败贴纸重建下发指令，未重打成功贴纸。", "Requeued failed labels only without reprinting already-printed labels.") });
                           reload();
                         }}
                       >
-                        仅重试失败标签 ({jobDetailData.job.failed_items})
+                        {copy(`仅重试失败标签 (${jobDetailData.job.failed_items})`, `Retry Failed Only (${jobDetailData.job.failed_items})`)}
                       </Action>
                     )}
                     {pendingBridgeDispatch && pendingBridgeDispatch.jobId === jobDetailData.job.id && (
@@ -844,23 +855,25 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                           setPendingBridgeDispatch(null);
                           setNotice({
                             tone: resp.ok ? "success" : "error",
-                            text: resp.ok ? "本地桥接已打印，请扫码回读每枚贴纸。" : "本地桥接返回失败，可点击仅重试失败标签或改用 100% PDF。",
+                            text: resp.ok
+                              ? copy("本地桥接已打印，请扫码回读每枚贴纸。", "Local bridge printed labels; scan each label to confirm readback.")
+                              : copy("本地桥接返回失败，可点击仅重试失败标签或改用 100% PDF。", "Local bridge reported failure; retry failed labels or use 100% PDF fallback."),
                           });
                           reload();
                         }}
                       >
-                        发送到本地桥接 (127.0.0.1)
+                        {copy("发送到本地桥接 (127.0.0.1)", "Send to Local Bridge (127.0.0.1)")}
                       </Action>
                     )}
                     {["generated", "queued"].includes(jobDetailData.job.status) && (
                       <Action
                         run={async () => {
-                          await request(`/staff/print-jobs/${jobDetailData.job.id}/cancel`, "POST", { reason: "操作员取消未执行任务" });
-                          setNotice({ tone: "success", text: "已取消未执行的打印任务。" });
+                          await request(`/staff/print-jobs/${jobDetailData.job.id}/cancel`, "POST", { reason: "Operator cancelled queued print job" });
+                          setNotice({ tone: "success", text: copy("已取消未执行的打印任务。", "Cancelled queued print job.") });
                           reload();
                         }}
                       >
-                        取消未执行任务
+                        {copy("取消未执行任务", "Cancel Queued Job")}
                       </Action>
                     )}
                   </div>
@@ -868,7 +881,7 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
 
                 <div className="row flexwrap">
                   <input
-                    placeholder="扫码枪或手工录入贴纸条码回读..."
+                    placeholder={copy("扫码枪或手工录入贴纸条码回读...", "Scan or enter label barcode to verify...")}
                     value={readbackCode}
                     onChange={(e) => setReadbackCode(e.target.value)}
                   />
@@ -878,17 +891,17 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                         scanned_code: readbackCode.trim(),
                       });
                       setReadbackCode("");
-                      setNotice({ tone: "success", text: "贴纸扫码回读核验通过。" });
+                      setNotice({ tone: "success", text: copy("贴纸扫码回读核验通过。", "Label scan readback verified.") });
                       reload();
                     }}
                   >
-                    提交扫码回读
+                    {copy("提交扫码回读", "Verify Readback")}
                   </Action>
                 </div>
 
                 <div className="row flexwrap">
                   <input
-                    placeholder="重打/作废原因（不改变原实物唯一编码）"
+                    placeholder={copy("重打/作废原因（不改变原实物唯一编码）", "Reprint / void reason (preserves entity code)")}
                     value={reprintReason}
                     onChange={(e) => setReprintReason(e.target.value)}
                   />
@@ -898,11 +911,11 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                         reprint_reason: reprintReason.trim(),
                       });
                       setReprintReason("");
-                      setNotice({ tone: "success", text: "已保留原实体编号作废旧贴纸并生成重打任务。" });
+                      setNotice({ tone: "success", text: copy("已保留原实体编号作废旧贴纸并生成重打任务。", "Voided prior labels and created reprint job while preserving original entity codes.") });
                       reload();
                     }}
                   >
-                    申请整批重打
+                    {copy("申请整批重打", "Reprint Batch")}
                   </Action>
                 </div>
 
@@ -910,10 +923,10 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                   <thead>
                     <tr>
                       <th>#</th>
-                      <th>实体编码 / 贴纸序列号</th>
-                      <th>第几次</th>
-                      <th>状态</th>
-                      <th>操作</th>
+                      <th>{copy("实体编码 / 贴纸序列号", "Entity Code / Label Serial")}</th>
+                      <th>{copy("第几次", "Seq")}</th>
+                      <th>{copy("状态", "Status")}</th>
+                      <th>{copy("操作", "Action")}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -924,7 +937,7 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                           <strong>{it.entity_code}</strong>
                           <div className="muted">{it.label_serial}</div>
                         </td>
-                        <td>#{it.print_sequence_no} {it.is_reprint ? "(重打)" : ""}</td>
+                        <td>#{it.print_sequence_no} {it.is_reprint ? copy("(重打)", "(reprint)") : ""}</td>
                         <td><Tag tone={it.status === "readback_verified" ? "green" : it.status === "failed" ? "red" : "blue"}>{it.status}</Tag></td>
                         <td>
                           {!["voided", "quarantined"].includes(it.status) && (
@@ -932,26 +945,26 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                               <Action
                                 run={async () => {
                                   await request(`/staff/print-jobs/items/${it.id}/void`, "POST", {
-                                    reason: voidReason.trim() || "破损或错贴作废",
+                                    reason: voidReason.trim() || "Damaged or misapplied label voided",
                                     quarantine: false,
                                   });
-                                  setNotice({ tone: "success", text: `已作废贴纸 ${it.label_serial}。` });
+                                  setNotice({ tone: "success", text: copy(`已作废贴纸 ${it.label_serial}。`, `Voided label ${it.label_serial}.`) });
                                   reload();
                                 }}
                               >
-                                作废贴纸
+                                {copy("作废贴纸", "Void Label")}
                               </Action>
                               <Action
                                 run={async () => {
                                   await request(`/staff/print-jobs/items/${it.id}/void`, "POST", {
-                                    reason: voidReason.trim() || "误贴异常隔离",
+                                    reason: voidReason.trim() || "Quarantined misapplied label",
                                     quarantine: true,
                                   });
-                                  setNotice({ tone: "success", text: `已隔离异常贴纸 ${it.label_serial}。` });
+                                  setNotice({ tone: "success", text: copy(`已隔离异常贴纸 ${it.label_serial}。`, `Quarantined exception label ${it.label_serial}.`) });
                                   reload();
                                 }}
                               >
-                                异常隔离
+                                {copy("异常隔离", "Quarantine")}
                               </Action>
                             </div>
                           )}
@@ -961,7 +974,7 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                   </tbody>
                 </table>
                 <input
-                  placeholder="单枚作废说明（可选，默认“破损或错贴作废”）"
+                  placeholder={copy("单枚作废说明（可选，默认“破损或错贴作废”）", "Single-label void reason (optional)")}
                   value={voidReason}
                   onChange={(e) => setVoidReason(e.target.value)}
                 />

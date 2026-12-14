@@ -26,6 +26,11 @@ const GUARDED_BILINGUAL_PAGES = [
   { path: "app/admin-capacity-sla.tsx", contract: "useLocale" },
   { path: "app/admin-config-inventory.tsx", contract: "useLocale" },
   { path: "app/admin-storage.tsx", contract: "useLocale" },
+  { path: "app/admin-orders.tsx", contract: "useLocale" },
+  { path: "app/admin-measurement-templates.tsx", contract: "useLocale" },
+  { path: "app/admin-label-templates.tsx", contract: "useLocale" },
+  { path: "app/admin-cost-margin.tsx", contract: "useLocale" },
+  { path: "app/admin-capture-channels.tsx", contract: "useLocale" },
 ];
 
 function stripCommentsPreserveLines(source) {

@@ -753,6 +753,9 @@ export function StaffObjectDrawer({
 }:{
   target:StaffObjectTarget|null;onClose:()=>void;onNavigateTarget?:(next:StaffObjectTarget)=>void;actor?:Row;
 }) {
+  const { locale } = useLocale();
+  const isZh = locale === "zh-CN";
+  const copy = (zh: string, en: string) => (isZh ? zh : en);
   const [current,setCurrent]=useState<StaffObjectTarget|null>(target);
   const [itemPage,setItemPage]=useState(1);
   useEffect(()=>{setCurrent(target);setItemPage(1);},[target?.kind,target?.ref]);
@@ -773,58 +776,58 @@ export function StaffObjectDrawer({
   const exact=current.kind==="tracking"&&current.ref.startsWith("tracker:");
   const d=exact&&(view.refreshing||view.error||current.ref!==target?.ref)?undefined:view.data;
   const titleMap={
-    tracking:`物流单号速览 · ${exact?d?.tracker?.tracking_norm??"本单运单":current.ref}`,
-    package:`包裹详情速览 · ${current.ref}`,
-    item:`库内实物速览 · ${current.ref}`,
-    batch:`出库批次速览 · #${current.ref.slice(0,8)}`,
+    tracking:copy(`物流单号速览 · ${exact?d?.tracker?.tracking_norm??"本单运单":current.ref}`, `Tracking Summary · ${exact?d?.tracker?.tracking_norm??"Waybill":current.ref}`),
+    package:copy(`包裹详情速览 · ${current.ref}`, `Parcel Summary · ${current.ref}`),
+    item:copy(`库内实物速览 · ${current.ref}`, `Warehouse Item Summary · ${current.ref}`),
+    batch:copy(`出库批次速览 · #${current.ref.slice(0,8)}`, `Dispatch Batch · #${current.ref.slice(0,8)}`),
   };
   return <ModalDrawer
     open={Boolean(current)}
     onClose={onClose}
     wide={current.kind==="package"||current.kind==="batch"}
     title={titleMap[current.kind]}
-    subtitle="点击关联单号可在当前抽屉内直接穿透查看上下游对象"
+    subtitle={copy("点击关联单号可在当前抽屉内直接穿透查看上下游对象", "Click any linked reference to inspect upstream/downstream objects in this drawer")}
     footer={<div className="actions">
-      {current.kind==="tracking"&&canLogistics&&<Link className="button sm" href="/admin/logistics" onClick={onClose}>前往物流监控台 →</Link>}
-      {current.kind==="package"&&canIntake&&d?.parcel?.code&&<Link className="button sm" href={`/wh/packages/${d.parcel.code}`} onClick={onClose}>打开完整包裹工作台 →</Link>}
-      {current.kind==="item"&&canIntake&&d?.item?.code&&<Link className="button sm" href={`/wh/samples/${d.item.code}`} onClick={onClose}>打开完整样品工作台 →</Link>}
-      {current.kind==="batch"&&canDispatch&&d?.batch?.id&&<Link className="button sm" href={`/wh/dispatch/${d.batch.id}`} onClick={onClose}>打开完整出库作业页 →</Link>}
+      {current.kind==="tracking"&&canLogistics&&<Link className="button sm" href="/admin/logistics" onClick={onClose}>{copy("前往物流监控台 →", "Open Logistics Desk →")}</Link>}
+      {current.kind==="package"&&canIntake&&d?.parcel?.code&&<Link className="button sm" href={`/wh/packages/${d.parcel.code}`} onClick={onClose}>{copy("打开完整包裹工作台 →", "Open Parcel Desk →")}</Link>}
+      {current.kind==="item"&&canIntake&&d?.item?.code&&<Link className="button sm" href={`/wh/samples/${d.item.code}`} onClick={onClose}>{copy("打开完整样品工作台 →", "Open Item Desk →")}</Link>}
+      {current.kind==="batch"&&canDispatch&&d?.batch?.id&&<Link className="button sm" href={`/wh/dispatch/${d.batch.id}`} onClick={onClose}>{copy("打开完整出库作业页 →", "Open Dispatch Desk →")}</Link>}
     </div>}
   >
     {view.error&&<ErrorBlock error={view.error}/>}
-    {!d&&!view.error&&<Empty>正在加载关联详情…</Empty>}
+    {!d&&!view.error&&<Empty>{copy("正在加载关联详情…", "Loading linked details…")}</Empty>}
     {d?.kind==="tracking"&&(()=>{
       const t=d.tracker;
       const evs=Array.isArray(t.events_zh)?t.events_zh:[];
       return <>
         <div className="panel" style={{margin:0}}>
           <div className="row">
-            <div><strong className="code">{t.tracking_norm}</strong> <span className="muted">({t.carrier_code??"承运商待识别"})</span></div>
-            <div className="actions"><Tag>{t.direction==="inbound"?"入仓运单":"出库运单"}</Tag><Tag>{t.transport_state}</Tag><Tag tone="outline">{t.sync_state}</Tag></div>
+            <div><strong className="code">{t.tracking_norm}</strong> <span className="muted">({t.carrier_code??copy("承运商待识别", "Carrier pending")})</span></div>
+            <div className="actions"><Tag>{t.direction==="inbound"?copy("入仓运单", "Inbound"):copy("出库运单", "Outbound")}</Tag><Tag>{t.transport_state}</Tag><Tag tone="outline">{t.sync_state}</Tag></div>
           </div>
           <div className="grid cols2" style={{marginTop:10}}>
-            <div><small className="muted">客户专属码</small><div><strong>{t.receiving_code??"未绑定客户"}</strong></div></div>
-            <div><small className="muted">最近同步 / 最新节点</small><div>{stamp(t.last_success_at??t.latest_event_at,true)}</div></div>
-            <div><small className="muted">关联包裹</small><div>{t.package_code?<CodeButton code={t.package_code} onClick={()=>switchTo({kind:"package",ref:t.package_code})}/>:"尚未登记实收"}</div></div>
-            <div><small className="muted">关联订单 / 出库批次</small><div className="actions">
+            <div><small className="muted">{copy("客户专属码", "Receiving Code")}</small><div><strong>{t.receiving_code??copy("未绑定客户", "Unassigned")}</strong></div></div>
+            <div><small className="muted">{copy("最近同步 / 最新节点", "Last Sync / Event")}</small><div>{stamp(t.last_success_at??t.latest_event_at,true)}</div></div>
+            <div><small className="muted">{copy("关联包裹", "Linked Parcel")}</small><div>{t.package_code?<CodeButton code={t.package_code} onClick={()=>switchTo({kind:"package",ref:t.package_code})}/>:copy("尚未登记实收", "Not yet checked in")}</div></div>
+            <div><small className="muted">{copy("关联订单 / 出库批次", "Linked Orders / Batch")}</small><div className="actions">
               {(t.order_numbers??[]).map((no:string)=>canAdminOrders?<Link key={no} className="code-btn" href={`/admin/orders/${no}`} onClick={onClose}>{no}</Link>:<span key={no} className="code">{no}</span>)}
-              {t.batch_id&&<CodeButton code={`批次 #${String(t.batch_id).slice(0,8)}`} onClick={()=>switchTo({kind:"batch",ref:t.batch_id})}/>}
+              {t.batch_id&&<CodeButton code={copy(`批次 #${String(t.batch_id).slice(0,8)}`, `Batch #${String(t.batch_id).slice(0,8)}`)} onClick={()=>switchTo({kind:"batch",ref:t.batch_id})}/>}
               {!(t.order_numbers?.length)&&!t.batch_id&&<span className="muted">—</span>}
             </div></div>
           </div>
           {t.media_ids?.length>0&&<div className="actions" style={{marginTop:10}}>
-            <MediaButton ids={t.media_ids} label={`查看实收/交接照片 (${t.media_ids.length})`}/>
+            <MediaButton ids={t.media_ids} label={copy(`查看实收/交接照片 (${t.media_ids.length})`, `View check-in/handover photos (${t.media_ids.length})`)}/>
           </div>}
         </div>
         <div className="panel" style={{margin:0}}>
-          <div className="row"><h3>中文原始物流轨迹</h3><span className="muted">英文已发布节点：{t.published_en_count??0}/{t.event_count??evs.length}</span></div>
+          <div className="row"><h3>{copy("中文原始物流轨迹", "Raw Carrier Tracking Events")}</h3><span className="muted">{copy("英文已发布节点：", "Published EN events: ")}{t.published_en_count??0}/{t.event_count??evs.length}</span></div>
           {evs.length?<ul className="timeline" style={{marginTop:10}}>
             {evs.map((e:Row,idx:number)=><li key={idx}>
-              <div><strong>{e.status||e.stage||"轨迹更新"}</strong> <span className="muted">{e.location??""}</span></div>
+              <div><strong>{e.status||e.stage||copy("轨迹更新", "Event update")}</strong> <span className="muted">{e.location??""}</span></div>
               <div>{e.description||e.context||e.text||"—"}</div>
               <small className="muted">{e.time||e.at||stamp(e.timestamp,true)}</small>
             </li>)}
-          </ul>:<Empty>暂无承运商轨迹快照（待首次同步或承运商揽收）。</Empty>}
+          </ul>:<Empty>{copy("暂无承运商轨迹快照（待首次同步或承运商揽收）。", "No carrier tracking events yet.")}</Empty>}
         </div>
       </>;
     })()}
@@ -833,19 +836,19 @@ export function StaffObjectDrawer({
       return <>
         <div className="panel" style={{margin:0}}>
           <div className="row">
-            <div><strong className="code">{p.code}</strong> <span className="muted">客户码：{p.receiving_code??"未识别"}</span></div>
+            <div><strong className="code">{p.code}</strong> <span className="muted">{copy("客户码：", "Customer code: ")}{p.receiving_code??copy("未识别", "Unmatched")}</span></div>
             <Tag>{p.state}</Tag>
           </div>
           <div className="grid cols2" style={{marginTop:10}}>
-            <div><small className="muted">来源物流单号</small><div>{p.tracking_norm?<CodeButton code={p.tracking_norm} onClick={()=>switchTo({kind:"tracking",ref:p.tracking_norm})}/>:"—"}</div></div>
-            <div><small className="muted">实收时间 / 重量</small><div>{stamp(p.received_at,true)} · {p.weight_g?`${p.weight_g} g`:"未称重"}</div></div>
-            <div><small className="muted">当前库位 / 拆包件数</small><div>{p.location_code??"—"} · {p.received_quantity??0} 件</div></div>
-            <div><small className="muted">关联订单</small><div className="actions">
+            <div><small className="muted">{copy("来源物流单号", "Source Tracking")}</small><div>{p.tracking_norm?<CodeButton code={p.tracking_norm} onClick={()=>switchTo({kind:"tracking",ref:p.tracking_norm})}/>:"—"}</div></div>
+            <div><small className="muted">{copy("实收时间 / 重量", "Received / Weight")}</small><div>{stamp(p.received_at,true)} · {p.weight_g?`${p.weight_g} g`:copy("未称重", "Unweighed")}</div></div>
+            <div><small className="muted">{copy("当前库位 / 拆包件数", "Location / Items")}</small><div>{p.location_code??"—"} · {copy(`${p.received_quantity??0} 件`, `${p.received_quantity??0} unit(s)`)}</div></div>
+            <div><small className="muted">{copy("关联订单", "Linked Orders")}</small><div className="actions">
               {(p.order_numbers??[]).length?(p.order_numbers as string[]).map(no=>canAdminOrders?<Link key={no} className="code-btn" href={`/admin/orders/${no}`} onClick={onClose}>{no}</Link>:<span key={no} className="code">{no}</span>):"—"}
             </div></div>
           </div>
           {p.media_ids?.length>0&&<div className="actions" style={{marginTop:10}}>
-            <MediaButton ids={p.media_ids} label={`查看外箱/拆包照片 (${p.media_ids.length})`}/>
+            <MediaButton ids={p.media_ids} label={copy(`查看外箱/拆包照片 (${p.media_ids.length})`, `View parcel/unboxing photos (${p.media_ids.length})`)}/>
           </div>}
         </div>
         <div className="panel" style={{margin:0}}>
@@ -856,34 +859,34 @@ export function StaffObjectDrawer({
             const slice=allPkgItems.slice((curPage-1)*10,curPage*10);
             return <>
               <div className="row" style={{marginBottom:8}}>
-                <h3 style={{margin:0}}>包裹内拆出实物 ({allPkgItems.length})</h3>
+                <h3 style={{margin:0}}>{copy(`包裹内拆出实物 (${allPkgItems.length})`, `Unboxed Items (${allPkgItems.length})`)}</h3>
                 {totalPages>1&&<div className="actions">
-                  <button type="button" className="button sm" disabled={curPage<=1} onClick={()=>setItemPage(curPage-1)}>上一页</button>
-                  <span className="small muted">第 {curPage} / {totalPages} 页</span>
-                  <button type="button" className="button sm" disabled={curPage>=totalPages} onClick={()=>setItemPage(curPage+1)}>下一页</button>
+                  <button type="button" className="button sm" disabled={curPage<=1} onClick={()=>setItemPage(curPage-1)}>{copy("上一页", "Prev")}</button>
+                  <span className="small muted">{copy(`第 ${curPage} / ${totalPages} 页`, `Page ${curPage} / ${totalPages}`)}</span>
+                  <button type="button" className="button sm" disabled={curPage>=totalPages} onClick={()=>setItemPage(curPage+1)}>{copy("下一页", "Next")}</button>
                 </div>}
               </div>
               <Table
-                headers={["实物编码","订单","保管与核身状态","库位"]}
+                headers={[copy("实物编码", "Item Code"), copy("订单", "Order"), copy("保管与核身状态", "Custody & ID"), copy("库位", "Bin")]}
                 rows={slice.map((it:Row)=>{
-                  const custody = it.custody_state === "disposed" ? "已特殊处置" : it.custody_state === "outbound" ? "已出库交接" : it.custody_state === "stored" ? "在库保管" : "已实收暂存";
+                  const custody = it.custody_state === "disposed" ? copy("已特殊处置", "Disposed") : it.custody_state === "outbound" ? copy("已出库交接", "Shipped") : it.custody_state === "stored" ? copy("在库保管", "Stored") : copy("已实收暂存", "Checked in");
                   const identity = it.custody_state === "disposed" && it.identity_state === "pending"
-                    ? "逾期免核身"
+                    ? copy("逾期免核身", "Overdue (ID skipped)")
                     : it.custody_state === "outbound" && it.identity_state === "pending"
-                      ? "未绑单退回"
+                      ? copy("未绑单退回", "Returned unlinked")
                       : it.identity_state === "identified"
-                        ? "已核身"
+                        ? copy("已核身", "Identified")
                         : it.identity_state === "quarantined"
-                          ? "隔离管控"
-                          : "待 SKU 核身";
+                          ? copy("隔离管控", "Quarantined")
+                          : copy("待 SKU 核身", "Pending SKU ID");
                   return [
                     <CodeButton key={it.id} code={it.code} onClick={()=>switchTo({kind:"item",ref:it.code})}/>,
-                    it.order_no?(canAdminOrders?<Link className="code-btn" href={`/admin/orders/${it.order_no}`} onClick={onClose}>{it.order_no}</Link>:<span className="code">{it.order_no}</span>):"未绑单",
+                    it.order_no?(canAdminOrders?<Link className="code-btn" href={`/admin/orders/${it.order_no}`} onClick={onClose}>{it.order_no}</Link>:<span className="code">{it.order_no}</span>):copy("未绑单", "Unlinked"),
                     <div key="st" className="actions"><Tag>{custody}</Tag><Tag tone="outline">{identity}</Tag></div>,
                     it.location??"—",
                   ];
                 })}
-                empty="该包裹尚未拆包生成逐件条码。"
+                empty={copy("该包裹尚未拆包生成逐件条码。", "No individual item barcodes generated yet.")}
               />
             </>;
           })()}
@@ -892,44 +895,44 @@ export function StaffObjectDrawer({
     })()}
     {d?.kind==="item"&&(()=>{
       const it=d.item;
-      const custodyLabel = it.custody_state === "disposed" ? "已特殊处置归档" : it.custody_state === "outbound" ? "已出库交接" : it.custody_state === "stored" ? "在库保管中" : "已实收暂存";
+      const custodyLabel = it.custody_state === "disposed" ? copy("已特殊处置归档", "Disposed & archived") : it.custody_state === "outbound" ? copy("已出库交接", "Shipped / handed over") : it.custody_state === "stored" ? copy("在库保管中", "In storage") : copy("已实收暂存", "Checked in");
       const identityLabel = it.custody_state === "disposed" && it.identity_state === "pending"
-        ? "逾期/无主直接处置（免 SKU 核身）"
+        ? copy("逾期/无主直接处置（免 SKU 核身）", "Overdue/unclaimed disposal (SKU ID skipped)")
         : it.custody_state === "outbound" && it.identity_state === "pending"
-          ? "未绑单原样退回/出库（免 SKU 核身）"
+          ? copy("未绑单原样退回/出库（免 SKU 核身）", "Returned unlinked (SKU ID skipped)")
           : it.identity_state === "identified"
-            ? "已完成 SKU 核身"
+            ? copy("已完成 SKU 核身", "SKU identified")
             : it.identity_state === "quarantined"
-              ? "违禁/异常隔离"
-              : "待 SKU 核身";
+              ? copy("违禁/异常隔离", "Quarantined")
+              : copy("待 SKU 核身", "Pending SKU ID");
       return <>
         <div className="panel" style={{margin:0}}>
           <div className="row">
-            <div><strong className="code">{it.code}</strong> <span className="muted">({it.receiving_code??"未绑定客户"})</span></div>
+            <div><strong className="code">{it.code}</strong> <span className="muted">({it.receiving_code??copy("未绑定客户", "Unassigned")})</span></div>
             <div className="actions"><Tag>{custodyLabel}</Tag><Tag tone="outline">{identityLabel}</Tag></div>
           </div>
           <div className="grid cols2" style={{marginTop:10}}>
-            <div><small className="muted">来源包裹 / 入仓运单</small><div className="actions">
+            <div><small className="muted">{copy("来源包裹 / 入仓运单", "Source Parcel / Tracking")}</small><div className="actions">
               {it.package_code&&<CodeButton code={it.package_code} onClick={()=>switchTo({kind:"package",ref:it.package_code})}/>}
               {it.inbound_tracking_norm&&<CodeButton code={it.inbound_tracking_norm} onClick={()=>switchTo({kind:"tracking",ref:it.inbound_tracking_norm})}/>}
             </div></div>
-            <div><small className="muted">当前库位 / 免费保管至</small><div>{it.location??"已出库/无库位"} · {stamp(it.storage_until,true)}</div></div>
-            <div><small className="muted">绑定质检单</small><div>{it.order_no?(canAdminOrders?<Link className="code-btn" href={`/admin/orders/${it.order_no}`} onClick={onClose}>{it.order_no} (#{it.expected_position??"-"})</Link>:<span className="code">{it.order_no} (#{it.expected_position??"-"})</span>):"未委托实物"}</div></div>
-            <div><small className="muted">当前处置 / 出库批次</small><div className="actions">
-              {it.active_disposition?<Tag>{it.active_disposition.action} · {it.active_disposition.state}</Tag>:<span className="muted">无进行中处置</span>}
-              {it.active_batch_id&&<CodeButton code={`批次 #${String(it.active_batch_id).slice(0,8)}`} onClick={()=>switchTo({kind:"batch",ref:it.active_batch_id})}/>}
+            <div><small className="muted">{copy("当前库位 / 免费保管至", "Bin / Free Storage Until")}</small><div>{it.location??copy("已出库/无库位", "Outbound / none")} · {stamp(it.storage_until,true)}</div></div>
+            <div><small className="muted">{copy("绑定质检单", "Assigned Order")}</small><div>{it.order_no?(canAdminOrders?<Link className="code-btn" href={`/admin/orders/${it.order_no}`} onClick={onClose}>{it.order_no} (#{it.expected_position??"-"})</Link>:<span className="code">{it.order_no} (#{it.expected_position??"-"})</span>):copy("未委托实物", "Uncommissioned")}</div></div>
+            <div><small className="muted">{copy("当前处置 / 出库批次", "Disposition / Dispatch Batch")}</small><div className="actions">
+              {it.active_disposition?<Tag>{it.active_disposition.action} · {it.active_disposition.state}</Tag>:<span className="muted">{copy("无进行中处置", "None active")}</span>}
+              {it.active_batch_id&&<CodeButton code={copy(`批次 #${String(it.active_batch_id).slice(0,8)}`, `Batch #${String(it.active_batch_id).slice(0,8)}`)} onClick={()=>switchTo({kind:"batch",ref:it.active_batch_id})}/>}
             </div></div>
           </div>
           {it.media_ids?.length>0&&<div className="actions" style={{marginTop:10}}>
-            <MediaButton ids={it.media_ids} label={`查看实物标签/证据照 (${it.media_ids.length})`}/>
+            <MediaButton ids={it.media_ids} label={copy(`查看实物标签/证据照 (${it.media_ids.length})`, `View item label/evidence photos (${it.media_ids.length})`)}/>
           </div>}
         </div>
         <div className="panel" style={{margin:0}}>
-          <h3>库位流转记录</h3>
+          <h3>{copy("库位流转记录", "Bin Movement Log")}</h3>
           <Table
-            headers={["时间","动作","原库位","目标库位"]}
+            headers={[copy("时间", "Time"), copy("动作", "Action"), copy("原库位", "From Bin"), copy("目标库位", "To Bin")]}
             rows={(d.events??[]).map((ev:Row)=>[stamp(ev.created_at,true),ev.action,ev.from_location??"—",ev.to_location??"—"])}
-            empty="暂无库位移动记录。"
+            empty={copy("暂无库位移动记录。", "No bin movements recorded.")}
           />
         </div>
       </>;
@@ -940,31 +943,31 @@ export function StaffObjectDrawer({
       return <>
         <div className="panel" style={{margin:0}}>
           <div className="row">
-            <div><strong className="code">批次 #{String(b.id).slice(0,8)}</strong> <span className="muted">({b.receiving_code??"—"})</span></div>
+            <div><strong className="code">{copy(`批次 #${String(b.id).slice(0,8)}`, `Batch #${String(b.id).slice(0,8)}`)}</strong> <span className="muted">({b.receiving_code??"—"})</span></div>
             <div className="actions"><Tag>{b.action}</Tag><Tag>{b.state}</Tag></div>
           </div>
           <div className="grid cols2" style={{marginTop:10}}>
-            <div><small className="muted">收件人 / 电话</small><div>{dest.recipient??"—"} · {dest.phone??"—"}</div></div>
-            <div><small className="muted">最新运费报价</small><div>{b.financial_restricted?"仅财务/超管可见":b.amount_cents!=null?`${usd(b.amount_cents)} (至 ${stamp(b.expires_at,true)})`:"待称重报价"}</div></div>
-            <div style={{gridColumn:"1 / -1"}}><small className="muted">收件地址</small><div>{dest.address??"—"} {dest.member_code?`(进仓码: ${dest.member_code})`:""}</div></div>
+            <div><small className="muted">{copy("收件人 / 电话", "Recipient / Phone")}</small><div>{dest.recipient??"—"} · {dest.phone??"—"}</div></div>
+            <div><small className="muted">{copy("最新运费报价", "Latest Shipping Quote")}</small><div>{b.financial_restricted?copy("仅财务/超管可见", "Finance / Super Admin only"):b.amount_cents!=null?`${usd(b.amount_cents)} (${copy("至", "until")} ${stamp(b.expires_at,true)})`:copy("待称重报价", "Awaiting weigh & quote")}</div></div>
+            <div style={{gridColumn:"1 / -1"}}><small className="muted">{copy("收件地址", "Shipping Address")}</small><div>{dest.address??"—"} {dest.member_code?`(${copy("进仓码", "Member code")}: ${dest.member_code})`:""}</div></div>
           </div>
           <div className="actions" style={{marginTop:10}}>
-            <small className="muted">批次内实物：</small>
+            <small className="muted">{copy("批次内实物：", "Items in batch: ")}</small>
             {(b.items??[]).map((it:Row)=><CodeButton key={it.id} code={it.code} onClick={()=>switchTo({kind:"item",ref:it.code})}/>)}
           </div>
         </div>
         <div className="panel" style={{margin:0}}>
-          <h3>拆包运单与出库交接 ({(d.shipments??[]).length})</h3>
+          <h3>{copy(`拆包运单与出库交接 (${(d.shipments??[]).length})`, `Shipments & Outbound Handover (${(d.shipments??[]).length})`)}</h3>
           <Table
-            headers={["运单号","承运商","重量","状态","交接时间"]}
+            headers={[copy("运单号", "Tracking"), copy("承运商", "Carrier"), copy("重量", "Weight"), copy("状态", "State"), copy("交接时间", "Handover Time")]}
             rows={(d.shipments??[]).map((s:Row)=>[
-              s.tracking_norm?<CodeButton key={s.id} code={s.tracking_norm} onClick={()=>switchTo({kind:"tracking",ref:s.tracking_norm})}/>:"待填单交接",
+              s.tracking_norm?<CodeButton key={s.id} code={s.tracking_norm} onClick={()=>switchTo({kind:"tracking",ref:s.tracking_norm})}/>:copy("待填单交接", "Pending waybill"),
               s.carrier_code??"—",
               s.weight_g?`${s.weight_g} g`:"—",
               <Tag key="st">{s.state}</Tag>,
               stamp(s.shipped_at,true),
             ])}
-            empty="尚未打包生成出库运单。"
+            empty={copy("尚未打包生成出库运单。", "No outbound shipments created yet.")}
           />
         </div>
       </>;
