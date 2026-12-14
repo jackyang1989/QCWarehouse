@@ -470,8 +470,8 @@ export function AdminCapacitySlaPanel({ actor }: { actor: Actor }) {
       <Panel
         title={copy("3. 订单 SLA 时钟承诺与暂停/延展记录（保护 sla_started_at 不可变）", "3. Order SLA Clock Commitments & Pause/Extend History (Immutable sla_started_at)")}
         subtitle={copy(
-          "支持按订单查看承诺批次、独立先就绪子批、暂停顺延（T32）、人工延期与审计事件。",
-          "Inspect per-order commitments, early-ready batches, pause shifts (T32), manual extensions, and audit events.",
+          "支持按订单查看承诺批次、独立先就绪子批、暂停顺延、人工延期与审计事件。",
+          "Inspect per-order commitments, early-ready batches, pause shifts, manual extensions, and audit events.",
         )}
       >
         <Table

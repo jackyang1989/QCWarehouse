@@ -407,7 +407,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
             <div className="metric-card">
               <span className="muted small">{copy("已存档服务端正式报价单", "Archived Server Quotes")}</span>
               <strong>{copy(`${overview.summary.quotes_total ?? 0} 笔有效/锁定报价`, `${overview.summary.quotes_total ?? 0} active/locked quotes`)}</strong>
-              <span className="small muted">{copy("新价发布自动拦截过期/PRICE_CHANGED（T01/T30）", "New releases block stale/PRICE_CHANGED quotes (T01/T30)")}</span>
+              <span className="small muted">{copy("新价发布自动拦截过期或已变更报价", "New releases block stale or changed-price quotes")}</span>
             </div>
           </div>
         )}

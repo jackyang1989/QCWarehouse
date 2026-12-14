@@ -500,7 +500,7 @@ export function AdminKnowledgeDesk({ actor }: { actor: Actor }) {
                 </span>,
                 <div key="n" className="cell-stack">
                   <strong>{isZh ? itemNameZh : (itemNameEn || itemNameZh)}</strong>
-                  <small className="muted">{isZh ? itemNameEn : itemNameZh}</small>
+                  {isZh && itemNameEn && itemNameEn !== itemNameZh ? <small className="muted">{itemNameEn}</small> : null}
                 </div>,
                 <div key="m" className="cell-stack small">
                   {activeKind === "product_type" && (

@@ -316,7 +316,7 @@ export function AdminReconciliationDesk({ actor }: { actor: Row }) {
       </Panel>
 
       {canFinance && (
-        <Panel title={copy("多主体 × 收款商户 × 分币种资金守恒核对 (F04 / T56)", "Entity × Merchant × Currency Parity (F04 / T56)")} subtitle={copy("按主体、商户实例与币种严格分栏对账，默认剔除测试订单。", "Strictly separated by legal entity, merchant instance, and currency (excludes test orders by default).")}>
+        <Panel title={copy("多主体 × 收款商户 × 分币种资金守恒核对", "Entity × Merchant × Currency Parity")} subtitle={copy("按主体、商户实例与币种严格分栏对账，默认剔除测试订单。", "Strictly separated by legal entity, merchant instance, and currency (excludes test orders by default).")}>
           {merchantSummary.error && <ErrorBlock error={merchantSummary.error} />}
           {!merchantSummary.data ? <Empty>{copy("正在加载分商户币种守恒台账…", "Loading merchant currency parity ledger…")}</Empty> : (
             <Table

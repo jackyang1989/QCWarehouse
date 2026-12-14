@@ -1289,7 +1289,8 @@ async function inspectionTemplateRows(db:DB,id?:string) {
   return (await db.query(`select t.id,t.template_key,t.category_id,t.service_type_id,t.version,t.state,t.content,
       t.content_hash,t.author_id,t.reviewer_id,t.published_at,
       au.display_name author_name,ru.display_name reviewer_name,
-      cat.labels->>'zh-CN' category_label,st.labels->>'zh-CN' service_label,
+      cat.labels->>'zh-CN' category_label, coalesce(cat.labels->>'en', cat.labels->>'zh-CN') category_label_en,
+      st.labels->>'zh-CN' service_label, coalesce(st.labels->>'en', st.labels->>'zh-CN') service_label_en,
       (select count(distinct l.order_id)::int from order_lines l where l.template_version_id=t.id) order_count,
       array(select c.code from template_capabilities tc join capabilities c on c.id=tc.capability_id
         where tc.template_version_id=t.id order by c.code) capability_codes
@@ -1566,8 +1567,10 @@ export async function searchStaffOrders(db:DB,actor:Actor,filters:z.infer<typeof
     o.report_published_at,o.hold_reason,o.price_cents,o.is_test,
     crp.user_id customer_user_id,crp.receiving_code,u.display_name customer_name,
     (select so.title->>'zh-CN' from order_lines l join service_offers so on so.id=l.offer_id where l.order_id=o.id order by l.id limit 1) service_title,
+    (select coalesce(so.title->>'en',so.title->>'zh-CN') from order_lines l join service_offers so on so.id=l.offer_id where l.order_id=o.id order by l.id limit 1) service_title_en,
     (select st.code from order_lines l join service_offers so on so.id=l.offer_id join service_types st on st.id=so.service_type_id where l.order_id=o.id order by l.id limit 1) service_code,
     (select cat.labels->>'zh-CN' from order_lines l join categories cat on cat.id=l.category_id where l.order_id=o.id order by l.id limit 1) category_label,
+    (select coalesce(cat.labels->>'en',cat.labels->>'zh-CN') from order_lines l join categories cat on cat.id=l.category_id where l.order_id=o.id order by l.id limit 1) category_label_en,
     (select coalesce(sum(case when jsonb_typeof(l.attributes->'expected_lines')='array' and jsonb_array_length(l.attributes->'expected_lines')>0
       then jsonb_array_length(l.attributes->'expected_lines') else 1 end),0)::int from order_lines l where l.order_id=o.id) sku_count,
     (select coalesce(sum(l.quantity),0)::int from order_lines l where l.order_id=o.id) expected_units,

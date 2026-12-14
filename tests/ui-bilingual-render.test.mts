@@ -4,6 +4,7 @@ import test from "node:test";
 import { createElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { LocaleContext } from "../app/locale-context";
+import { stamp } from "../app/ui";
 import { OrderRefundDesk } from "../app/admin-orders";
 import {
   OverdueDisposalDesk,
@@ -211,3 +212,14 @@ for (const entry of CASES) {
     assert.notEqual(enHtml, zhHtml, `${entry.name}: en-US and zh-CN HTML should differ`);
   });
 }
+
+test("stamp() handles valid locales and gracefully ignores locale/invalid timeZone values", () => {
+  const sampleTs = "2026-12-14T10:50:00Z";
+  const zhOut = stamp(sampleTs, true, "zh-CN");
+  const enOut = stamp(sampleTs, false, "en-US");
+  const fallbackOut = stamp(sampleTs, false, "Invalid/Zone");
+
+  assert.ok(zhOut && zhOut !== "—", `Expected formatted zh timestamp, got: ${zhOut}`);
+  assert.ok(enOut && enOut !== "—", `Expected formatted en timestamp, got: ${enOut}`);
+  assert.ok(fallbackOut && fallbackOut !== "—", `Expected formatted fallback timestamp, got: ${fallbackOut}`);
+});

@@ -347,8 +347,8 @@ export function AdminOrdersWorkbench({
                           <small>{o.customer_name ?? copy("客户", "Customer")}</small>
                         </div>,
                         <div key="srv" className="cell-stack">
-                          <span>{o.service_title ?? serviceLabel}</span>
-                          <small>{o.category_label ?? copy("通用/服装", "General / Apparel")}</small>
+                          <span>{isZh ? (o.service_title ?? serviceLabel) : (o.service_title_en ?? serviceLabel)}</span>
+                          <small>{isZh ? (o.category_label ?? copy("通用/服装", "General / Apparel")) : (o.category_label_en ?? copy("通用/服装", "General / Apparel"))}</small>
                         </div>,
                         <div key="sku" className="cell-stack nowrap">
                           <strong>{copy(`委托 ${expected} 件 (${o.sku_count ?? 1} 组 SKU)`, `Expected ${expected} unit(s) (${o.sku_count ?? 1} SKU)`)}</strong>

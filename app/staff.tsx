@@ -2766,7 +2766,7 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
                 </div>
                 {isFixture&&<Tag tone="red">{copy("开发夹具文本 (Demo Fixture)","Demo Fixture Text")}</Tag>}
               </div>,
-              t.effective_at?stamp(t.effective_at,true,locale):copy("草稿待发布","Draft"),
+              t.effective_at?stamp(t.effective_at,isZh):copy("草稿待发布","Draft"),
               <span key="cc" className="nowrap"><strong>{t.consent_count??0}</strong> {copy("户/次","consents")}</span>,
               <CopyId key="h" value={t.content_hash??"—"}/>,
               <div key="op" className="actions">
@@ -2930,7 +2930,7 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
             <span key="pv" className="code nowrap">{o.price_version?`v${o.price_version}`:"—"}</span>,
             o.rules?<div key="pr" className="cell-stack"><Money cents={o.rules.package_cents??o.rules.unit_cents} align="left"/><small className="muted">{o.rules.package_cents!=null?copy("整包一口价","Flat package fee"):copy("按件单价","Per-unit fee")}</small></div>:"—",
             o.rules?<span key="rg" className="nowrap">{copy(`${o.rules.minimum}–${o.rules.maximum} 件 · ${o.rules.business_days} 工作日`,`${o.rules.minimum}–${o.rules.maximum} pcs · ${o.rules.business_days} bd`)}</span>:"—",
-            o.effective_from?stamp(o.effective_from,true,locale):"—",
+            o.effective_from?stamp(o.effective_from,isZh):"—",
             <Tag key="en" tone={o.enabled?"green":"gray"}>{o.enabled?copy("已启用","Enabled"):copy("已停用","Disabled")}</Tag>,
             <Action key="op" sm run={async()=>{
               await request("/staff/admin/skus/"+o.sku_code+"/status","POST",{enabled:!o.enabled});
@@ -2979,7 +2979,7 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
           title={copy(`检查模板全宽审阅与版本对比工作台 · ${previewTemplate.template_key} v${previewTemplate.version}`,`Template Full-Width Review & Diff · ${previewTemplate.template_key} v${previewTemplate.version}`)}
           subtitle={copy(
             `适用类目：${previewTemplate.category_label??"—"} · 服务类型：${previewTemplate.service_label??"—"} · 绑定检验能力：${(previewTemplate.capability_codes??[]).join("、")||"无"} · 已关联订单：${previewTemplate.order_count??0} 单`,
-            `Category: ${previewTemplate.category_label??"—"} · Service: ${previewTemplate.service_label??"—"} · Capabilities: ${(previewTemplate.capability_codes??[]).join(", ")||"None"} · Linked orders: ${previewTemplate.order_count??0}`,
+            `Category: ${previewTemplate.category_label_en??previewTemplate.category_label??"—"} · Service: ${previewTemplate.service_label_en??previewTemplate.service_label??"—"} · Capabilities: ${(previewTemplate.capability_codes??[]).join(", ")||"None"} · Linked orders: ${previewTemplate.order_count??0}`,
           )}
           badge={supportsLinkedReview?<Link className="button sm" href={templateHome}>{copy("返回版本仓库","Back to versions")}</Link>:<button type="button" className="button sm" onClick={()=>setPreviewTemplate(null)}>{copy("收起模板审阅 ✕","Close review ✕")}</button>}
         >
@@ -3572,7 +3572,7 @@ function ShippingRateConfigPanel({rates,onSave}:{rates:Row[];onSave:()=>void}) {
     <Panel title={copy("01 / 国内运费费率版本管理","01 / Domestic Freight Tier Versions")} subtitle={copy("所有已签发的出库运费报价永久锁定签发时的费率版本；发布新版本仅对后续新称重报价生效。","Issued dispatch quotes permanently lock their effective rate version; publishing a new version affects only future quotes.")}>
       {latestRate&&(
         <div className="metric-strip" style={{marginBottom:14}} aria-label={copy("当前生效运费版本摘要","Active freight rate version summary")}>
-          <div className="metric"><span>{copy("当前生效版本","Active Version")}</span><strong>v{latestRate.version}</strong><small>{copy("生效于 ","Effective ")}{stamp(latestRate.effective_at??latestRate.published_at,true,locale)}</small></div>
+          <div className="metric"><span>{copy("当前生效版本","Active Version")}</span><strong>v{latestRate.version}</strong><small>{copy("生效于 ","Effective ")}{stamp(latestRate.effective_at??latestRate.published_at,isZh)}</small></div>
           <div className="metric"><span>{copy(`首重标准 (${latestRate.rules?.first_weight_g??1000} g)`,`First Weight (${latestRate.rules?.first_weight_g??1000} g)`)}</span><strong><Money cents={latestRate.rules?.first_cents??0} align="left"/></strong><small>{copy("单个包裹基础首重费","Base first-weight charge per parcel")}</small></div>
           <div className="metric"><span>{copy(`续重阶梯 (每 ${latestRate.rules?.extra_step_g??500} g)`,`Extra Tier (per ${latestRate.rules?.extra_step_g??500} g)`)}</span><strong><Money cents={latestRate.rules?.extra_cents??0} align="left"/></strong><small>{copy("超出首重后向上取整计费","Rounded up in steps past first weight")}</small></div>
           <div className="metric"><span>{copy("每批次打包操作费","Batch Handling Fee")}</span><strong><Money cents={latestRate.rules?.handling_cents??0} align="left"/></strong><small>{copy("按出库批次固定收取一次","Flat fee per outbound batch")}</small></div>
@@ -3595,7 +3595,7 @@ function ShippingRateConfigPanel({rates,onSave}:{rates:Row[];onSave:()=>void}) {
         <span key="es" className="nowrap">{r.rules?.extra_step_g??500} g</span>,
         <Money key="ec" cents={r.rules?.extra_cents??0}/>,
         <Money key="hc" cents={r.rules?.handling_cents??0}/>,
-        stamp(r.effective_at??r.published_at,true,locale),
+        stamp(r.effective_at??r.published_at,isZh),
       ])} empty={copy("暂无运价版本。","No shipping rate versions yet.")}/>
       <hr className="divider"/>
       <h3 style={{marginTop:0}}>{copy("发布新国内运费阶梯版本","Publish New Domestic Freight Version")}</h3>
@@ -3938,7 +3938,7 @@ export function WarehousePackageView({code,actor}:{code:string;actor?:Row}) {
           <dl className="location-facts">
             <div><dt>{copy("包裹状态","Parcel State")}</dt><dd><Tag>{label(parcel.state,locale)}</Tag></dd></div>
             <div><dt>{copy("外箱状况","Outer Condition")}</dt><dd><Tag tone={parcel.outer_condition&&parcel.outer_condition!=="intact"?"red":"green"}>{label(parcel.outer_condition??"intact",locale)}</Tag></dd></div>
-            <div><dt>{copy("实际入仓时间","Received At")}</dt><dd>{stamp(parcel.received_at,true,locale)}</dd></div>
+            <div><dt>{copy("实际入仓时间","Received At")}</dt><dd>{stamp(parcel.received_at,isZh)}</dd></div>
             <div><dt>{copy("实收件数","Received Qty")}</dt><dd>{copy(`${parcel.received_quantity} 件`,`${parcel.received_quantity} pcs`)}</dd></div>
             <div><dt>{copy("外箱实重","Carton Weight")}</dt><dd>{parcel.weight_g==null?copy("未记录","Unrecorded"):`${parcel.weight_g} g`}</dd></div>
             <div><dt>{copy("存放库位","Bin Location")}</dt><dd className="code">{parcel.location_code??copy("未设定","Unassigned")}</dd></div>
@@ -3953,7 +3953,7 @@ export function WarehousePackageView({code,actor}:{code:string;actor?:Row}) {
           <p>{copy("卖家运单","Seller Waybill")} <strong className="code">{parcel.tracking_norm??copy("尚无运单","No waybill")}</strong></p>
           {parcel.tracking_norm&&<p>{label(parcel.transport_state,locale)} · {label(parcel.sync_state,locale)}</p>}
           {parcel.tracking_events?.length?<ol className="timeline">{parcel.tracking_events.map((event:Row)=>
-            <li key={event.id}>{stamp(event.occurred_at,true,locale)} · {event.text}</li>)}</ol>:<Empty>{copy("暂无承运商轨迹。","No carrier events recorded.")}</Empty>}
+            <li key={event.id}>{stamp(event.occurred_at,isZh)} · {event.text}</li>)}</ol>:<Empty>{copy("暂无承运商轨迹。","No carrier events recorded.")}</Empty>}
         </Panel>
       </div>
       {data.intake_context&&data.intake_context.orders?.length>0&&<Panel title={copy("SKU 数量汇总与到货差额对照","SKU Quantity & Arrival Gap Summary")}>
@@ -4074,7 +4074,7 @@ export function WarehousePackageView({code,actor}:{code:string;actor?:Row}) {
             copy("操作人","Operator"),
           ]}
           rows={(data.history??[]).map((h:Row)=>[
-            stamp(h.created_at,true,locale),
+            stamp(h.created_at,isZh),
             h.action,
             h.item_code?<span className="code">{h.item_code}</span>:copy("包裹级","Parcel-level"),
             [h.from_location,h.to_location].some(Boolean)?`${h.from_location??"—"} → ${h.to_location??"—"}`:"—",
@@ -4122,12 +4122,12 @@ function ItemIdentity({data,actor,onSave}:{data:Row;actor?:Row;onSave:()=>void})
       <div className="task-ctx-cell"><small>{copy("核身 / 质检状态","Identity / QC Stage")}</small><span><Tag tone={item.identity_state==="identified"?"green":item.identity_state==="quarantined"?"red":"yellow"}>{label(item.identity_state,locale)}</Tag> <Tag tone={item.inspection_stage==="inspected"?"green":"outline"}>{item.inspection_stage==="inspected"?copy("已质检","Inspected"):item.inspection_stage==="in_progress"?copy("质检中","Inspecting"):copy("待质检","Pending QC")}</Tag></span></div>
       <div className="task-ctx-cell"><small>{copy("来源包裹与运单","Source Parcel & Waybill")}</small><span><Link className="code" href={"/wh/packages/"+encodeURIComponent(item.package_code)}>{item.package_code}</Link>{item.source_tracking_no?<> · <span className="code">{item.source_tracking_no}</span></>:""}</span></div>
       <div className="task-ctx-cell"><small>{copy("客户 / 订单 / 服务","Customer / Order / Service")}</small><span><strong className="code">{item.customer_receiving_code??copy("无主待核验","Unclaimed")}</strong>{item.order_number?<> · <span className="code">{item.order_number}</span></>:copy(" · 未绑单"," · Unassigned")}{item.service_title?` (${isZh?(item.service_title["zh-CN"]??item.service_title.en):(item.service_title.en??item.service_title["zh-CN"])})`:""}</span></div>
-      <div className="task-ctx-cell"><small>{copy("当前库位 / 免费保管至","Bin Location / Free Storage Until")}</small><strong className="code">{item.location??copy("未上架","Not put away")}{item.location_zone?` (${item.location_zone})`:""} · {stamp(item.storage_until,true,locale)}</strong></div>
+      <div className="task-ctx-cell"><small>{copy("当前库位 / 免费保管至","Bin Location / Free Storage Until")}</small><strong className="code">{item.location??copy("未上架","Not put away")}{item.location_zone?` (${item.location_zone})`:""} · {stamp(item.storage_until,isZh)}</strong></div>
       <div className="task-ctx-cell"><small>{copy("冻结 / 处置去向","Hold / Disposition")}</small><span>{item.handling_hold?<Tag tone="red">{copy("冻结：","Hold: ")}{item.handling_hold}</Tag>:item.active_disposition?<Tag tone="yellow">{item.active_disposition.action} · {item.active_disposition.state}</Tag>:copy("正常在库","Normal Custody")}</span></div>
     </div>
     {item.components?.length>0&&<p className="small">{copy("包含套装组件：","Suit components: ")}{item.components.map((c:Row)=>c.code).join(isZh?"、":", ")}</p>}
     {(item.is_reference_sample||item.reference_sample_state)&&<div className="notice" style={{marginBottom:10}}>
-      <Tag tone="yellow">{copy("确认样记录","Golden Sample")} ({item.reference_sample_state})</Tag> {copy("铅封号","Seal Code")} <span className="code">{item.reference_seal_code??"—"}</span> · {copy("到期","Expires")} {stamp(item.reference_expires_at,true,locale)} {item.reference_in_use?copy(" · 当前正被批次引用锁定中"," · Currently locked by batch"):""}
+      <Tag tone="yellow">{copy("确认样记录","Golden Sample")} ({item.reference_sample_state})</Tag> {copy("铅封号","Seal Code")} <span className="code">{item.reference_seal_code??"—"}</span> · {copy("到期","Expires")} {stamp(item.reference_expires_at,isZh)} {item.reference_in_use?copy(" · 当前正被批次引用锁定中"," · Currently locked by batch"):""}
       {item.reference_zone_warning&&<p className="bad" style={{margin:"4px 0 0"}}>{item.reference_zone_warning}</p>}
     </div>}
     {!item.ownership_verified&&<p className="notice">{copy("待核验客户归属。完成认领后才能关联委托。","Pending customer ownership verification before binding to an order.")}</p>}
@@ -4154,7 +4154,7 @@ function ItemIdentity({data,actor,onSave}:{data:Row;actor?:Row;onSave:()=>void})
       <summary style={{cursor:"pointer"}}>{copy(`查看实物库位流转历史 (${storageEvents.length})`,`View Item Bin History (${storageEvents.length})`)}</summary>
       <Table
         headers={[copy("时间","Timestamp"),copy("动作","Action"),copy("原库位","From Bin"),copy("目标库位","To Bin"),copy("操作员","Operator")]}
-        rows={storageEvents.map((ev:Row)=>[stamp(ev.created_at,true,locale),ev.action,ev.from_location??"—",ev.to_location??"—",ev.operator_name??"—"])}
+        rows={storageEvents.map((ev:Row)=>[stamp(ev.created_at,isZh),ev.action,ev.from_location??"—",ev.to_location??"—",ev.operator_name??"—"])}
       />
     </details>}
     {canIntakeWrite&&item.can_identify&&<details className="card" open={item.identity_state==="mismatch"}>

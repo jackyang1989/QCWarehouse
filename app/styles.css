@@ -1631,6 +1631,28 @@ button.option-card.disabled, .option-card.disabled {
   border-radius: 9px;
   padding: 14px 16px;
 }
+.metric-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+.metric-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: #f8fafd;
+  border: 1px solid #e2eaf2;
+  border-radius: 10px;
+  padding: 14px 16px;
+  min-width: 0;
+}
+.metric-card strong {
+  font-size: 18px;
+  line-height: 1.25;
+  font-weight: 800;
+  color: #162a41;
+}
 .rolebar {
   display: flex;
   align-items: center;

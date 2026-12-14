@@ -315,7 +315,7 @@ export function AdminMeasurementTemplatesDesk({ actor }: { actor: Actor }) {
             <div className="metric-card">
               <span className="muted small">{copy("不可变发布历史版本数", "Frozen Published Revisions")}</span>
               <strong>{copy(`${overview.summary.published_versions_total ?? 0} 个冻结版本`, `${overview.summary.published_versions_total ?? 0} frozen revision(s)`)}</strong>
-              <span className="small muted">{copy("在检旧任务锁定原版本不漂移（T127）", "In-progress tasks lock original revision without drift (T127)")}</span>
+              <span className="small muted">{copy("在检旧任务锁定原版本不漂移", "In-progress tasks lock original revision without drift")}</span>
             </div>
             <div className="metric-card">
               <span className="muted small">{copy("仓库摄影机位预设", "Warehouse Camera Presets")}</span>
@@ -466,8 +466,8 @@ export function AdminMeasurementTemplatesDesk({ actor }: { actor: Actor }) {
                 {t.parent_template_id ? <small className="muted">{copy("（继承子版）", " (inherited)")}</small> : null}
               </span>,
               <div key="n" className="cell-stack">
-                <strong>{String(t.name_zh)}</strong>
-                <small className="muted">{String(t.name_en)}</small>
+                <strong>{isZh ? String(t.name_zh) : String(t.name_en || t.name_zh)}</strong>
+                {isZh && t.name_en && String(t.name_en) !== String(t.name_zh) ? <small className="muted">{String(t.name_en)}</small> : null}
               </div>,
               <span key="pt" className="small">{(t.applicable_product_type_codes ?? []).join(", ") || "—"}</span>,
               <div key="st" className="cell-stack">
@@ -890,8 +890,8 @@ export function AdminMeasurementTemplatesDesk({ actor }: { actor: Actor }) {
                       {String(pt.marker_code)}
                     </button>,
                     <div key="n" className="cell-stack small">
-                      <strong>{String(pt.name_zh)}</strong>
-                      <span className="muted">{String(pt.name_en)}</span>
+                      <strong>{isZh ? String(pt.name_zh) : String(pt.name_en || pt.name_zh)}</strong>
+                      {isZh && pt.name_en && String(pt.name_en) !== String(pt.name_zh) ? <span className="muted">{String(pt.name_en)}</span> : null}
                     </div>,
                     <div key="v" className="cell-stack small">
                       <span className="code">{String(pt.view_key)} · {String(pt.check_item_code ?? "—")}</span>
@@ -1218,8 +1218,8 @@ export function AdminMeasurementTemplatesDesk({ actor }: { actor: Actor }) {
           rows={cameraPresets.map((p) => [
             <span key="c" className="code">{String(p.code)}</span>,
             <div key="n" className="cell-stack small">
-              <strong>{String(p.name_zh)}</strong>
-              <span className="muted">{String(p.name_en)}</span>
+              <strong>{isZh ? String(p.name_zh) : String(p.name_en || p.name_zh)}</strong>
+              {isZh && p.name_en && String(p.name_en) !== String(p.name_zh) ? <span className="muted">{String(p.name_en)}</span> : null}
             </div>,
             <span key="v" className="code">{String(p.view_key)}</span>,
             <Tag key="r" tone={p.requires_scale_ruler ? "green" : "gray"}>{p.requires_scale_ruler ? copy("必含刻度尺", "Ruler required") : copy("常规构图", "Standard")}</Tag>,

@@ -130,10 +130,18 @@ export const stamp=(t?:string,zhOverride?:boolean,timeZone?:string)=>{
   if(!t)return "—";
   const d=new Date(t);
   if(Number.isNaN(d.getTime()))return "—";
-  const zh=zhOverride??(browserUsesChinese());
-  return new Intl.DateTimeFormat(zh?"zh-CN":"en-US",{
-    year:"numeric",month:zh?"2-digit":"short",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false,timeZone,
-  }).format(d);
+  const looksLikeLocale=timeZone&&(/^(zh|en)(-[A-Za-z0-9]+)?$/i.test(timeZone.trim()));
+  const zh=zhOverride??(looksLikeLocale?/^zh/i.test(timeZone!.trim()):browserUsesChinese());
+  const opts:Intl.DateTimeFormatOptions={
+    year:"numeric",month:zh?"2-digit":"short",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false,
+    ...(timeZone&&!looksLikeLocale?{timeZone}:{}),
+  };
+  try{
+    return new Intl.DateTimeFormat(zh?"zh-CN":"en-US",opts).format(d);
+  }catch{
+    const {timeZone:_ignored,...fallbackOpts}=opts;
+    return new Intl.DateTimeFormat(zh?"zh-CN":"en-US",fallbackOpts).format(d);
+  }
 };
 export const WorkspaceTimeZone=createContext<string|undefined>(undefined);
 export function useWorkspaceStamp() {
