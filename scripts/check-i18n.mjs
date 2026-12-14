@@ -62,6 +62,13 @@ const GUARDED_BILINGUAL_PAGES = [
   { path: "app/warehouse-paid-scope-recovery.tsx", contract: "useLocale" },
   { path: "app/warehouse-pickup.tsx", contract: "useLocale" },
   { path: "app/waybill-correction.tsx", contract: "useLocale" },
+  { path: "app/warehouse-compare-putaway.tsx", contract: "useLocale" },
+  { path: "app/admin-report-templates.tsx", contract: "useLocale" },
+  { path: "app/admin-knowledge.tsx", contract: "useLocale" },
+  { path: "app/admin-instructions.tsx", contract: "useLocale" },
+  { path: "app/admin-ocr.tsx", contract: "useLocale" },
+  { path: "app/warehouse-packing.tsx", contract: "useLocale" },
+  { path: "app/warehouse-dispatch-desk.tsx", contract: "useLocale" },
 ];
 
 function stripCommentsPreserveLines(source) {
@@ -248,8 +255,8 @@ function scanGuardedBilingualPage(relPath, contract) {
 
   const localizedSpans = [];
 
-  // 1. Bilingual helper calls: copy(zh, en), say(zh, en), ctx.l(zh, en), l(zh, en)
-  const callRe = /(?:\b(?:copy|say|l)\s*\(|\bctx\.l\s*\()/g;
+  // 1. Bilingual helper calls: copy(zh, en), say(zh, en), tr(zh, en), ctx.l(zh, en), l(zh, en)
+  const callRe = /(?:\b(?:copy|say|tr|l)\s*\(|\bctx\.l\s*\()/g;
   for (const match of stripped.matchAll(callRe)) {
     const openIdx = match.index + match[0].length - 1;
     const parsed = extractBalancedDelimited(stripped, openIdx, "(", ")");

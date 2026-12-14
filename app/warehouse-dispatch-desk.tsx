@@ -92,11 +92,11 @@ export function WarehouseDispatchDesk() {
           {Object.entries(filters).map(([value,label])=><option key={value} value={value}>{label}</option>)}
         </select></label>
         {list.error?<ErrorBlock error={list.error}/>:!list.data?<p role="status">{tr("正在读取队列…","Loading jobs…")}</p>:
-          <small>{reference ? tr("匹配任务","Matches") : tr("最近 100 项内","Latest 100 jobs")} · {tr('当前 ','Showing ')}{rows.length}{tr(' 项','')}</small>}
+          <small>{reference ? tr("匹配任务","Matches") : tr("最近 100 项内","Latest 100 jobs")} · {tr(`当前 ${rows.length} 项`, `Showing ${rows.length}`)}</small>}
         <div className={styles.queue}>
           {rows.map(j=><button key={j.id} type="button" className={styles.ticket} aria-pressed={j.id===selected?.id} onClick={()=>select(j.job_code)}>
             <strong>{j.job_code}</strong><span>{filters[stage(j)]} · {channel[j.exit_channel]}</span>
-            <small>{tr("未交接","Pending")} {j.item_count}{tr(" 件 · 已交接 "," · Handed over ")}{j.handed_count}{tr(" 件","")}</small>
+            <small>{tr(`未交接 ${j.item_count} 件`, `Pending ${j.item_count}`)} · {tr(`已交接 ${j.handed_count} 件`, `Handed over ${j.handed_count}`)}</small>
           </button>)}
         </div>
       </aside>
@@ -132,7 +132,7 @@ function Shipment({selected,reload}:{selected:Row;reload:()=>void}) {
     <div className={styles.body}>
       <section className={styles.card}>
         <h2>{selected.job_code}</h2>
-        <p>{channel[selected.exit_channel]} · {cartons.length}{tr(" 箱 · 未交接 ",cartons.length===1?" carton · Pending items ":" cartons · Pending items ")}{release.remaining_item_count}{tr(" 件","")}</p>
+        <p>{channel[selected.exit_channel]} · {tr(`${cartons.length} 箱`, cartons.length === 1 ? `${cartons.length} carton` : `${cartons.length} cartons`)} · {tr(`未交接 ${release.remaining_item_count} 件`, `Pending ${release.remaining_item_count}`)}</p>
         <div className={closed||release.eligible ? styles.ok : styles.warning}>
           <strong>{closed?tr("已无待交接箱","No cartons awaiting handover"):release.eligible?tr("费用与出库资格已通过","Payment and release checks passed"):tr("未放行，暂停寄件","Release blocked. Do not ship yet.")}</strong>
           {!closed && blockers.map(b=><p key={b}>{b}</p>)}

@@ -23,6 +23,12 @@ import { GlobalConfigInventoryDesk } from "../app/admin-config-inventory";
 import { AdminStorageDesk } from "../app/admin-storage";
 import { AdminLabelTemplatesDesk } from "../app/admin-label-templates";
 import { AdminMeasurementTemplatesDesk } from "../app/admin-measurement-templates";
+import { WarehouseCompareDesk, WarehousePutawayDesk } from "../app/warehouse-compare-putaway";
+import { AdminReportTemplatesDesk } from "../app/admin-report-templates";
+import { AdminKnowledgeDesk } from "../app/admin-knowledge";
+import { AdminInstructionsDesk } from "../app/admin-instructions";
+import { AdminOcrDesk } from "../app/admin-ocr";
+import { WarehousePackingDesk } from "../app/warehouse-packing";
 
 const TEST_ACTOR = {
   id: "00000000-0000-0000-0000-000000000001",
@@ -78,6 +84,13 @@ const CASES: Array<{ name: string; build: () => ReactElement }> = [
   { name: "AdminStorageDesk (admin-storage)", build: () => createElement(AdminStorageDesk, { actor: TEST_ACTOR }) },
   { name: "AdminLabelTemplatesDesk (admin-label-templates)", build: () => createElement(AdminLabelTemplatesDesk, { actor: TEST_ACTOR }) },
   { name: "AdminMeasurementTemplatesDesk (admin-measurement-templates)", build: () => createElement(AdminMeasurementTemplatesDesk, { actor: TEST_ACTOR }) },
+  { name: "WarehouseCompareDesk (warehouse-compare-putaway)", build: () => createElement(WarehouseCompareDesk, { actor: TEST_ACTOR }) },
+  { name: "WarehousePutawayDesk (warehouse-compare-putaway)", build: () => createElement(WarehousePutawayDesk) },
+  { name: "AdminReportTemplatesDesk (admin-report-templates)", build: () => createElement(AdminReportTemplatesDesk, { actor: TEST_ACTOR }) },
+  { name: "AdminKnowledgeDesk (admin-knowledge)", build: () => createElement(AdminKnowledgeDesk, { actor: TEST_ACTOR }) },
+  { name: "AdminInstructionsDesk (admin-instructions)", build: () => createElement(AdminInstructionsDesk, { actor: TEST_ACTOR }) },
+  { name: "AdminOcrDesk (admin-ocr)", build: () => createElement(AdminOcrDesk, { actor: TEST_ACTOR }) },
+  { name: "WarehousePackingDesk (warehouse-packing)", build: () => createElement(WarehousePackingDesk, { actor: TEST_ACTOR }) },
 ];
 
 for (const entry of CASES) {
