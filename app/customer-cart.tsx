@@ -252,6 +252,92 @@ function fmtUsd(
   return formatCurrencyFact(cents, "USD", locale);
 }
 
+function defaultQtyForService(svc: "inspection" | "compare" | "reference_match"): number {
+  return svc === "compare" ? 2 : 1;
+}
+
+function serviceTypeLabel(svc: string, zh: boolean): string {
+  if (svc === "inspection") return zh ? "标准验货" : "Standard Inspection";
+  if (svc === "compare") return zh ? "样品横向对比" : "Side-by-Side Compare";
+  if (svc === "reference_match") return zh ? "确认样匹配" : "Golden Sample Match";
+  return svc;
+}
+
+function QtyStepper({
+  value,
+  min = 1,
+  max = 10000,
+  disabled = false,
+  zh,
+  label,
+  onChange,
+}: {
+  value: number;
+  min?: number;
+  max?: number;
+  disabled?: boolean;
+  zh: boolean;
+  label: string;
+  onChange: (next: number) => void;
+}) {
+  const [draft, setDraft] = useState(String(value));
+  useEffect(() => {
+    setDraft(String(value));
+  }, [value]);
+
+  function commit(rawText: string) {
+    const parsed = Number.parseInt(rawText.trim(), 10);
+    if (!Number.isFinite(parsed)) {
+      setDraft(String(value));
+      return;
+    }
+    const clamped = Math.min(max, Math.max(min, parsed));
+    setDraft(String(clamped));
+    if (clamped !== value) onChange(clamped);
+  }
+
+  return (
+    <div className="qty-stepper" role="group" aria-label={label}>
+      <button
+        type="button"
+        className="qty-step-btn"
+        aria-label={zh ? "减少数量" : "Decrease quantity"}
+        disabled={disabled || value <= min}
+        onClick={() => onChange(Math.max(min, value - 1))}
+      >
+        −
+      </button>
+      <input
+        type="number"
+        inputMode="numeric"
+        className="qty-step-input"
+        aria-label={label}
+        min={min}
+        max={max}
+        disabled={disabled}
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={(e) => commit(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            commit((e.target as HTMLInputElement).value);
+          }
+        }}
+      />
+      <button
+        type="button"
+        className="qty-step-btn"
+        aria-label={zh ? "增加数量" : "Increase quantity"}
+        disabled={disabled || value >= max}
+        onClick={() => onChange(Math.min(max, value + 1))}
+      >
+        +
+      </button>
+    </div>
+  );
+}
+
 type CheckoutChannel = "stripe" | "paypal_manual";
 type ModuleCoverage = CartServiceGroup["module_coverages"][number];
 
@@ -559,16 +645,36 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
   const [search, setSearch] = useState("");
   const [structureInputs, setStructureInputs] = useState<Record<string, Record<string, unknown>>>({});
   const [variantEdits, setVariantEdits] = useState<Record<string, boolean>>({});
+  const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [groupFilter, setGroupFilter] = useState<string>("all");
+  const [catalogPage, setCatalogPage] = useState(1);
+  const CATALOG_PAGE_SIZE = 12;
   const [newServiceType, setNewServiceType] = useState<"inspection" | "compare" | "reference_match">("inspection");
   const serviceEdited = useRef(false);
   const [requestedCategory, setRequestedCategory] = useState<string>();
-  const [newQty, setNewQty] = useState(3);
+  const [cardQtyByProduct, setCardQtyByProduct] = useState<Record<string, number>>({});
+  const [draftPrefillQty, setDraftPrefillQty] = useState<number | null>(null);
   const [newFullBatch, setNewFullBatch] = useState(false);
-  const [newInboundQty, setNewInboundQty] = useState(20);
+  const [newInboundQty, setNewInboundQty] = useState(50);
   const [selectedRefId, setSelectedRefId] = useState("");
   const [showHistoryPicker, setShowHistoryPicker] = useState(false);
   const hasVariantEdits = bundle.service_groups.some(group => variantEdits[group.id]);
+
+  function getCardQty(productId: string): number {
+    const min = defaultQtyForService(newServiceType);
+    return Math.max(min, cardQtyByProduct[productId] ?? draftPrefillQty ?? min);
+  }
+
+  function localizedGroupTitle(groupId: string, fallbackLabel: string): string {
+    const bg = bundle.service_groups.find((g) => g.id === groupId);
+    if (!bg) return fallbackLabel;
+    const sameType = bundle.service_groups.filter((g) => g.catalog_product_type_id === bg.catalog_product_type_id);
+    const baseName = zh ? (bg.catalog_name_zh || bg.catalog_name_en) : (bg.catalog_name_en || bg.catalog_name_zh);
+    if (!baseName) return fallbackLabel;
+    if (sameType.length <= 1) return baseName;
+    const ordinal = sameType.findIndex((g) => g.id === groupId) + 1;
+    return `${baseName} #${ordinal}`;
+  }
 
   // Step 2 per-group UI state
   const [expandedCoverageGroups, setExpandedCoverageGroups] = useState<Record<string, boolean>>({});
@@ -842,26 +948,60 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
     setErr("");
     setNotice("");
     try {
-      const effectiveQty = newServiceType === "compare" ? Math.max(2, newQty) : Math.max(1, newQty);
-      const effectiveInbound = newFullBatch ? Math.max(effectiveQty, newInboundQty) : effectiveQty;
-      const cartId = await ensureCartId();
-      await request(`/me/commerce/carts/${cartId}/service-groups`, "POST", {
-        service_type: newServiceType,
-        catalog_product_type_id: pt.id,
-        expected_inbound_qty: effectiveInbound,
-        purchased_base_inspection_qty: effectiveQty,
-        is_full_batch_inbound: effectiveInbound > effectiveQty,
-        ...(pt.conditional_questions?.length ? { structure_answers: structureInputs[pt.id] ?? {} } : {}),
-        ...(newServiceType === "reference_match" ? { reference_sample_id: selectedRefId || undefined } : {}),
-        preset: "basic",
-        module_coverages: [],
+      const min = defaultQtyForService(newServiceType);
+      const qtyToAdd = Math.max(min, getCardQty(pt.id));
+      const effectiveInbound = newFullBatch ? Math.max(qtyToAdd, newInboundQty) : qtyToAdd;
+      const matchingGroup =
+        !newFullBatch && !pt.conditional_questions?.length
+          ? bundle.service_groups.find(
+              (g) =>
+                g.catalog_product_type_id === pt.id &&
+                g.service_type === newServiceType &&
+                !g.is_full_batch_inbound &&
+                (!g.optional_variant_matrix || g.optional_variant_matrix.length === 0) &&
+                (newServiceType !== "reference_match" || (g.reference_sample_id ?? "") === (selectedRefId || "")),
+            )
+          : undefined;
+      if (matchingGroup && bundle.cart?.id) {
+        const updatedQty = matchingGroup.purchased_base_inspection_qty + qtyToAdd;
+        const updatedInbound = matchingGroup.expected_inbound_qty + qtyToAdd;
+        await request(`/me/commerce/carts/${bundle.cart.id}/service-groups/${matchingGroup.id}`, "PATCH", {
+          purchased_base_inspection_qty: updatedQty,
+          expected_inbound_qty: updatedInbound,
+        });
+        await runReprice(bundle.cart.id);
+        setNotice(
+          zh
+            ? `已更新「${pt.name_zh}」购物车数量至 ${updatedQty} 件。`
+            : `Updated ${pt.name_en} cart quantity to ${updatedQty}.`,
+        );
+      } else {
+        const cartId = await ensureCartId();
+        await request(`/me/commerce/carts/${cartId}/service-groups`, "POST", {
+          service_type: newServiceType,
+          catalog_product_type_id: pt.id,
+          expected_inbound_qty: effectiveInbound,
+          purchased_base_inspection_qty: qtyToAdd,
+          is_full_batch_inbound: effectiveInbound > qtyToAdd,
+          ...(pt.conditional_questions?.length ? { structure_answers: structureInputs[pt.id] ?? {} } : {}),
+          ...(newServiceType === "reference_match" ? { reference_sample_id: selectedRefId || undefined } : {}),
+          preset: "basic",
+          module_coverages: [],
+        });
+        await runReprice(cartId);
+        setNotice(
+          zh
+            ? `已添加「${pt.name_zh} × ${qtyToAdd}」到购物车（无需建档或填写 SKU/采购单）。`
+            : `Added ${pt.name_en} × ${qtyToAdd} to your inspection cart (no SKU or product profile required).`,
+        );
+      }
+      setCardQtyByProduct((prev) => {
+        if (!(pt.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[pt.id];
+        return next;
       });
-      await runReprice(cartId);
-      setNotice(
-        zh
-          ? `已添加「${pt.name_zh}」到购物车（无需建档或填写 SKU/采购单）。`
-          : `Added ${pt.name_en} to your inspection cart (no SKU or product profile required).`,
-      );
+      setDraftPrefillQty(null);
     } catch (e) {
       setErr(
         e instanceof RequestError
@@ -881,8 +1021,8 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
       const res = await request("/cart/from-history", "POST", {
         history_product_id: historyId,
         cart_id: bundle.cart?.id,
-        expected_inbound_qty: Math.max(1, newQty),
-        purchased_base_inspection_qty: Math.max(1, newQty),
+        expected_inbound_qty: 1,
+        purchased_base_inspection_qty: 1,
         reuse_modules: true,
         reuse_spec_snapshot: true,
       });
@@ -1161,10 +1301,34 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
     }
   }
 
+  const sellableCategories = useMemo(
+    () => (catalog?.categories ?? []).filter((c) => c.sellable),
+    [catalog],
+  );
+  const effectiveCategory = requestedCategory ?? (categoryFilter === "all" ? undefined : categoryFilter);
+
+  const visibleGroups = useMemo(() => {
+    const counts = new Map<string, { group_code: string; group_name_zh: string; group_name_en: string; count: number }>();
+    for (const pt of catalog?.product_types ?? []) {
+      if (effectiveCategory && pt.category_slug !== effectiveCategory) continue;
+      const cur = counts.get(pt.group_code);
+      if (cur) cur.count += 1;
+      else {
+        counts.set(pt.group_code, {
+          group_code: pt.group_code,
+          group_name_zh: pt.group_name_zh,
+          group_name_en: pt.group_name_en,
+          count: 1,
+        });
+      }
+    }
+    return Array.from(counts.values());
+  }, [catalog, effectiveCategory]);
+
   const filteredProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
     return (catalog?.product_types ?? []).filter((pt) => {
-      if (requestedCategory && pt.category_slug !== requestedCategory) return false;
+      if (effectiveCategory && pt.category_slug !== effectiveCategory) return false;
       if (groupFilter !== "all" && pt.group_code !== groupFilter) return false;
       if (!q) return true;
       return (
@@ -1173,7 +1337,14 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
         pt.code.toLowerCase().includes(q)
       );
     });
-  }, [catalog, search, groupFilter, requestedCategory]);
+  }, [catalog, search, groupFilter, effectiveCategory]);
+
+  const totalCatalogPages = Math.max(1, Math.ceil(filteredProducts.length / CATALOG_PAGE_SIZE));
+  const safeCatalogPage = Math.min(catalogPage, totalCatalogPages);
+  const pagedProducts = useMemo(
+    () => filteredProducts.slice((safeCatalogPage - 1) * CATALOG_PAGE_SIZE, safeCatalogPage * CATALOG_PAGE_SIZE),
+    [filteredProducts, safeCatalogPage],
+  );
 
   const inactiveCategories = useMemo(
     () => (catalog?.categories ?? []).filter((c) => !c.sellable),
@@ -1240,14 +1411,17 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
               variant_module_coverages: undefined,
               measurement_execution: undefined,
               line_items: [],
-            }))).map((g) => (
+            }))).map((g) => {
+              const bundleGroup = bundle.service_groups.find((bg) => bg.id === g.group_id);
+              const hasVariants = (bundleGroup?.optional_variant_matrix?.length ?? 0) > 0 || Boolean(variantEdits[g.group_id]);
+              return (
               <div key={g.group_id} className="card flat" style={{ padding: "10px 12px" }}>
                 <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
-                  <strong>{g.group_label}</strong>
+                  <strong>{localizedGroupTitle(g.group_id, g.group_label)}</strong>
                   <strong>{fmtUsd(g.subtotal_cents, locale, Boolean((g as { manual_quote_required?: boolean }).manual_quote_required))}</strong>
                 </div>
                 <div className="muted small">
-                  {g.service_type} · {zh ? `委托检 ${g.purchased_base_inspection_qty} / 入仓 ${g.expected_inbound_qty}` : `${g.purchased_base_inspection_qty} inspected / ${g.expected_inbound_qty} inbound`}
+                  {serviceTypeLabel(g.service_type, zh)} · {zh ? `委托检 ${g.purchased_base_inspection_qty} / 入仓 ${g.expected_inbound_qty}` : `${g.purchased_base_inspection_qty} inspected / ${g.expected_inbound_qty} inbound`}
                 </div>
                 {!!g.variants?.length && <ul className="small muted">
                   {g.variants.map(variant => <li key={variant.variant_id}>
@@ -1281,8 +1455,43 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                     <span>{fmtUsd(li.amount_cents, locale)}</span>
                   </div>
                 ))}
+                {step !== 2 && (
+                  <div className="cart-summary-controls">
+                    {hasVariants ? (
+                      <span className="small muted">
+                        {zh ? "数量由变体明细汇总" : "Qty managed by variants"}
+                      </span>
+                    ) : (
+                      <QtyStepper
+                        value={g.purchased_base_inspection_qty}
+                        min={g.service_type === "compare" ? 2 : 1}
+                        disabled={busy}
+                        zh={zh}
+                        label={zh ? "调整购物车数量" : "Adjust cart quantity"}
+                        onChange={(nextQty) => {
+                          const nextInbound = bundleGroup?.is_full_batch_inbound
+                            ? Math.max(g.expected_inbound_qty, nextQty)
+                            : nextQty;
+                          void patchGroup(g.group_id, {
+                            purchased_base_inspection_qty: nextQty,
+                            expected_inbound_qty: nextInbound,
+                          });
+                        }}
+                      />
+                    )}
+                    <button
+                      type="button"
+                      className="button sm danger"
+                      disabled={busy}
+                      onClick={() => void removeGroup(g.group_id)}
+                    >
+                      {zh ? "移除" : "Remove"}
+                    </button>
+                  </div>
+                )}
               </div>
-            ))}
+              );
+            })}
           </div>
 
           {summary && summary.order_fixed_fee_cents > 0 && (
@@ -1302,6 +1511,27 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
             <strong>{zh ? "质检服务总计 (USD)" : "Inspection Total (USD)"}</strong>
             <strong>{fmtUsd(displayTotalCents, locale, displayManualQuote)}</strong>
           </div>
+
+          {step === 0 && (
+            <button
+              type="button"
+              className="button primary full"
+              disabled={hasVariantEdits || busy}
+              onClick={() => setStep(1)}
+            >
+              {zh ? "下一步：配置质检 →" : "Next: Configure Inspection →"}
+            </button>
+          )}
+          {step === 1 && (
+            <button
+              type="button"
+              className="button primary full"
+              disabled={hasVariantEdits || busy}
+              onClick={() => void reviewQuote()}
+            >
+              {zh ? "下一步：核对报价与支付 →" : "Next: Review & Pay →"}
+            </button>
+          )}
 
           <div className="card flat small muted" style={{ padding: "10px 12px" }}>
             <div>
@@ -1359,27 +1589,39 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
           </div>
         </div>
 
-        <div className="row" style={{ gap: 8, flexWrap: "wrap" }} role="tablist" aria-label={zh ? "下单步骤" : "Checkout steps"}>
+        <div className="checkout-stepper" role="tablist" aria-label={zh ? "下单步骤" : "Checkout steps"}>
           {[
             [0, zh ? "1. 选择商品" : "1. Select Products"],
             [1, zh ? "2. 配置质检" : "2. Configure Inspection"],
             [2, zh ? "3. 核对与支付" : "3. Review & Pay"],
-          ].map(([idx, label]) => (
-            <button
-              key={String(idx)}
-              type="button"
-              role="tab"
-              aria-selected={step === idx}
-              className={`button sm ${step === idx ? "primary" : "ghost"}`}
-              disabled={busy || (idx !== 0 && (hasVariantEdits || bundle.service_groups.length === 0))}
-              onClick={() => {
-                if (idx === 2) void reviewQuote();
-                else setStep(idx as 0 | 1);
-              }}
-            >
-              {label}
-            </button>
-          ))}
+          ].map(([idx, label]) => {
+            const active = step === idx;
+            const locked = busy || (idx !== 0 && (hasVariantEdits || bundle.service_groups.length === 0));
+            return (
+              <button
+                key={String(idx)}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={`checkout-step${active ? " active" : ""}`}
+                disabled={locked}
+                onClick={() => {
+                  if (idx === 0 && step === 0) {
+                    const panel = document.getElementById("catalog-selection-panel");
+                    panel?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                    const targetControl = servicePicker.current ?? panel?.querySelector<HTMLElement>("button, a, select, input");
+                    targetControl?.focus();
+                    return;
+                  }
+                  if (idx === 2) void reviewQuote();
+                  else setStep(idx as 0 | 1);
+                }}
+              >
+                <span className="checkout-step-num" aria-hidden="true">{String(Number(idx) + 1)}</span>
+                <span>{String(label).replace(/^\d+\.\s*/, "")}</span>
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -1410,7 +1652,8 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                 serviceEdited.current = true;
                 setStep(0);
                 setNewServiceType(service);
-                setNewQty(line.quantity);
+                setCardQtyByProduct({});
+                setDraftPrefillQty(Math.max(defaultQtyForService(service), line.quantity));
                 setNewFullBatch(false);
                 setNewInboundQty(line.quantity);
                 setSelectedRefId("");
@@ -1434,7 +1677,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
           <span className="small muted">
             {zh ? `当前共有 ${activeCarts.length} 份独立活动购物车：` : `${activeCarts.length} active draft carts in workspace:`}
           </span>
-          <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+          <div className="row start" style={{ gap: 6 }}>
             {activeCarts.map((c, idx) => (
               <Link
                 key={c.id}
@@ -1573,7 +1816,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
               {claimPreview.evaluation.has_unavailable_or_discontinued && (
                 <div className="notice" role="status">
                   <strong>{zh ? "存在已停售、不可用或缺少基准的项目：" : "Affected discontinued / unavailable items:"}</strong>
-                  <div className="row" style={{ gap: 12, marginTop: 8, flexWrap: "wrap" }}>
+                  <div className="row start" style={{ gap: 12, marginTop: 8 }}>
                     <label className="check">
                       <input
                         type="radio"
@@ -1603,7 +1846,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                       ? `检测到现有购物车（${claimPreview.existing_cart.service_group_count} 个服务组 / ${claimPreview.existing_cart.total_purchased_base_qty} 件）：请选择处理方式（禁止静默覆盖）`
                       : `Existing non-empty cart detected (${claimPreview.existing_cart.service_group_count} group(s), ${claimPreview.existing_cart.total_purchased_base_qty} pcs): choose how to proceed`}
                   </strong>
-                  <div className="row" style={{ gap: 12, marginTop: 8, flexWrap: "wrap" }}>
+                  <div className="row start" style={{ gap: 12, marginTop: 8 }}>
                     {(
                       [
                         ["merge", zh ? "合并到现有购物车" : "Merge into existing cart"],
@@ -1668,16 +1911,18 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
         <div className="stack">
           {step === 0 && !catalogLoadFailed && (
             <>
-              <div className="panel stack-sm">
+              <div id="catalog-selection-panel" className="panel stack-sm">
                 <div className="card-head">
                   <h2>{zh ? "从标准商品目录选择" : "Select standard products"}</h2>
-                  <button
-                    type="button"
-                    className="button sm"
-                    onClick={() => setShowHistoryPicker((v) => !v)}
-                  >
-                    {zh ? "从历史商品一键加入" : "Reuse from Product History"}
-                  </button>
+                  {Boolean(catalog?.pricing_available && catalog.product_types.length) && (
+                    <button
+                      type="button"
+                      className="button sm"
+                      onClick={() => setShowHistoryPicker((v) => !v)}
+                    >
+                      {zh ? "从历史商品一键加入" : "Reuse from Product History"}
+                    </button>
+                  )}
                 </div>
 
                 {!catalog?.pricing_available ? <div className="notice" role="status">
@@ -1718,7 +1963,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                   </div>
                 )}
 
-                <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "end" }}>
+                <div className="cart-config-bar">
                   <label className="stack-xs">
                     <span className="small muted">{zh ? "服务类型" : "Service"}</span>
                     <select
@@ -1727,6 +1972,8 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                       onChange={(e) => {
                         serviceEdited.current = true;
                         setNewServiceType(e.target.value as "inspection" | "compare" | "reference_match");
+                        setCardQtyByProduct({});
+                        setDraftPrefillQty(null);
                       }}
                     >
                       <option value="inspection">{zh ? "标准验货" : "Standard Inspection"}</option>
@@ -1734,23 +1981,13 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                       <option value="reference_match">{zh ? "确认样匹配" : "Golden Sample Match"}</option>
                     </select>
                   </label>
-                  <label className="stack-xs">
-                    <span className="small muted">{zh ? "拟质检件数" : "Units to Inspect"}</span>
-                    <input
-                      type="number"
-                      min={newServiceType === "compare" ? 2 : 1}
-                      max={10000}
-                      value={newQty}
-                      onChange={(e) => setNewQty(Math.max(1, Number(e.target.value || 1)))}
-                    />
-                  </label>
-                  <label className="row small" style={{ alignItems: "center", gap: 6 }}>
+                  <label className="cart-batch-toggle">
                     <input
                       type="checkbox"
                       checked={newFullBatch}
                       onChange={(e) => {
                         setNewFullBatch(e.target.checked);
-                        if (e.target.checked && newInboundQty < newQty) setNewInboundQty(Math.max(50, newQty));
+                        if (e.target.checked && newInboundQty < 50) setNewInboundQty(50);
                       }}
                     />
                     <span>{zh ? "整批到仓但仅抽检部分" : "Full batch inbound (inspect partial)"}</span>
@@ -1760,10 +1997,10 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                       <span className="small muted">{zh ? "预计总到仓件数" : "Expected Inbound Qty"}</span>
                       <input
                         type="number"
-                        min={newQty}
+                        min={defaultQtyForService(newServiceType)}
                         max={100000}
                         value={newInboundQty}
-                        onChange={(e) => setNewInboundQty(Math.max(newQty, Number(e.target.value || newQty)))}
+                        onChange={(e) => setNewInboundQty(Math.max(defaultQtyForService(newServiceType), Number(e.target.value || 1)))}
                       />
                     </label>
                   )}
@@ -1807,36 +2044,75 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                   </div>
                 )}
 
-                <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                <div className="cart-filter-bar">
                   <input
                     type="search"
                     aria-label={zh ? "搜索标准商品" : "Search standard products"}
                     placeholder={zh ? "搜索商品，例如 T 恤、卫衣" : "Search products, e.g. T-shirt or hoodie"}
                     value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    style={{ flex: "1 1 220px" }}
+                    onChange={(e) => {
+                      setSearch(e.target.value);
+                      setCatalogPage(1);
+                    }}
                   />
-                  <button
-                    type="button"
-                    className={`button sm ${groupFilter === "all" ? "primary" : "ghost"}`}
-                    onClick={() => setGroupFilter("all")}
-                  >
-                    {zh ? "全部" : "All"}
-                  </button>
-                  {(catalog?.groups ?? []).map((g) => (
+                  {!requestedCategory && sellableCategories.length > 0 && (
+                    <div className="cart-filter-chips" aria-label={zh ? "品类筛选" : "Product categories"}>
+                      <button
+                        type="button"
+                        className={`button sm ${categoryFilter === "all" ? "primary" : "ghost"}`}
+                        onClick={() => {
+                          setCategoryFilter("all");
+                          setGroupFilter("all");
+                          setCatalogPage(1);
+                        }}
+                      >
+                        {zh ? "全部品类" : "All Categories"}
+                      </button>
+                      {sellableCategories.map((c) => (
+                        <button
+                          key={c.slug}
+                          type="button"
+                          className={`button sm ${categoryFilter === c.slug ? "primary" : "ghost"}`}
+                          onClick={() => {
+                            setCategoryFilter(c.slug);
+                            setGroupFilter("all");
+                            setCatalogPage(1);
+                          }}
+                        >
+                          {c.labels?.[locale] ?? c.labels?.[zh ? "zh-CN" : "en"] ?? c.slug}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div className="cart-filter-chips" aria-label={zh ? "商品分组筛选" : "Product sub-groups"}>
                     <button
-                      key={g.group_code}
                       type="button"
-                      className={`button sm ${groupFilter === g.group_code ? "primary" : "ghost"}`}
-                      onClick={() => setGroupFilter(g.group_code)}
+                      className={`button sm ${groupFilter === "all" ? "primary" : "ghost"}`}
+                      onClick={() => {
+                        setGroupFilter("all");
+                        setCatalogPage(1);
+                      }}
                     >
-                      {zh ? g.group_name_zh : g.group_name_en} ({g.count})
+                      {zh ? "全部分组" : "All Groups"} ({visibleGroups.reduce((s, g) => s + g.count, 0)})
                     </button>
-                  ))}
+                    {visibleGroups.map((g) => (
+                      <button
+                        key={g.group_code}
+                        type="button"
+                        className={`button sm ${groupFilter === g.group_code ? "primary" : "ghost"}`}
+                        onClick={() => {
+                          setGroupFilter(g.group_code);
+                          setCatalogPage(1);
+                        }}
+                      >
+                        {zh ? g.group_name_zh : g.group_name_en} ({g.count})
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
                 <div className="grid cols2">
-                  {filteredProducts.map((pt) => {
+                  {pagedProducts.map((pt) => {
                     const serviceSupported = pt.available_services.includes(newServiceType);
                     const chosenRef = goldenSamples?.callable_samples.find(
                       (s) => s.reference_sample_id === selectedRefId,
@@ -1845,6 +2121,11 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                     const refBlocked =
                       newServiceType === "reference_match" &&
                       (!goldenSamples?.reference_match_capability_ready || !chosenRef || !refCategoryMatch);
+                    const minQty = defaultQtyForService(newServiceType);
+                    const cardQty = getCardQty(pt.id);
+                    const inCartQty = bundle.service_groups
+                      .filter((g) => g.catalog_product_type_id === pt.id && g.service_type === newServiceType)
+                      .reduce((sum, g) => sum + g.purchased_base_inspection_qty, 0);
                     return (
                       <div key={pt.id} className="card flat" style={{ padding: 12 }}>
                         <div className="row" style={{ justifyContent: "space-between", alignItems: "start" }}>
@@ -1852,17 +2133,32 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                             <strong>{zh ? pt.name_zh : pt.name_en}</strong>
                             <div className="small muted">{zh ? pt.group_name_zh : pt.group_name_en}</div>
                           </div>
-                          <strong>{pt.conditional_questions?.length
-                            ? (zh ? "按结构核价" : "Price depends on construction")
-                            : fmtUsd(pt.unit_base_cents, locale, pt.manual_quote_required)}</strong>
+                          <div style={{ textAlign: "right" }}>
+                            <strong>{pt.conditional_questions?.length
+                              ? (zh ? "按结构核价" : "Price depends on construction")
+                              : fmtUsd(pt.unit_base_cents, locale, pt.manual_quote_required)}</strong>
+                            {!pt.conditional_questions?.length && !pt.manual_quote_required && (
+                              <span className="small muted"> {pt.billing_unit === "set" ? (zh ? "/ 套" : "/ set") : (zh ? "/ 件" : "/ pc")}</span>
+                            )}
+                          </div>
                         </div>
+                        {inCartQty > 0 && (
+                          <div>
+                            <Tag tone="green">{zh ? `已在购物车 · ${inCartQty} 件` : `In cart · ${inCartQty}`}</Tag>
+                          </div>
+                        )}
                         {pt.conditional_questions?.length > 0 && <StructureQuestions questions={pt.conditional_questions}
                           answers={structureInputs[pt.id] ?? {}} disabled={busy}
                           onChange={answers => setStructureInputs(current => ({ ...current, [pt.id]: answers }))} />}
-                        <div className="row" style={{ justifyContent: "space-between", alignItems: "center", marginTop: 10 }}>
-                          <span className="small muted">
-                            {pt.billing_unit === "set" ? (zh ? "按套计价" : "per set") : zh ? "按件计价" : "per piece"}
-                          </span>
+                        <div className="cart-product-footer">
+                          <QtyStepper
+                            value={cardQty}
+                            min={minQty}
+                            disabled={busy || !catalog?.pricing_available || !serviceSupported || refBlocked}
+                            zh={zh}
+                            label={zh ? `${pt.name_zh} 质检件数` : `${pt.name_en} quantity`}
+                            onChange={(next) => setCardQtyByProduct((prev) => ({ ...prev, [pt.id]: next }))}
+                          />
                           <button
                             type="button"
                             className="button sm primary"
@@ -1878,6 +2174,31 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                 </div>
 
                 {filteredProducts.length === 0 && <p role="status">{zh ? "没有匹配的商品，请调整搜索或分类。" : "No products match. Change the search or category filter."}</p>}
+                {totalCatalogPages > 1 && (
+                  <div className="row" style={{ paddingTop: 4 }} aria-label={zh ? "商品目录分页" : "Catalog pagination"}>
+                    <button
+                      type="button"
+                      className="button sm ghost"
+                      disabled={safeCatalogPage <= 1}
+                      onClick={() => setCatalogPage((p) => Math.max(1, p - 1))}
+                    >
+                      {zh ? "← 上一页" : "← Previous"}
+                    </button>
+                    <span className="small muted">
+                      {zh
+                        ? `第 ${safeCatalogPage} / ${totalCatalogPages} 页（共 ${filteredProducts.length} 个商品）`
+                        : `Page ${safeCatalogPage} of ${totalCatalogPages} (${filteredProducts.length} items)`}
+                    </span>
+                    <button
+                      type="button"
+                      className="button sm ghost"
+                      disabled={safeCatalogPage >= totalCatalogPages}
+                      onClick={() => setCatalogPage((p) => Math.min(totalCatalogPages, p + 1))}
+                    >
+                      {zh ? "下一页 →" : "Next →"}
+                    </button>
+                  </div>
+                )}
                 {inactiveCategories.length > 0 && (
                   <p className="small muted">
                     {zh ? "暂未开放自助下单：" : "Online ordering is unavailable for: "}
@@ -1904,8 +2225,8 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                     <div key={grp.id} className="card flat stack-xs" style={{ padding: 12 }}>
                       <div className="row" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}>
                         <div>
-                          <strong>{grp.group_label}</strong>
-                          <span className="muted small"> · {grp.service_type}</span>
+                          <strong>{localizedGroupTitle(grp.id, grp.group_label)}</strong>
+                          <span className="muted small"> · {serviceTypeLabel(grp.service_type, zh)}</span>
                         </div>
                         <div className="actions">
                           <button type="button" className="button sm ghost" disabled={busy} onClick={() => void duplicateGroup(grp.id)}>
@@ -1916,27 +2237,27 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                           </button>
                         </div>
                       </div>
-                      <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "end" }}>
-                        <label className="stack-xs">
+                      <div className="row start" style={{ gap: 12, alignItems: "end" }}>
+                        <div className="stack-xs">
                           <span className="small muted">{zh ? "委托检测件数" : "Inspected Qty"}</span>
-                          <input
-                            type="number"
-                            key={grp.purchased_base_inspection_qty}
+                          <QtyStepper
+                            value={grp.purchased_base_inspection_qty}
                             min={grp.service_type === "compare" ? 2 : 1}
-                            max={grp.expected_inbound_qty}
-                            disabled={variants.length > 0 || Boolean(variantEdits[grp.id])}
-                            defaultValue={grp.purchased_base_inspection_qty}
-                            onBlur={(e) => {
-                              const nextPurchased = Math.max(1, Number(e.target.value || grp.purchased_base_inspection_qty));
-                              if (nextPurchased !== grp.purchased_base_inspection_qty) {
-                                void patchGroup(grp.id, {
-                                  purchased_base_inspection_qty: nextPurchased,
-                                  expected_inbound_qty: Math.max(grp.expected_inbound_qty, nextPurchased),
-                                });
-                              }
+                            max={Math.max(10000, grp.expected_inbound_qty)}
+                            disabled={busy || variants.length > 0 || Boolean(variantEdits[grp.id])}
+                            zh={zh}
+                            label={zh ? "委托检测件数" : "Inspected Qty"}
+                            onChange={(nextPurchased) => {
+                              const nextInbound = grp.is_full_batch_inbound
+                                ? Math.max(grp.expected_inbound_qty, nextPurchased)
+                                : nextPurchased;
+                              void patchGroup(grp.id, {
+                                purchased_base_inspection_qty: nextPurchased,
+                                expected_inbound_qty: nextInbound,
+                              });
                             }}
                           />
-                        </label>
+                        </div>
                         <label className="stack-xs">
                           <span className="small muted">{zh ? "预计总到仓件数" : "Expected Inbound Qty"}</span>
                           <input
@@ -1974,7 +2295,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                       />}
                       <details className="small">
                         <summary>{zh ? "选填补充信息（SKU / 供应商别名 / 采购单 / 对比尺码确认）" : "Optional Info (SKU / Supplier Alias / PO / Compare Size Confirmation)"}</summary>
-                        <div className="row" style={{ gap: 8, flexWrap: "wrap", marginTop: 8 }}>
+                        <div className="row start" style={{ gap: 8, marginTop: 8 }}>
                           <input
                             type="text"
                             placeholder={zh ? "选填 SKU" : "Optional SKU"}
@@ -2064,8 +2385,8 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                   <div key={grp.id} className="card flat stack-sm" style={{ padding: 14 }}>
                     <div className="row" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}>
                       <div>
-                        <strong>{grp.group_label}</strong>
-                        <span className="muted small"> · {fmtUsd(grp.quoted_total_cents, locale, grp.manual_quote_required)}</span>
+                        <strong>{localizedGroupTitle(grp.id, grp.group_label)}</strong>
+                        <span className="muted small"> · {serviceTypeLabel(grp.service_type, zh)} · {fmtUsd(grp.quoted_total_cents, locale, grp.manual_quote_required)}</span>
                       </div>
                       <div className="actions">
                         {(["basic", "standard"] as const).filter(pKey => pKey === "basic" || Boolean(ptMeta?.standard_preset?.length)).map((pKey) => (
@@ -2118,7 +2439,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                         return (
                           <div key={mod.code} className="stack-xs" style={{ padding: "6px 0", borderBottom: "1px dashed #e2e8f0" }}>
                             <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                              <label className="row" style={{ gap: 8, alignItems: "center" }}>
+                              <label className="row" style={{ gap: 8, alignItems: "flex-start", flex: "1 1 280px" }}>
                                 <input type="checkbox" checked={Boolean(activeCov)}
                                   disabled={busy || editingModule !== null}
                                   onChange={() => void toggleGroupModule(grp, mod)} />
@@ -2237,7 +2558,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
 
               <div className="card flat stack-xs" style={{ padding: 12 }}>
                 <strong>{zh ? "报告交付语言（与当前界面语言解耦）" : "Report Delivery Language (decoupled from UI language)"}</strong>
-                <div className="row" style={{ gap: 12, flexWrap: "wrap" }}>
+                <div className="row start" style={{ gap: 12 }}>
                   {[
                     ["en", "English"],
                     ["zh", "简体中文"],
@@ -2372,7 +2693,10 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
           )}
         </div>
 
-        <aside className="panel desktop-sticky-summary" style={{ position: "sticky", top: 16 }}>
+        <aside
+          className="panel desktop-sticky-summary"
+          style={{ position: "sticky", top: 84, maxHeight: "calc(100vh - 104px)", overflowY: "auto" }}
+        >
           {summaryPanelContent}
         </aside>
       </div>

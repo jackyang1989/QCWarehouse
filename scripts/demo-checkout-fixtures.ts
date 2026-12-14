@@ -3,9 +3,11 @@ import { randomUUID } from "node:crypto";
 
 export function assertDemoCheckoutEnvironment() {
   const database = new URL(process.env.DATABASE_URL ?? "");
-  assert(["localhost", "127.0.0.1", "[::1]"].includes(database.hostname) &&
-    /^\/qcw_(?:test|demo)(?:[a-z0-9_-]*)$/i.test(database.pathname),
-    "Checkout fixtures require a local qcw_test or qcw_demo database.");
+  const isLoopbackHost = ["localhost", "127.0.0.1", "[::1]"].includes(database.hostname);
+  const isLocalSocket = database.hostname === "" && Boolean(database.searchParams.get("host")?.startsWith("/"));
+  assert((isLoopbackHost || isLocalSocket) &&
+    /^\/qcw_(?:test|demo|dev)(?:[a-z0-9_-]*)$/i.test(database.pathname),
+    "Checkout fixtures require a local qcw_test, qcw_demo, or qcw_dev database.");
   assert(process.env.QCW_DEMO === "1" && process.env.NODE_ENV !== "production", "Checkout fixtures require local demo mode.");
   return database;
 }

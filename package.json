@@ -11,6 +11,7 @@
     "check:ui:browser": "node scripts/check-ui-browser.mjs",
     "db:migrate": "node --env-file-if-exists=.env scripts/migrate.mjs",
     "db:demo": "node --env-file-if-exists=.env --import tsx scripts/demo.ts",
+    "db:demo:checkout": "node --env-file-if-exists=.env --import tsx scripts/demo.ts --checkout",
     "db:regions": "node --env-file-if-exists=.env --import tsx scripts/import-china-regions.mjs",
     "test:brand": "node --import tsx --test tests/brand-consistency.test.mts",
     "test:pkg1-contracts": "node --import tsx --test tests/pkg1-wave1-contracts.test.mts",

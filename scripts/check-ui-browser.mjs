@@ -286,11 +286,21 @@ async function main() {
                     unstyledInputs.push({ tag: inp.tagName.toLowerCase(), name: inp.getAttribute("name") || "" });
                   }
                 }
+                const topbarControls = [];
+                if (vw >= 1024) {
+                  for (const el of document.querySelectorAll(".public-header-actions a.button, .public-header-actions button.button, .public-header-actions .locale-select select, .public-header-actions .public-signout-btn button")) {
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width > 0 && rect.height > 0) {
+                      topbarControls.push({ tag: el.tagName.toLowerCase(), cls: String(el.className || "").slice(0, 40), height: Math.round(rect.height * 10) / 10 });
+                    }
+                  }
+                }
                 resolve({
                   vw,
                   sw,
                   overflowEls,
                   unstyledInputs,
+                  topbarControls,
                   text: (document.body?.innerText || "").trim(),
                 });
               }));
@@ -322,6 +332,17 @@ async function main() {
             viewport: `${vp.width}x${vp.height}`,
             issue: `Unstyled form inputs: ${JSON.stringify(metrics.unstyledInputs)}`,
           });
+        }
+        if (vp.width >= 1024 && Array.isArray(metrics.topbarControls) && metrics.topbarControls.length > 1) {
+          const heights = metrics.topbarControls.map((c) => c.height);
+          const spread = Math.max(...heights) - Math.min(...heights);
+          if (spread > 2) {
+            failures.push({
+              route,
+              viewport: `${vp.width}x${vp.height}`,
+              issue: `Topbar control height mismatch (${spread}px spread): ${JSON.stringify(metrics.topbarControls)}`,
+            });
+          }
         }
         if (STUB_RE.test(metrics.text)) {
           const m = metrics.text.match(STUB_RE);

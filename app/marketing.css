@@ -91,13 +91,21 @@ html:has(.public-top) {
   gap: 8px;
   flex-shrink: 0;
 }
-.public-top .public-header-actions .button {
-  min-height: 36px;
-  padding: 7px 12px;
-  font-size: 13px;
-  font-weight: 680;
+.public-top .public-header-actions .button,
+.public-top .public-header-actions .button.sm,
+.public-top .public-signout-btn .button {
+  height: var(--topbar-control-h, 36px);
+  min-height: var(--topbar-control-h, 36px);
+  padding: 0 12px;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1;
   border-radius: 8px;
   white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
 }
 @media (max-width: 1559px) and (min-width: 1280px) {
   .public-top .workspace-brand {
@@ -145,10 +153,11 @@ html:has(.public-top) {
   .public-top .public-header-actions {
     gap: 7px;
   }
-  .public-top .public-header-actions .button {
-    min-height: 35px;
-    padding: 7px 10px;
-    font-size: 12.5px;
+  .public-top .public-header-actions .button,
+  .public-top .public-header-actions .button.sm,
+  .public-top .public-signout-btn .button {
+    padding: 0 10px;
+    font-size: 12px;
   }
 }
 .public-signout-btn, .public-header-actions .locale-select {

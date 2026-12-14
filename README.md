@@ -17,9 +17,11 @@ openssl rand -hex 32
 
 ```bash
 npm run db:migrate
-npm run db:demo
+npm run db:demo:checkout
 npm run dev
 ```
+
+（若只需基础夹具且暂不启用本地沙盒下单目录，可改用 `npm run db:demo`。）
 
 在另一个终端运行 `npm run worker`。浏览器访问 `http://localhost:3000`，客户和员工分别从 `/login` 与 `/staff/login` 登录。本地演示数据仅用于开发验证。
 

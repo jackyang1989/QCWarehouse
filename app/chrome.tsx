@@ -276,7 +276,7 @@ export function PublicFooter({
         </div>
       </div>
       <div className="public-footer-bottom">
-        <span>© {new Date().getFullYear()} {BRAND_NAME} · {BRAND_TAGLINE}</span>
+        <span>© {new Date().getFullYear()} {BRAND_NAME} · {locale === "zh-CN" ? "中国第三方独立商品质检" : BRAND_TAGLINE}</span>
         <div className="public-footer-meta">
           <PublicLanguageSwitcher path={canonicalPath} authenticated={authenticated} locale={locale} />
           <span aria-hidden="true">·</span>
@@ -296,7 +296,7 @@ export function SiteFooter({locale:explicitLocale}:{locale?:EnabledLocale} = {})
   const locale = explicitLocale ?? ctxLocale;
   const hrefFor = (base: string) => localizePublicPath(base, locale);
   return <footer className="site-footer">
-    <div><strong>{BRAND_NAME}</strong> · {BRAND_TAGLINE}</div>
+    <div><strong>{BRAND_NAME}</strong> · {locale === "zh-CN" ? "中国第三方独立商品质检" : BRAND_TAGLINE}</div>
     <nav aria-label={t(locale, "a11y.footerNav")}>
       <Link href={hrefFor("/faq")}>{t(locale, "nav.public.faq")}</Link>
       <Link href={hrefFor("/contact")}>{t(locale, "nav.public.contact")}</Link>
