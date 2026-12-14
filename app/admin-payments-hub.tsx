@@ -56,7 +56,7 @@ export function AdminPaymentsMerchantsHub({ actor }: { actor: Actor }) {
   return (
     <div className="stack">
       <Panel
-        title={copy("多商户支付账户实例治理与原商户路由 (PAGE-M46 / §108.2)", "Multi-Merchant Payment Governance & Original Routing (PAGE-M46 / §108.2)")}
+        title={copy("多商户支付账户实例治理与原商户路由", "Multi-Merchant Payment Governance & Original Routing")}
         subtitle={copy(
           "历史订单/退款/争议/结算永久绑定原收款商户实例；切换新单主商户不会改写或跨商户误路由历史款项，私钥密文仅后端保管永不回显。",
           "Historical orders, refunds, disputes, and settlements stay permanently bound to their original merchant instance; switching the primary channel for new orders never re-routes existing funds, and secrets are stored encrypted server-side only.",

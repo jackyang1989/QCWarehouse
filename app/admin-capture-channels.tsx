@@ -70,7 +70,7 @@ export function AdminCaptureChannelsPanel() {
 
   return (
     <Panel
-      title={copy("无线摄影三通道控制与原生组件治理（TASK-189 · §115.1–§115.5）", "Wireless Capture 3-Channel Control & Native App Releases (TASK-189 · §115.1–§115.5)")}
+      title={copy("无线摄影三通道控制与原生组件治理", "Wireless Capture 3-Channel Control & Native App Releases")}
       subtitle={copy(
         "控制通道、WebRTC 实时预览与短效 TURN 中继、OPFS/IndexedDB 原件直传队列（未验证不删除），以及必要轻量原生签名发布回滚。",
         "Manages control channel, WebRTC preview with short-TTL TURN relay, OPFS/IndexedDB direct-upload queue (never purges unverified originals), and signed lightweight native releases.",

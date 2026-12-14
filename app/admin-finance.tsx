@@ -59,8 +59,8 @@ function FinanceSubNav({ active }: { active: "payments" | "refunds" | "finance" 
       <Link className={`button sm${active === "payments" ? " primary" : ""}`} href="/admin/payments">{l("支付流水与对账", "Payments & reconciliation")}</Link>
       <Link className={`button sm${active === "refunds" ? " primary" : ""}`} href="/admin/refunds">{l("退款审批工作台", "Refund approvals")}</Link>
       <Link className={`button sm${active === "finance" ? " primary" : ""}`} href="/admin/finance">{l("财务收入与毛利分析", "Revenue & margins")}</Link>
-      <Link className="button sm" href="/admin/reconciliation">{l("六维守恒对账中心 (PAGE-M39) →", "Six-way reconciliation (PAGE-M39) →")}</Link>
-      <Link className="button sm" href="/admin/pricing">{l("统一定价、成本与毛利沙盘 (PAGE-M22) →", "Pricing, costs & margins (PAGE-M22) →")}</Link>
+      <Link className="button sm" href="/admin/reconciliation">{l("六维守恒对账中心 →", "Six-way reconciliation →")}</Link>
+      <Link className="button sm" href="/admin/pricing">{l("统一定价、成本与毛利沙盘 →", "Pricing, costs & margins →")}</Link>
     </div>
   );
 }

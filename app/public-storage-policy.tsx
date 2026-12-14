@@ -57,7 +57,7 @@ function PublicStoragePolicyContent() {
   return (
     <main id="main-content" className="shell public-shell">
       <div className="page-head">
-        <p className="eyebrow">{isZh ? "公开仓储政策 · PAGE-W12" : "PUBLIC STORAGE POLICY · PAGE-W12"}</p>
+        <p className="eyebrow">{isZh ? "公开仓储政策" : "PUBLIC STORAGE POLICY"}</p>
         <h1>{isZh ? "普通仓储 15 天免费期与超期费率说明" : "15-Day Free Custody & Overdue Storage Policy"}</h1>
         <p className="muted">
           {isZh

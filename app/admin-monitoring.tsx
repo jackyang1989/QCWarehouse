@@ -162,7 +162,7 @@ export function AdminMonitoringDesk() {
                           setErr(undefined);
                           try {
                             await request(`/staff/admin/monitoring/alerts/${a.id}/ack`, "POST", {
-                              note: "Acknowledged from PAGE-M29 monitoring console",
+                              note: "Acknowledged from System Health & Alert Console",
                             });
                             setNotice(say("告警已确认，故障未恢复前仍保持开启。","Alert acknowledged. It remains open until the fault clears."));
                             overview.reload();

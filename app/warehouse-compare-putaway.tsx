@@ -58,7 +58,7 @@ export function WarehouseCompareDesk({ taskId, actor }: { taskId?: string; actor
   return (
     <section style={{ display: "grid", gap: 14 }}>
       <Panel
-        title={copy("PAGE-H18 · 样品横向比较与确认样基准专席", "PAGE-H18 · Sample Comparison & Golden Benchmark Desk")}
+        title={copy("样品横向比较与确认样基准专席", "Sample Comparison & Golden Benchmark Desk")}
         subtitle={copy(
           "核验比较组成员身份齐套性、同条件可比性、并排测量差异、同框对比证据，以及确认样候选申报、独立QA批准、入柜封存与付费激活后受控调用/复封。",
           "Verify comparison set completeness, equal-condition comparability, side-by-side diffs, multi-sample frame photos, and golden benchmark proposal, QA approval, vault sealing, and callout resealing.",
@@ -66,10 +66,10 @@ export function WarehouseCompareDesk({ taskId, actor }: { taskId?: string; actor
         badge={
           <div className="actions">
             <Link className="button sm" href="/wh/putaway">
-              {copy("上架移库与盘点 (H20)", "Putaway & Stocktakes (H20)")}
+              {copy("上架移库与盘点", "Putaway & Stocktakes")}
             </Link>
             <Link className="button sm" href="/admin/label-templates">
-              {copy("7类标签打印中心 (M25)", "7 Label Printing Hub (M25)")}
+              {copy("7类标签打印中心", "7 Label Printing Hub")}
             </Link>
           </div>
         }
@@ -80,11 +80,7 @@ export function WarehouseCompareDesk({ taskId, actor }: { taskId?: string; actor
           <span className="code">sealed</span>
           {copy("（候选封存态），", " (candidate sealed), ")}
           <strong>{copy("不代表合同已付费激活", "which does NOT activate paid contract")}</strong>
-          {copy("；正式付费激活由", "; contract activation is governed by ")}
-          <span className="code"> TASK-228</span>
-          {copy(" 负责生效，并由 ", " governs activation; ")}
-          <span className="code">TASK-216B / TASK-228B</span>
-          {copy(" 签收完整客户横向比较报告及付费基准后续匹配闭环。", " sign off on customer comparison reports and active benchmark matching.")}
+          {copy("；正式付费激活由付费合同履约开关生效，并据此完成完整客户横向比较报告与付费基准后续匹配闭环。", "; activation takes effect only after paid contract activation, enabling customer comparison reports and active benchmark matching.")}
         </div>
         {notice && <div className="notice" style={{ marginTop: 8 }}>{notice}</div>}
         {queue.error && <ErrorBlock error={queue.error} />}
@@ -353,7 +349,7 @@ export function WarehouseCompareDesk({ taskId, actor }: { taskId?: string; actor
 
       <Panel
         title={copy(`确认样基准候选、独立QA、入柜封存与调用追踪 (${goldenBenchmarks.length})`, `Golden Sample Candidates, Independent QA & Vault Callout (${goldenBenchmarks.length})`)}
-        subtitle={copy("遵守职责分离：申报人与QA审核人不得为同一员工；封存仅达 sealed，实付合同后方可在 TASK-228 激活为 active。", "SoD enforced: proposer cannot QA-approve; vault sealing reaches sealed only, requiring paid contract activation via TASK-228.")}
+        subtitle={copy("遵守职责分离：申报人与QA审核人不得为同一员工；封存仅达 sealed，须待对应合同实付激活后方可进入 active。", "SoD enforced: proposer cannot QA-approve; vault sealing reaches sealed only, requiring paid contract activation.")}
       >
         {goldenBenchmarks.length === 0 ? (
           <Empty>{copy("尚无确认样基准档案，可从已核身入库的实物提出候选基准。", "No golden sample benchmarks yet; propose candidates from identified items.")}</Empty>
@@ -422,7 +418,7 @@ export function WarehouseCompareDesk({ taskId, actor }: { taskId?: string; actor
                               seal_photo_media_id: sealPhotoMediaIds[bid],
                               seal_code: text(f, "seal_code") || undefined,
                             });
-                            setNotice(copy(`基准 ${gb.benchmark_code} 已入柜封存（state = sealed，待 TASK-228 合同实付激活）。`, `Benchmark ${gb.benchmark_code} sealed in vault (pending paid contract activation via TASK-228).`));
+                            setNotice(copy(`基准 ${gb.benchmark_code} 已入柜封存（待合同实付激活）。`, `Benchmark ${gb.benchmark_code} sealed in vault (pending paid contract activation).`));
                             queue.reload();
                           }}
                         >
@@ -485,12 +481,12 @@ export function WarehousePutawayDesk() {
   return (
     <section style={{ display: "grid", gap: 14 }}>
       <Panel
-        title={copy("PAGE-H20 · 扫码上架移库、库位容量/承重守恒与盘点专席", "PAGE-H20 · Scan Putaway, Bin Capacity/Weight Conservation & Stocktake Desk")}
-        subtitle={copy("严守 WH-03 库位件数/预留/重量守恒与盘点冻结防护；重复扫同一实物的相同目标库位幂等处理，不重复记账。", "Enforces WH-03 unit/reservation/weight conservation and stocktake freeze locks; idempotent on identical repeat scans.")}
+        title={copy("扫码上架移库、库位容量/承重守恒与盘点专席", "Scan Putaway, Bin Capacity/Weight Conservation & Stocktake Desk")}
+        subtitle={copy("严守库位件数/预留/重量守恒与盘点冻结防护；重复扫同一实物的相同目标库位幂等处理，不重复记账。", "Enforces unit/reservation/weight conservation and stocktake freeze locks; idempotent on identical repeat scans.")}
         badge={
           <div className="actions">
             <Link className="button sm" href="/wh/compare">
-              {copy("比较与基准专席 (H18)", "Compare & Benchmark (H18)")}
+              {copy("比较与基准专席", "Compare & Benchmark")}
             </Link>
             <Link className="button sm" href="/wh/stocktakes">
               {copy("库存盘点作业", "Stocktake Tasks")}
@@ -503,7 +499,7 @@ export function WarehousePutawayDesk() {
 
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 12, marginTop: 8 }}>
           <Form
-            label={copy("执行扫码上架 / 移库 (WH-03 / UX-W08)", "Scan Putaway / Bin Move (WH-03 / UX-W08)")}
+            label={copy("执行扫码上架 / 移库", "Scan Putaway / Bin Move")}
             run={async (f) => {
               const weightRaw = text(f, "weight_g");
               const res = await request("/staff/storage/putaway", "POST", {

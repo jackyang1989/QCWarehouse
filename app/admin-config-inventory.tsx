@@ -330,7 +330,7 @@ export function GlobalConfigInventoryDesk({ onSaved }: { onSaved?: () => void })
       {comm.error && <ErrorBlock error={comm.error} />}
       {comm.data && (
         <Panel
-          title={copy("商业批准与正式配置准备（TASK-197B · BUSINESS_APPROVED 治理门禁）", "Commercial Approval & Official Config Gate (TASK-197B · BUSINESS_APPROVED)")}
+          title={copy("商业批准与正式配置准备（正式发售审批门禁）", "Commercial Approval & Official Config Gate")}
           subtitle={copy(
             `当前状态：${comm.data.effective_commercial_status} · 生产发布状态：${comm.data.production_release_state}（归口 ${comm.data.production_approval_owner}）`,
             `Effective status: ${comm.data.effective_commercial_status} · Production gate: ${comm.data.production_release_state} (owner ${comm.data.production_approval_owner})`,
@@ -363,7 +363,7 @@ export function GlobalConfigInventoryDesk({ onSaved }: { onSaved?: () => void })
             <div className="metric">
               <span>{copy("生产启用闸门", "Production Release Gate")}</span>
               <strong><Tag tone="gray">{comm.data.production_release_state}</Tag></strong>
-              <small>{copy("197B 仅记录可正式配置，生产启用归 TASK-243", "197B covers official readiness only; go-live belongs to TASK-243")}</small>
+              <small>{copy("仅记录可正式配置就绪，正式对外开放仍须上线签收", "Covers official readiness only; public go-live requires launch sign-off")}</small>
             </div>
           </div>
           {Array.isArray(comm.data.missing_prerequisites) && comm.data.missing_prerequisites.length > 0 && (
@@ -399,7 +399,7 @@ export function GlobalConfigInventoryDesk({ onSaved }: { onSaved?: () => void })
           >
             <div className="grid two">
               <Field name="package_code" label={copy("候选审批包编号", "Candidate package code")} required />
-              <Select name="shift_trial_evidence_ref" label={copy("已复核 TASK-240 班次（批准前绑定）", "Verified TASK-240 Shift (bind before approval)")} required={false}
+              <Select name="shift_trial_evidence_ref" label={copy("已复核实仓班次（批准前绑定）", "Verified Warehouse Shift (bind before approval)")} required={false}
                 choices={(comm.data.verified_shift_choices ?? []).map((shift: Row) => ({
                   id: shift.id, label: `${stamp(shift.reviewed_at)} · ${String(shift.candidate_git_sha).slice(0, 8)} · ${shift.id}`,
                 }))} />
@@ -468,7 +468,7 @@ export function GlobalConfigInventoryDesk({ onSaved }: { onSaved?: () => void })
                   ]}
                 />
                 <div>
-                  <div>{copy("TASK-240 班次证据：", "TASK-240 shift evidence: ")}{selectedCommPkg.task240_shift_verification_id ?? copy("未绑定", "Unbound")}</div>
+                  <div>{copy("实仓班次证据：", "Shift trial evidence: ")}{selectedCommPkg.task240_shift_verification_id ?? copy("未绑定", "Unbound")}</div>
                   <div>{copy("R06 快照：", "R06 snapshot: ")}{selectedCommPkg.r06_snapshot_id ?? copy("未绑定", "Unbound")}</div>
                 </div>
               </div>

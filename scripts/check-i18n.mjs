@@ -111,6 +111,7 @@ const GUARDED_BILINGUAL_PAGES = [
   { path: "app/warehouse-sampling.tsx", contract: "useLocale" },
   { path: "app/admin-inquiries.tsx", contract: "useLocale" },
   { path: "app/customer-size-chart-panel.tsx", contract: "useLocale" },
+  { path: "app/staff.tsx", contract: "useLocale" },
   { path: "app/page.tsx", contract: "serverLocale" },
 ];
 

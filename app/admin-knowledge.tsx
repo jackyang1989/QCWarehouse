@@ -114,7 +114,7 @@ export function AdminKnowledgeDesk({ actor }: { actor: Actor }) {
   return (
     <div className="desk-stack">
       <Panel
-        title={copy("商品目录与服装专业知识库中心（PAGE-M47）", "Catalog & Apparel Knowledge Hub (PAGE-M47)")}
+        title={copy("商品目录与服装专业知识库中心", "Catalog & Apparel Knowledge Hub")}
         subtitle={copy(
           "管理 L1–L5 复杂度、M01–M11 检验模块、54 类服装目录、标准检查项、24 部位、19 类缺陷、9 类返工、双语专业术语及 SOP。",
           "Manage L1–L5 complexity, M01–M11 inspection modules, 54 apparel types, check items, 24 garment parts, 19 defects, 9 reworks, bilingual terminology, and SOPs.",
@@ -122,10 +122,10 @@ export function AdminKnowledgeDesk({ actor }: { actor: Actor }) {
         badge={
           <div className="actions">
             <Link className="button sm" href="/admin/measurement-templates">
-              {copy("动态测量 SVG 编辑器 (PAGE-M23) →", "Measurement SVG Editor (PAGE-M23) →")}
+              {copy("动态测量 SVG 编辑器 →", "Measurement SVG Editor →")}
             </Link>
             <Link className="button sm" href="/admin/pricing">
-              {copy("统一定价与审批 (PAGE-M22) →", "Unified Pricing & Approval (PAGE-M22) →")}
+              {copy("统一定价与审批 →", "Unified Pricing & Approval →")}
             </Link>
             {canEdit && (
               <Action
@@ -264,7 +264,7 @@ export function AdminKnowledgeDesk({ actor }: { actor: Actor }) {
                   run={async () => {
                     const res = (await request(`/staff/admin/knowledge/entities/${activeKind}/batch-submit`, "POST", {
                       ids: submittableDraftIds.slice(0, 200),
-                      note: "Batch submit from PAGE-M47",
+                      note: "Batch submit from Catalog Knowledge Hub",
                     })) as Row;
                     setBanner(copy(`已批量提审 ${String(res.count)} 条草稿`, `Submitted ${String(res.count)} draft(s) for review`));
                     reloadAll();
@@ -331,7 +331,7 @@ export function AdminKnowledgeDesk({ actor }: { actor: Actor }) {
                     code: text(f, "code").toLowerCase(),
                     name_zh: text(f, "name_zh"),
                     name_en: text(f, "name_en"),
-                    note: "Cloned via PAGE-M47",
+                    note: "Cloned via Catalog Knowledge Hub",
                   });
                   setCloningItem(null);
                   setBanner(copy("已生成继承草稿并保留父子级关联", "Cloned draft created with parent lineage"));
@@ -369,7 +369,7 @@ export function AdminKnowledgeDesk({ actor }: { actor: Actor }) {
                       applicable_module_codes: text(f, "modules").split(",").map((s) => s.trim()).filter(Boolean),
                       quote_mode: text(f, "quote_mode"),
                       capability_status: text(f, "capability_status"),
-                      note: "Edited in PAGE-M47",
+                      note: "Edited in Catalog Knowledge Hub",
                     });
                   } else if (activeKind === "inspection_module") {
                     await request(`/staff/admin/knowledge/entities/inspection_module`, "POST", {
@@ -384,7 +384,7 @@ export function AdminKnowledgeDesk({ actor }: { actor: Actor }) {
                       suggested_price_cents: text(f, "price_cents") ? Number(text(f, "price_cents")) : null,
                       scope_boundary_zh: text(f, "scope_zh"),
                       scope_boundary_en: text(f, "scope_en"),
-                      note: "Edited in PAGE-M47",
+                      note: "Edited in Catalog Knowledge Hub",
                     });
                   } else if (activeKind === "terminology") {
                     await request(`/staff/admin/knowledge/entities/terminology`, "POST", {
@@ -395,7 +395,7 @@ export function AdminKnowledgeDesk({ actor }: { actor: Actor }) {
                       standard_name: text(f, "name_zh"),
                       definition: text(f, "desc_zh"),
                       forbidden_translations: text(f, "forbidden").split(",").map((s) => s.trim()).filter(Boolean),
-                      note: "Edited in PAGE-M47",
+                      note: "Edited in Catalog Knowledge Hub",
                     });
                   } else {
                     await request(`/staff/admin/knowledge/entities/${activeKind}`, "POST", {
@@ -434,7 +434,7 @@ export function AdminKnowledgeDesk({ actor }: { actor: Actor }) {
                                 }
                               : {}),
                           }),
-                      note: "Edited in PAGE-M47",
+                      note: "Edited in Catalog Knowledge Hub",
                     });
                   }
                   setEditingKind(null);
@@ -635,7 +635,7 @@ export function AdminKnowledgeDesk({ actor }: { actor: Actor }) {
                       run={async () => {
                         await request(`/staff/admin/knowledge/entities/${historyItem.kind}/${historyItem.id}/rollback`, "POST", {
                           target_version: Number(h.version),
-                          note: `Rollback to v${String(h.version)} via PAGE-M47`,
+                          note: `Rollback to v${String(h.version)} via Catalog Knowledge Hub`,
                         });
                         setBanner(copy(`已回滚至 v${String(h.version)} 作为新草稿，需重新独立复核发布`, `Rolled back to v${String(h.version)} as a new draft awaiting review`));
                         reloadAll();

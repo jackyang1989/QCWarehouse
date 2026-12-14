@@ -1607,7 +1607,7 @@ export function TaskView({id,actor}:{id:string;actor:Row}) {
       {copy("客户/运营已批准范围或费用授权，请待管理员/仓管在指令工作台执行 ","Scope/fee approved — await admin/warehouse supervisor to run ")}<span className="code">Instruction.apply</span>{copy(" 绑定任务版本后再执行。"," before execution.")}
     </div>}
 
-    {Array.isArray(data.applied_instructions)&&data.applied_instructions.length>0&&<Panel title={`${copy("已绑定生效追加指令","Applied Supplemental Instructions")} (${data.applied_instructions.length})`} subtitle={copy("已绑定本任务版本且含核对后译文与客户原文，质检员须阅读并确认已读（TASK-209B）。","Bound to this task revision with verified translation and customer original; inspectors must acknowledge reading.")}>
+    {Array.isArray(data.applied_instructions)&&data.applied_instructions.length>0&&<Panel title={`${copy("已绑定生效追加指令","Applied Supplemental Instructions")} (${data.applied_instructions.length})`} subtitle={copy("已绑定本任务版本且含核对后译文与客户原文，质检员须阅读并确认已读。","Bound to this task revision with verified translation and customer original; inspectors must acknowledge reading.")}>
       <div style={{display:"grid",gap:10}}>
         {data.applied_instructions.map((ai:Row)=><div className="card" key={String(ai.binding_id)} style={{padding:10}}>
           <div className="row" style={{justifyContent:"space-between",gap:8,flexWrap:"wrap"}}>
@@ -2475,30 +2475,30 @@ export function LogisticsConfiguration() {
     </Panel>}
   </>;
 }
-const LEGAL_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "gray" }> = {
-  published: { label: "生效发布中", tone: "green" },
-  draft: { label: "草稿待发布", tone: "yellow" },
-  archived: { label: "历史已归档", tone: "gray" },
+const LEGAL_STATE_ZH: Record<string, { label: string; labelEn: string; tone: "green" | "yellow" | "gray" }> = {
+  published: { label: "生效发布中", labelEn: "Published", tone: "green" },
+  draft: { label: "草稿待发布", labelEn: "Draft", tone: "yellow" },
+  archived: { label: "历史已归档", labelEn: "Archived", tone: "gray" },
 };
 
-const CATEGORY_STATUS_ZH: Record<string, { label: string; tone: "green" | "yellow" | "gray" }> = {
-  ACTIVE: { label: "正式可售 (Active)", tone: "green" },
-  PAUSED: { label: "已暂停售卖 (Paused)", tone: "yellow" },
-  DRAFT: { label: "规划筹备中 (Draft)", tone: "gray" },
+const CATEGORY_STATUS_ZH: Record<string, { label: string; labelEn: string; tone: "green" | "yellow" | "gray" }> = {
+  ACTIVE: { label: "正式可售 (Active)", labelEn: "Active", tone: "green" },
+  PAUSED: { label: "已暂停售卖 (Paused)", labelEn: "Paused", tone: "yellow" },
+  DRAFT: { label: "规划筹备中 (Draft)", labelEn: "Draft", tone: "gray" },
 };
 
-const TEMPLATE_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "gray" | "blue" }> = {
-  PUBLISHED: { label: "已审核发布", tone: "green" },
-  IN_REVIEW: { label: "待独立审核", tone: "yellow" },
-  DRAFT: { label: "草稿", tone: "gray" },
-  ARCHIVED: { label: "已归档", tone: "gray" },
+const TEMPLATE_STATE_ZH: Record<string, { label: string; labelEn: string; tone: "green" | "yellow" | "gray" | "blue" }> = {
+  PUBLISHED: { label: "已审核发布", labelEn: "Published", tone: "green" },
+  IN_REVIEW: { label: "待独立审核", labelEn: "In review", tone: "yellow" },
+  DRAFT: { label: "草稿", labelEn: "Draft", tone: "gray" },
+  ARCHIVED: { label: "已归档", labelEn: "Archived", tone: "gray" },
 };
 
-const LEGAL_KIND_ZH: Record<string, string> = {
-  terms: "客户服务条款 (Terms of Service)",
-  privacy: "隐私与数据保护政策 (Privacy Policy)",
-  restricted_items: "禁限寄与高风险品说明 (Restricted Items)",
-  report_notice: "质检报告使用与责任限制 (Report Notice)",
+const LEGAL_KIND_LABEL: Record<string, [string, string]> = {
+  terms: ["客户服务条款 (Terms of Service)", "Terms of Service"],
+  privacy: ["隐私与数据保护政策 (Privacy Policy)", "Privacy Policy"],
+  restricted_items: ["禁限寄与高风险品说明 (Restricted Items)", "Restricted & High-Risk Items"],
+  report_notice: ["质检报告使用与责任限制 (Report Notice)", "Inspection Report Notice & Liability"],
 };
 
 export function AdminDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:boolean}) {
@@ -2516,6 +2516,13 @@ export function AdminDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:b
 }
 
 function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:boolean}) {
+  const { locale } = useLocale();
+  const isZh = locale === "zh-CN";
+  const copy = (zh: string, en: string) => (isZh ? zh : en);
+  const legalKindLabel = (kind: string) => {
+    const pair = LEGAL_KIND_LABEL[kind];
+    return pair ? (isZh ? pair[0] : pair[1]) : kind;
+  };
   const templateId = path.match(/^\/admin\/templates\/([a-f0-9-]{36})$/i)?.[1]?.toLowerCase();
   const templateReview = useLoad(templateId?`/staff/admin/templates/${templateId}`:null);
   const isTemplateList=path==="/admin/templates"||path==="/admin/settings/templates";
@@ -2532,9 +2539,9 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
   const [translatingCategory,setTranslatingCategory]=useState<Row|null>(null);
   const [drawer,setDrawer]=useState<StaffObjectTarget|null>(null);
 
-  if(templateId&&templateReview.error)return <section className="panel"><ErrorBlock error={templateReview.error}/><Link href={templateHome}>返回模板工作台 · Back to templates</Link></section>;
+  if(templateId&&templateReview.error)return <section className="panel"><ErrorBlock error={templateReview.error}/><Link href={templateHome}>{copy("返回模板工作台", "Back to templates")}</Link></section>;
   if(!templateId&&error)return <ErrorBlock error={error}/>;
-  if(templateId ? !templateReview.data : !deskData)return <p role="status">正在加载 · Loading…</p>;
+  if(templateId ? !templateReview.data : !deskData)return <p role="status">{copy("正在加载管理工作台配置…", "Loading admin configuration desk…")}</p>;
   const data:Row=deskData??{};
   const rawPage=path.split("/")[2]??"overview";
   const page=rawPage==="categories"?"catalog":isTemplateList?"templates":rawPage;
@@ -2543,8 +2550,9 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
   const canAuthorTemplate=actor.roles.some((r:string)=>["template_admin","super_admin"].includes(r));
 
   const alertBanner = !templateId&&superAdmin&&data?.warehouseAddressAlert ? (
-    <StatusBanner tone="warning" title="待发布默认公共收件仓址">
-      客户注册已开始领码，请尽快核对并启用默认收件仓址。<Link className="button sm" href="/admin/config">前往仓库地址配置 →</Link>
+    <StatusBanner tone="warning" title={copy("待发布默认公共收件仓址", "Default public warehouse address pending publication")}>
+      {copy("客户注册已开始领码，请尽快核对并启用默认收件仓址。", "Customer sign-ups are issuing receiving codes; verify and publish the default receiving warehouse address.")}{" "}
+      <Link className="button sm" href="/admin/config">{copy("前往仓库地址配置 →", "Open warehouse address settings →")}</Link>
     </StatusBanner>
   ) : null;
 
@@ -2557,17 +2565,20 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
   if(page==="finance") return <>{alertBanner}<AdminFinanceAnalytics demo={demo} actor={actor}/></>;
 
   const heading:Record<string,[string,string]>={
-    catalog:["品类与检验模板","管理品类准入、服务类型与已批准模板；商业费率由版本化价目表管理。"],
-    templates:["品类检验能力与检查模板","所有检验能力与模板版本须经作者提交 + 独立审核人双人发布；已绑定历史订单保留原模板版本快照。"],
-    "shipping-rates":["国内运费阶梯费率与试算","严格分离「运费费率版本发布管理」与「独立多包裹运费试算器」，所有已确认发运报价沿用签发时费率版本。"],
-    config:["业务参数、收货公仓与工作日历","配置多版本公仓地址、报价有效期及 SLA 节假日/调休规则，禁止在前端写死业务参数。"],
-    legal:["合规条款、隐私政策与声明版本","支持先保存草稿并全宽审阅 Markdown 正文与 SHA-256 哈希，自动拦截/告警开发夹具文本，客户历史签约版本全量可追溯。"],
-    users:["员工账号角色与 RBAC 权限管控","按职责分离 (SoD) 配置岗位权限；客户 360 档案已独立迁往「客户档案」工作台。"],
-    settings:[superAdmin?"系统参数与模板准入":"检查能力与模板准入","集中维护当前业务参数、类目准入与品类检查模板版本。"],
+    catalog:[copy("品类与检验模板","Categories & Inspection Templates"),copy("管理品类准入、服务类型与已批准模板；商业费率由版本化价目表管理。","Manage category admissions, service types, and approved templates; commercial rates are governed by versioned pricing books.")],
+    templates:[copy("品类检验能力与检查模板","Capabilities & Inspection Templates"),copy("所有检验能力与模板版本须经作者提交 + 独立审核人双人发布；已绑定历史订单保留原模板版本快照。","Every capability and template revision requires separate author submission and independent reviewer publication; existing orders preserve their original snapshots.")],
+    "shipping-rates":[copy("国内运费阶梯费率与试算","Domestic Freight Tiers & Calculator"),copy("严格分离「运费费率版本发布管理」与「独立多包裹运费试算器」，所有已确认发运报价沿用签发时费率版本。","Keep freight version governance separate from the multi-parcel freight calculator; confirmed dispatch quotes lock their issued rate version.")],
+    config:[copy("业务参数、收货公仓与工作日历","Business Rules, Receiving Warehouses & Calendar"),copy("配置多版本公仓地址、报价有效期及 SLA 节假日/调休规则，禁止在前端写死业务参数。","Configure versioned public warehouse addresses, quote validity windows, and SLA calendar holidays without client hardcoding.")],
+    legal:[copy("合规条款、隐私政策与声明版本","Legal Terms, Privacy Policy & Disclosures"),copy("支持先保存草稿并全宽审阅 Markdown 正文与 SHA-256 哈希，自动拦截/告警开发夹具文本，客户历史签约版本全量可追溯。","Draft, full-width review Markdown & SHA-256 digests, block dev fixture text before go-live, and preserve signed consent snapshots.")],
+    users:[copy("员工账号角色与 RBAC 权限管控","Staff Roles & RBAC Governance"),copy("按职责分离 (SoD) 配置岗位权限；客户 360 档案已独立迁往「客户档案」工作台。","Configure SoD-enforced staff roles; customer 360 records live in the Customer Directory desk.")],
+    settings:[
+      superAdmin?copy("系统参数与模板准入","System Settings & Template Admission"):copy("检查能力与模板准入","Capabilities & Template Admission"),
+      copy("集中维护当前业务参数、类目准入与品类检查模板版本。","Manage active operational parameters, category admission, and inspection template revisions."),
+    ],
   };
-  const currentHeading=heading[page]??["平台配置","维护受控业务规则与版本记录。"];
+  const currentHeading=heading[page]??[copy("平台配置","Platform Settings"),copy("维护受控业务规则与版本记录。","Maintain controlled business rules and version history.")];
   const defaultAddr=(data.addresses??[]).find((a:Row)=>a.is_default&&a.active);
-  const looksLikeDemoAddr=Boolean(defaultAddr && /演示|test|demo/i.test(`${defaultAddr.address_zh??""} ${defaultAddr.address_en??""}`));
+  const looksLikeDemoAddr=Boolean(defaultAddr && /\u6f14\u793a|test|demo/i.test(`${defaultAddr.address_zh??""} ${defaultAddr.address_en??""}`));
   const activeDemoTerms=(data.termsVersions??[]).filter((t:Row)=>t.is_current_active && (t.is_demo_fixture || /Development fixture/i.test(t.content_md??"")));
   const sameKeyTemplates=previewTemplate?(templateId ? templateReview.data?.versions??[] : (data?.templates??[]).filter((t:Row)=>t.template_key===previewTemplate.template_key && t.id!==previewTemplate.id)):[];
   const supportsLinkedReview = Boolean(templateId);
@@ -2581,13 +2592,13 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
       </div>
       <div className="head-actions">
         {page==="users"&&<>
-          <Link className="button sm primary" href="/admin/invitations">员工入离职与邀请</Link>
-          <Link className="button sm" href="/admin/roles">自定义角色与授权</Link>
-          <Link className="button sm" href="/admin/customers">打开客户 360 档案目录 →</Link>
+          <Link className="button sm primary" href="/admin/invitations">{copy("员工入离职与邀请","Staff Onboarding & Invites")}</Link>
+          <Link className="button sm" href="/admin/roles">{copy("自定义角色与授权","Custom Roles & Permissions")}</Link>
+          <Link className="button sm" href="/admin/customers">{copy("打开客户 360 档案目录 →","Open Customer 360 Directory →")}</Link>
         </>}
-        {page==="templates"&&<Link className="button sm" href="/admin/inspections">前往质检任务与报告监督 →</Link>}
-        {page==="catalog"&&superAdmin&&<Link className="button sm" href="/admin/templates">管理品类检查模板 →</Link>}
-        <button type="button" className="button sm" onClick={reload}>刷新配置</button>
+        {page==="templates"&&<Link className="button sm" href="/admin/inspections">{copy("前往质检任务与报告监督 →","Open Inspection & Report Oversight →")}</Link>}
+        {page==="catalog"&&superAdmin&&<Link className="button sm" href="/admin/templates">{copy("管理品类检查模板 →","Manage Inspection Templates →")}</Link>}
+        <button type="button" className="button sm" onClick={reload}>{copy("刷新配置","Refresh")}</button>
       </div>
     </div>
     {alertBanner}
@@ -2597,19 +2608,26 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
         active={configTab}
         onChange={next=>setConfigTab(next as typeof configTab)}
         tabs={[
-          {id:"addresses",label:"收货公仓地址版本",count:(data.addresses??[]).length},
-          {id:"quote_policy",label:"报价有效期规则"},
-          {id:"calendar",label:"工作日历与 SLA 节假日"},
-          {id:"inventory",label:"28域配置总览与治理",count:28},
+          {id:"addresses",label:copy("收货公仓地址版本","Receiving Warehouse Addresses"),count:(data.addresses??[]).length},
+          {id:"quote_policy",label:copy("报价有效期规则","Quote Validity Policy")},
+          {id:"calendar",label:copy("工作日历与 SLA 节假日","Work Calendar & SLA Holidays")},
+          {id:"inventory",label:copy("28域配置总览与治理","28-Domain Config Inventory"),count:28},
         ]}
       />
       {configTab==="addresses"&&<>
-        {looksLikeDemoAddr&&<StatusBanner tone="warning" title="当前默认仓址带有演示/测试字样">
-          当前生效公仓：{defaultAddr.address_zh}。正式对外开放接单前，请新增并切换为真实运营仓址（历史在途单仍可正常扫入旧仓址）。
+        {looksLikeDemoAddr&&<StatusBanner tone="warning" title={copy("当前默认仓址带有演示/测试字样","Default warehouse address appears to be a test/demo fixture")}>
+          {copy(`当前生效公仓：${defaultAddr.address_zh}。正式对外开放接单前，请新增并切换为真实运营仓址（历史在途单仍可正常扫入旧仓址）。`,`Active default address: ${defaultAddr.address_en ?? defaultAddr.address_zh}. Replace with a production warehouse address before public go-live (in-transit parcels to legacy addresses still resolve).`)}
         </StatusBanner>}
-        <Panel title="仓库收货地址版本列表" subtitle="切换唯一默认公仓地址不会影响发往历史仓址的在途包裹正常入库。">
+        <Panel title={copy("仓库收货地址版本列表","Public Warehouse Address Versions")} subtitle={copy("切换唯一默认公仓地址不会影响发往历史仓址的在途包裹正常入库。","Switching the sole default address does not interrupt receiving for parcels sent to prior warehouse addresses.")}>
           <Table
-            headers={["中文收货地址","英文参考地址","收件人 / 电话","关联预报运单数","启用状态","版本操作"]}
+            headers={[
+              copy("中文收货地址","Address (ZH)"),
+              copy("英文参考地址","Address (EN)"),
+              copy("收件人 / 电话","Contact / Phone"),
+              copy("关联预报运单数","Advised Parcels"),
+              copy("启用状态","Status"),
+              copy("版本操作","Actions"),
+            ]}
             rows={(data.addresses??[]).map((a:Row)=>[
               <div key="zh" className="cell-stack">
                 <span>{a.address_zh}</span>
@@ -2620,24 +2638,24 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
                 <strong>{a.contact_name}</strong>
                 <small className="code nowrap">{a.contact_phone}</small>
               </div>,
-              <span key="cnt" className="nowrap">{a.advice_count??0} 单</span>,
-              <Tag key="st" tone={a.is_default?"green":a.active?"blue":"gray"}>{a.is_default?"唯一默认公仓":a.active?"候选启用":"已停用(历史保留)"}</Tag>,
+              <span key="cnt" className="nowrap">{copy(`${a.advice_count??0} 单`,`${a.advice_count??0} advised`)}</span>,
+              <Tag key="st" tone={a.is_default?"green":a.active?"blue":"gray"}>{a.is_default?copy("唯一默认公仓","Active Default"):a.active?copy("候选启用","Standby Active"):copy("已停用(历史保留)","Disabled (Archived)")}</Tag>,
               <div key="op" className="actions">
                 {!a.is_default&&<Action sm primary run={async()=>{
-                  if(!window.confirm(`确认将「${a.address_zh}」切换为唯一默认公共收货仓址？新注册与新建单客户将看到此地址，历史在途预报包裹仍保留原地址快照。`)) return;
+                  if(!window.confirm(copy(`确认将「${a.address_zh}」切换为唯一默认公共收货仓址？新注册与新建单客户将看到此地址，历史在途预报包裹仍保留原地址快照。`,`Set "${a.address_en ?? a.address_zh}" as the sole default public receiving address? Historical orders retain their original snapshot.`))) return;
                   await request("/staff/admin/warehouse-addresses/"+a.id,"POST",{is_default:true});
                   reload();
-                }}>设为唯一默认</Action>}
+                }}>{copy("设为唯一默认","Set as Default")}</Action>}
                 {!a.is_default&&<Action sm run={async()=>{
                   await request("/staff/admin/warehouse-addresses/"+a.id,"POST",{active:!a.active});
                   reload();
-                }}>{a.active?"停用":"恢复启用"}</Action>}
+                }}>{a.active?copy("停用","Disable"):copy("恢复启用","Enable")}</Action>}
               </div>,
             ])}
-            empty="暂无仓库收货地址版本。"
+            empty={copy("暂无仓库收货地址版本。","No warehouse address versions yet.")}
           />
           <hr className="divider"/>
-          <Form label="新增公共收件仓址版本" run={async f=>{
+          <Form label={copy("新增公共收件仓址版本","Add Public Receiving Warehouse Address")} run={async f=>{
             const regionId=text(f,"region_id").trim();
             await request("/staff/admin/warehouse-addresses","POST",{
               address_zh:text(f,"address_zh"),
@@ -2649,10 +2667,15 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
             });
             reload();
           }}>
-            <Field name="address_zh" label="中文地址（含专属码占位提示）"/><Field name="address_en" label="英文参考地址"/>
-            <Field name="contact_name" label="仓库收件人"/><Field name="contact_phone" label="仓库电话"/>
+            <Field name="address_zh" label={copy("中文地址（含专属码占位提示）","Address (ZH, with customer code placeholder)")}/>
+            <Field name="address_en" label={copy("英文参考地址","Address (EN)")}/>
+            <Field name="contact_name" label={copy("仓库收件人","Warehouse Contact")}/>
+            <Field name="contact_phone" label={copy("仓库电话","Warehouse Phone")}/>
             <RegionPicker/>
-            <Select name="is_default" label="生效策略" choices={[{id:"true",label:"立即设为唯一默认公仓"},{id:"false",label:"先作为候选地址保存"}]}/>
+            <Select name="is_default" label={copy("生效策略","Activation Policy")} choices={[
+              {id:"true",label:copy("立即设为唯一默认公仓","Set immediately as sole default")},
+              {id:"false",label:copy("先作为候选地址保存","Save as standby address")},
+            ]}/>
           </Form>
         </Panel>
       </>}
@@ -2663,33 +2686,36 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
 
     {page==="legal"&&superAdmin&&<>
       {activeDemoTerms.length>0&&(
-        <StatusBanner tone="warning" title={`合规阻断提醒：检测到 ${activeDemoTerms.length} 类当前生效协议仍为开发夹具文本 (demo fixture)`}>
-          当前生效的 <strong>{activeDemoTerms.map((t:Row)=>`${t.kind} (${t.version})`).join("、")}</strong> 包含 <code>Development fixture. Use test parcels and simulated payments only.</code> 占位文案。正式对外开放生产接单前，必须在下方起草并发布经法务审核的正式英文协议版本！
+        <StatusBanner tone="warning" title={copy(`合规阻断提醒：检测到 ${activeDemoTerms.length} 类当前生效协议仍为开发夹具文本 (demo fixture)`,`Compliance warning: ${activeDemoTerms.length} active legal document(s) still use demo fixture text`)}>
+          {copy(
+            `当前生效的 ${activeDemoTerms.map((t:Row)=>`${t.kind} (${t.version})`).join("、")} 包含 Development fixture. Use test parcels and simulated payments only. 占位文案。正式对外开放生产接单前，必须在下方起草并发布经法务审核的正式英文协议版本！`,
+            `Active ${activeDemoTerms.map((t:Row)=>`${t.kind} (${t.version})`).join(", ")} contain "Development fixture. Use test parcels and simulated payments only." placeholder text. Draft and publish reviewed production legal versions below before opening live orders.`,
+          )}
         </StatusBanner>
       )}
 
       {previewLegal&&(
         <Panel
           id="legal-preview-workbench"
-          title={`条款全文审阅与发布工作区 · ${LEGAL_KIND_ZH[previewLegal.kind]??previewLegal.kind} (${previewLegal.version})`}
-          subtitle={`SHA-256 内容哈希：${previewLegal.content_hash??"—"} · 已关联客户同意记录：${previewLegal.consent_count??0} 份`}
-          badge={<button type="button" className="button sm" onClick={()=>setPreviewLegal(null)}>收起全文审阅 ✕</button>}
+          title={copy(`条款全文审阅与发布工作区 · ${legalKindLabel(previewLegal.kind)} (${previewLegal.version})`,`Legal Full-Text Review & Publish · ${legalKindLabel(previewLegal.kind)} (${previewLegal.version})`)}
+          subtitle={copy(`SHA-256 内容哈希：${previewLegal.content_hash??"—"} · 已关联客户同意记录：${previewLegal.consent_count??0} 份`,`SHA-256 Digest: ${previewLegal.content_hash??"—"} · Linked customer consents: ${previewLegal.consent_count??0}`)}
+          badge={<button type="button" className="button sm" onClick={()=>setPreviewLegal(null)}>{copy("收起全文审阅 ✕","Close review ✕")}</button>}
         >
           <div className="actions" style={{marginBottom:12}}>
             <BizTag dict={LEGAL_STATE_ZH} value={previewLegal.state}/>
-            {previewLegal.is_current_active&&<Tag tone="blue">当前对外生效版本</Tag>}
+            {previewLegal.is_current_active&&<Tag tone="blue">{copy("当前对外生效版本","Currently Active")}</Tag>}
             {(previewLegal.is_demo_fixture||/Development fixture/i.test(previewLegal.content_md??""))&&(
-              <Tag tone="red">警告：包含开发夹具占位文本（禁用于正式生产）</Tag>
+              <Tag tone="red">{copy("警告：包含开发夹具占位文本（禁用于正式生产）","Warning: Demo fixture placeholder (blocked in production)")}</Tag>
             )}
             <CopyId value={previewLegal.content_hash??"—"} short={false}/>
             {previewLegal.state==="draft"&&<Action sm primary run={async()=>{
               await request("/staff/admin/terms/"+previewLegal.id+"/publish","POST",{});
               setPreviewLegal(null);
               reload();
-            }}>确认正文无误并正式发布生效</Action>}
+            }}>{copy("确认正文无误并正式发布生效","Confirm & Publish")}</Action>}
           </div>
           <pre className="card-soft" style={{whiteSpace:"pre-wrap",fontFamily:"var(--font-mono)",fontSize:13,lineHeight:1.65,maxHeight:"56vh",overflow:"auto",padding:16}}>
-            {previewLegal.content_md??"（该记录仅返回元数据，未附带 Markdown 正文）"}
+            {previewLegal.content_md??copy("（该记录仅返回元数据，未附带 Markdown 正文）","(Metadata-only record; Markdown body omitted)")}
           </pre>
           {String(previewLegal.content_md??"").trim().length>0&&(
             <div style={{marginTop:14}}>
@@ -2697,14 +2723,14 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
                 key={String(previewLegal.id)}
                 entityType="terms_version"
                 entityId={String(previewLegal.id)}
-                entityLabel={`${LEGAL_KIND_ZH[previewLegal.kind]??previewLegal.kind} (${previewLegal.version})`}
+                entityLabel={`${legalKindLabel(previewLegal.kind)} (${previewLegal.version})`}
                 purposeCode="CMS_TEMPLATE_TRANSLATION_DRAFT"
                 sourceLocale="en-US"
                 targetLocale="zh-CN"
                 actor={actor}
                 fields={[{
                   field_key:"content_md",
-                  label:"条款正文 (Markdown)",
+                  label:copy("条款正文 (Markdown)","Terms Body (Markdown)"),
                   source_text:String(previewLegal.content_md),
                 }]}
               />
@@ -2713,44 +2739,52 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
         </Panel>
       )}
 
-      <Panel title="合规文档与条款发布版本列表" subtitle="点击「展开全文审阅」在上方全宽区域核对完整 Markdown 条款与内容 SHA-256 摘要；自动标记开发夹具文本。">
+      <Panel title={copy("合规文档与条款发布版本列表","Compliance & Legal Document Versions")} subtitle={copy("点击「展开全文审阅」在上方全宽区域核对完整 Markdown 条款与内容 SHA-256 摘要；自动标记开发夹具文本。","Click Review Full Text above to inspect the full Markdown document and SHA-256 digest; demo fixture text is automatically flagged.")}>
         <Table
-          headers={["文档类型","版本号","发布与合规状态","生效时间","客户签约同意数","SHA-256 内容摘要","审阅与发布"]}
+          headers={[
+            copy("文档类型","Document Type"),
+            copy("版本号","Version"),
+            copy("发布与合规状态","Status"),
+            copy("生效时间","Effective At"),
+            copy("客户签约同意数","Consents"),
+            copy("SHA-256 内容摘要","SHA-256 Digest"),
+            copy("审阅与发布","Actions"),
+          ]}
           rows={(data.termsVersions??[]).map((t:Row)=>{
             const isFixture = Boolean(t.is_demo_fixture || /Development fixture/i.test(t.content_md ?? ""));
             const isSelected = previewLegal?.id === t.id;
             return [
               <div key="k" className="cell-stack">
-                <strong>{LEGAL_KIND_ZH[t.kind]??t.kind}</strong>
+                <strong>{legalKindLabel(t.kind)}</strong>
                 <small className="code">{t.kind}</small>
               </div>,
               <strong key="v" className="code">{t.version}</strong>,
               <div key="st" className="cell-stack">
                 <div className="actions">
                   <BizTag dict={LEGAL_STATE_ZH} value={t.state}/>
-                  {t.is_current_active&&<Tag tone="blue">当前生效</Tag>}
+                  {t.is_current_active&&<Tag tone="blue">{copy("当前生效","Active")}</Tag>}
                 </div>
-                {isFixture&&<Tag tone="red">开发夹具文本 (Demo Fixture)</Tag>}
+                {isFixture&&<Tag tone="red">{copy("开发夹具文本 (Demo Fixture)","Demo Fixture Text")}</Tag>}
               </div>,
-              t.effective_at?stamp(t.effective_at):"草稿待发布",
-              <span key="cc" className="nowrap"><strong>{t.consent_count??0}</strong> 户/次</span>,
+              t.effective_at?stamp(t.effective_at,true,locale):copy("草稿待发布","Draft"),
+              <span key="cc" className="nowrap"><strong>{t.consent_count??0}</strong> {copy("户/次","consents")}</span>,
               <CopyId key="h" value={t.content_hash??"—"}/>,
               <div key="op" className="actions">
                 <button type="button" className={`button sm${isSelected?"":" primary"}`} onClick={()=>setPreviewLegal(isSelected?null:t)}>
-                  {isSelected?"收起审阅":"展开全文审阅"}
+                  {isSelected?copy("收起审阅","Hide Review"):copy("展开全文审阅","Review Full Text")}
                 </button>
                 {t.state==="draft"&&<Action sm primary run={async()=>{
                   await request("/staff/admin/terms/"+t.id+"/publish","POST",{});
                   reload();
-                }}>正式发布生效</Action>}
+                }}>{copy("正式发布生效","Publish")}</Action>}
               </div>,
             ];
           })}
-          empty="暂无合规条款版本。"
+          empty={copy("暂无合规条款版本。","No legal document versions yet.")}
         />
       </Panel>
-      <Panel title="起草或发布新条款版本" subtitle="建议先保存草稿并全文审阅无误后再切换发布。">
-        <Form label="提交条款版本" run={async f=>{
+      <Panel title={copy("起草或发布新条款版本","Draft or Publish New Legal Version")} subtitle={copy("建议先保存草稿并全文审阅无误后再切换发布。","Save as draft first to review full text and SHA-256 digest before publishing.")}>
+        <Form label={copy("提交条款版本","Submit Legal Version")} run={async f=>{
           await request("/staff/admin/terms","POST",{
             kind:text(f,"kind"),
             version:text(f,"version"),
@@ -2760,19 +2794,19 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
           reload();
         }}>
           <div className="fields three">
-            <Select name="kind" label="条款类型" choices={[
-              {id:"terms",label:"服务条款 (terms)"},
-              {id:"privacy",label:"隐私政策 (privacy)"},
-              {id:"restricted_items",label:"禁限寄说明 (restricted_items)"},
-              {id:"report_notice",label:"报告使用声明 (report_notice)"},
+            <Select name="kind" label={copy("条款类型","Document Kind")} choices={[
+              {id:"terms",label:copy("服务条款 (terms)","Terms of Service (terms)")},
+              {id:"privacy",label:copy("隐私政策 (privacy)","Privacy Policy (privacy)")},
+              {id:"restricted_items",label:copy("禁限寄说明 (restricted_items)","Restricted Items (restricted_items)")},
+              {id:"report_notice",label:copy("报告使用声明 (report_notice)","Report Notice (report_notice)")},
             ]}/>
-            <Field name="version" label="版本号 (如 2026.2)"/>
-            <Select name="publish_now" label="发布方式" choices={[
-              {id:"false",label:"先保存草稿预览"},
-              {id:"true",label:"立即发布生效"},
+            <Field name="version" label={copy("版本号 (如 2026.2)","Version (e.g. 2026.2)")}/>
+            <Select name="publish_now" label={copy("发布方式","Publish Mode")} choices={[
+              {id:"false",label:copy("先保存草稿预览","Save draft first")},
+              {id:"true",label:copy("立即发布生效","Publish immediately")},
             ]}/>
           </div>
-          <label>Markdown 正文<textarea name="content_md" rows={8} required minLength={10}/></label>
+          <label>{copy("Markdown 正文","Markdown Body")}<textarea name="content_md" rows={8} required minLength={10}/></label>
         </Form>
       </Panel>
     </>}
@@ -2790,21 +2824,21 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
           active={catalogTab}
           onChange={next=>setCatalogTab(next as typeof catalogTab)}
           tabs={[
-            {id:"categories",label:"类目运营准入",count:(data.categories??[]).length},
-            ...(superAdmin?[{id:"offers",label:"服务模板与历史费率",count:(data.offers??[]).length}]:[]),
+            {id:"categories",label:copy("类目运营准入","Category Admissions"),count:(data.categories??[]).length},
+            ...(superAdmin?[{id:"offers",label:copy("服务模板与历史费率","Service Offers & Legacy Rates"),count:(data.offers??[]).length}]:[]),
           ]}
         />
-        <Link className="button sm" href="/admin/knowledge">服装知识库与模块目录 (PAGE-M47) →</Link>
+        <Link className="button sm" href="/admin/knowledge">{copy("服装知识库与模块目录 →","Catalog & Apparel Knowledge Hub →")}</Link>
       </div>
       {catalogTab==="categories"&&<>
         {admittingCategory&&superAdmin&&(
           <Panel
             id="category-admission-workbench"
-            title={`品类准入审核与激活工作台 · ${admittingCategory.labels["zh-CN"]} (${admittingCategory.slug})`}
-            subtitle="激活类目上线前，须登记已通过验证的仓库作业 SOP 编号、影子模板试运行证据，并确认质检台设备与人员培训到位。"
-            badge={<button type="button" className="button sm" onClick={()=>setAdmittingCategory(null)}>取消审核 ✕</button>}
+            title={copy(`品类准入审核与激活工作台 · ${admittingCategory.labels["zh-CN"]} (${admittingCategory.slug})`,`Category Admission Review · ${admittingCategory.labels.en ?? admittingCategory.labels["zh-CN"]} (${admittingCategory.slug})`)}
+            subtitle={copy("激活类目上线前，须登记已通过验证的仓库作业 SOP 编号、影子模板试运行证据，并确认质检台设备与人员培训到位。","Before activating a category, register the verified warehouse SOP reference, shadow-template pilot evidence, equipment verification, and staff training.")}
+            badge={<button type="button" className="button sm" onClick={()=>setAdmittingCategory(null)}>{copy("取消审核 ✕","Cancel ✕")}</button>}
           >
-            <Form label={`核准激活「${admittingCategory.labels["zh-CN"]}」为正式可售品类`} run={async f=>{
+            <Form label={copy(`核准激活「${admittingCategory.labels["zh-CN"]}」为正式可售品类`,`Approve & Activate "${admittingCategory.labels.en ?? admittingCategory.labels["zh-CN"]}"`)} run={async f=>{
               await request("/staff/admin/categories/"+admittingCategory.id+"/status","POST",{
                 status:"ACTIVE",
                 admission_snapshot:{
@@ -2818,16 +2852,24 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
               reload();
             }}>
               <div className="fields">
-                <Field name="sop_ref" label="仓库标准作业 SOP 编号（必填，如 SOP-BAGS-2026-V1）" value={admittingCategory.admission_snapshot?.sop_ref??`SOP-${String(admittingCategory.slug).toUpperCase()}-2026-V1`}/>
-                <Field name="pilot_evidence" label="影子模板与实样试运行验证记录（必填）" value={admittingCategory.admission_snapshot?.pilot_evidence??"已完成影子模板全流程检验、拍照机位与报告渲染验证"}/>
+                <Field name="sop_ref" label={copy("仓库标准作业 SOP 编号（必填，如 SOP-BAGS-2026-V1）","Warehouse SOP Reference (required, e.g. SOP-BAGS-2026-V1)")} value={admittingCategory.admission_snapshot?.sop_ref??`SOP-${String(admittingCategory.slug).toUpperCase()}-2026-V1`}/>
+                <Field name="pilot_evidence" label={copy("影子模板与实样试运行验证记录（必填）","Shadow Template Pilot & Sample Trial Record (required)")} value={admittingCategory.admission_snapshot?.pilot_evidence??copy("已完成影子模板全流程检验、拍照机位与报告渲染验证","Completed shadow template end-to-end inspection, capture stations, and report render trial")}/>
               </div>
             </Form>
           </Panel>
         )}
 
-        <Panel title="品类准入管控" subtitle="仅已完成 SOP 与质检设备验证的品类可设为正式可售（服装 Apparel 为首发运营品类）；暂停类目不会影响已建在途订单。">
+        <Panel title={copy("品类准入管控","Category Admission Control")} subtitle={copy("仅已完成 SOP 与质检设备验证的品类可设为正式可售（服装 Apparel 为首发运营品类）；暂停类目不会影响已建在途订单。","Only categories with verified SOPs and inspection equipment can go live (Apparel is the launch category); pausing does not impact active orders.")}>
           <Table
-            headers={["类目编码","中文名称","英文名称","准入状态","SOP 与试运行准入材料","关联已发布模板数","准入操作"]}
+            headers={[
+              copy("类目编码","Slug"),
+              copy("中文名称","Name (ZH)"),
+              copy("英文名称","Name (EN)"),
+              copy("准入状态","Status"),
+              copy("SOP 与试运行准入材料","SOP & Pilot Evidence"),
+              copy("关联已发布模板数","Published Templates"),
+              copy("准入操作","Actions"),
+            ]}
             rows={(data.categories??[]).map((c:Row)=>{
               const publishedTplCount = (data.templates??[]).filter((t:Row)=>t.category_id===c.id && t.state==="PUBLISHED").length;
               return [
@@ -2837,64 +2879,73 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
                 <BizTag key="st" dict={CATEGORY_STATUS_ZH} value={c.status}/>,
                 c.admission_snapshot
                   ? <div key="adm" className="cell-stack">
-                      <span>SOP: <code className="code">{c.admission_snapshot.sop_ref??(c.admission_snapshot.demo?"演示夹具":"已登记")}</code></span>
+                      <span>SOP: <code className="code">{c.admission_snapshot.sop_ref??(c.admission_snapshot.demo?copy("演示夹具","Demo fixture"):copy("已登记","Recorded"))}</code></span>
                       {c.admission_snapshot.pilot_evidence&&<small className="muted">{c.admission_snapshot.pilot_evidence}</small>}
                     </div>
-                  : <span key="adm" className="muted">尚未登记准入材料</span>,
-                <span key="tc" className="nowrap">{publishedTplCount} 个已发布模板</span>,
+                  : <span key="adm" className="muted">{copy("尚未登记准入材料","No admission evidence yet")}</span>,
+                <span key="tc" className="nowrap">{copy(`${publishedTplCount} 个已发布模板`,`${publishedTplCount} published`)}</span>,
                 <div key="ops" className="row flexwrap" style={{gap:6}}>
                   <button type="button" className="button sm" onClick={()=>setTranslatingCategory(translatingCategory?.id===c.id?null:c)}>
-                    {translatingCategory?.id===c.id?"收起双语":"双语译文"}
+                    {translatingCategory?.id===c.id?copy("收起双语","Hide Translations"):copy("双语译文","Translations")}
                   </button>
                   {superAdmin&&c.status!=="ACTIVE"?(
                     <button key="act" type="button" className="button sm primary nowrap" onClick={()=>setAdmittingCategory(c)}>
-                      填写准入并激活 →
+                      {copy("填写准入并激活 →","Admit & Activate →")}
                     </button>
                   ):superAdmin&&c.status==="ACTIVE"?(
                     <Action key="pa" sm run={async()=>{
-                      if(!window.confirm(`确认暂停「${c.labels["zh-CN"]}」对外新建订单？已创建的在途订单仍正常履约。`)) return;
+                      if(!window.confirm(copy(`确认暂停「${c.labels["zh-CN"]}」对外新建订单？已创建的在途订单仍正常履约。`,`Pause new orders for "${c.labels.en ?? c.labels["zh-CN"]}"? In-flight orders continue normally.`))) return;
                       await request("/staff/admin/categories/"+c.id+"/status","POST",{status:"PAUSED"});reload();
-                    }}>暂停可售</Action>
+                    }}>{copy("暂停可售","Pause Category")}</Action>
                   ):null}
                 </div>,
               ];
             })}
-            empty="暂无类目记录。"
+            empty={copy("暂无类目记录。","No categories found.")}
           />
         </Panel>
         {canAuthorTemplate&&<CategoryLocalizationDesk key={translatingCategory?.id??"catalog"}
           actor={actor} initialSlug={translatingCategory?.slug} onPublished={reload}/>}
       </>}
 
-      {catalogTab==="offers"&&superAdmin&&<Panel title="服务模板与历史费率" subtitle="此处仅管理履约模板关联。旧费率为历史参考，不用于新单报价。">
-        <Link href="/admin/pricing" className="button primary sm">管理版本化价目表</Link>
+      {catalogTab==="offers"&&superAdmin&&<Panel title={copy("服务模板与历史费率","Service Offers & Historical Reference Rates")} subtitle={copy("此处仅管理履约模板关联。旧费率为历史参考，不用于新单报价。","Manage fulfillment offer bindings only; historical rates are retained for reference and do not quote new orders.")}>
+        <Link href="/admin/pricing" className="button primary sm">{copy("管理版本化价目表","Manage Versioned Pricing Books")}</Link>
         <Table
-          headers={["模板编码","模板名称","历史价格版本","原费率","原数量区间与交期","原生效时间","模板状态","操作"]}
+          headers={[
+            copy("模板编码","SKU Code"),
+            copy("模板名称","Offer Name"),
+            copy("历史价格版本","Legacy Price Ver."),
+            copy("原费率","Legacy Rate"),
+            copy("原数量区间与交期","Legacy Tier & Lead"),
+            copy("原生效时间","Effective From"),
+            copy("模板状态","Status"),
+            copy("操作","Action"),
+          ]}
           rows={(data.offers??[]).map((o:Row)=>[
             <strong key="s" className="code">{o.sku_code}</strong>,
             <div key="t" className="cell-stack">
-              <strong>{o.title?.["zh-CN"]??o.sku_code}</strong>
-              <small className="muted">{o.title?.en??""}</small>
+              <strong>{isZh ? (o.title?.["zh-CN"]??o.sku_code) : (o.title?.en??o.title?.["zh-CN"]??o.sku_code)}</strong>
+              <small className="muted">{isZh ? (o.title?.en??"") : (o.title?.["zh-CN"]??"")}</small>
             </div>,
             <span key="pv" className="code nowrap">{o.price_version?`v${o.price_version}`:"—"}</span>,
-            o.rules?<div key="pr" className="cell-stack"><Money cents={o.rules.package_cents??o.rules.unit_cents} align="left"/><small className="muted">{o.rules.package_cents!=null?"整包一口价":"按件单价"}</small></div>:"—",
-            o.rules?<span key="rg" className="nowrap">{o.rules.minimum}–{o.rules.maximum} 件 · {o.rules.business_days} 工作日</span>:"—",
-            o.effective_from?stamp(o.effective_from,true):"—",
-            <Tag key="en" tone={o.enabled?"green":"gray"}>{o.enabled?"已启用":"已停用"}</Tag>,
+            o.rules?<div key="pr" className="cell-stack"><Money cents={o.rules.package_cents??o.rules.unit_cents} align="left"/><small className="muted">{o.rules.package_cents!=null?copy("整包一口价","Flat package fee"):copy("按件单价","Per-unit fee")}</small></div>:"—",
+            o.rules?<span key="rg" className="nowrap">{copy(`${o.rules.minimum}–${o.rules.maximum} 件 · ${o.rules.business_days} 工作日`,`${o.rules.minimum}–${o.rules.maximum} pcs · ${o.rules.business_days} bd`)}</span>:"—",
+            o.effective_from?stamp(o.effective_from,true,locale):"—",
+            <Tag key="en" tone={o.enabled?"green":"gray"}>{o.enabled?copy("已启用","Enabled"):copy("已停用","Disabled")}</Tag>,
             <Action key="op" sm run={async()=>{
               await request("/staff/admin/skus/"+o.sku_code+"/status","POST",{enabled:!o.enabled});
               reload();
-            }}>{o.enabled?"停用模板关联":"恢复模板关联"}</Action>,
+            }}>{o.enabled?copy("停用模板关联","Disable Offer"):copy("恢复模板关联","Enable Offer")}</Action>,
           ])}
-          empty="暂无已关联模板。"
+          empty={copy("暂无已关联模板。","No linked service offers yet.")}
         />
         {(data.templates??[]).some((t:Row)=>t.state==="PUBLISHED")&&<details className="card" style={{marginTop:14}}>
-          <summary>关联已发布的服务模板</summary>
-          <p className="small muted">新准入品类完成能力审批与模板发布后，可在此建立履约关联。绑定模板不发布费率。</p>
-          <Form label="保存模板关联" run={async f=>{
+          <summary>{copy("关联已发布的服务模板","Bind Published Inspection Template to Offer")}</summary>
+          <p className="small muted">{copy("新准入品类完成能力审批与模板发布后，可在此建立履约关联。绑定模板不发布费率。","Link a newly admitted category's published template here. Binding an offer does not publish pricing rates.")}</p>
+          <Form label={copy("保存模板关联","Save Offer Binding")} run={async f=>{
             const tplId=text(f,"template_version_id");
             const tpl=(data.templates??[]).find((t:Row)=>t.id===tplId);
-            if(!tpl) throw new Error("请选择已发布的检验模板版本。");
+            if(!tpl) throw new Error(copy("请选择已发布的检验模板版本。","Select a published inspection template version."));
             await request("/staff/admin/offers","POST",{
               sku_code:text(f,"sku_code").toLowerCase(),
               category_id:tpl.category_id,
@@ -2905,15 +2956,15 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
             });
             reload();
           }}>
-            <Select name="template_version_id" label="绑定已发布检验模板" choices={(data.templates??[]).filter((t:Row)=>t.state==="PUBLISHED").map((t:Row)=>{
+            <Select name="template_version_id" label={copy("绑定已发布检验模板","Published Template Version")} choices={(data.templates??[]).filter((t:Row)=>t.state==="PUBLISHED").map((t:Row)=>{
               const cat=(data.categories??[]).find((c:Row)=>c.id===t.category_id);
               const svc=(data.services??[]).find((s:Row)=>s.id===t.service_type_id);
-              return {id:t.id,label:`${cat?.labels?.["zh-CN"]??cat?.slug??"类目"} · ${svc?.labels?.["zh-CN"]??svc?.code??"服务"} · ${t.template_key} v${t.version}`};
+              return {id:t.id,label:`${isZh ? (cat?.labels?.["zh-CN"]??cat?.slug??"类目") : (cat?.labels?.en??cat?.slug??"Category")} · ${isZh ? (svc?.labels?.["zh-CN"]??svc?.code??"服务") : (svc?.labels?.en??svc?.code??"Service")} · ${t.template_key} v${t.version}`};
             })}/>
             <div className="inline-form">
-              <Field name="sku_code" label="履约编码（小写字母/数字/连字符）"/>
-              <Field name="title_zh" label="模板中文名称"/>
-              <Field name="title_en" label="模板英文名称"/>
+              <Field name="sku_code" label={copy("履约编码（小写字母/数字/连字符）","SKU Code (lowercase/digits/hyphen)")}/>
+              <Field name="title_zh" label={copy("模板中文名称","Offer Title (ZH)")}/>
+              <Field name="title_en" label={copy("模板英文名称","Offer Title (EN)")}/>
             </div>
           </Form>
         </details>}
@@ -2921,29 +2972,39 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
     </>}
 
     {(page==="templates"||page==="settings")&&<>
-      {page==="settings"&&<div className="actions"><Link className="button sm" href={templateHome}>检查模板工作台 · Inspection templates</Link></div>}
+      {page==="settings"&&<div className="actions"><Link className="button sm" href={templateHome}>{copy("检查模板工作台","Inspection templates")}</Link></div>}
       {previewTemplate&&(
         <Panel
           id="template-detail-workbench"
-          title={`检查模板全宽审阅与版本对比工作台 · ${previewTemplate.template_key} v${previewTemplate.version}`}
-          subtitle={`适用类目：${previewTemplate.category_label??"—"} · 服务类型：${previewTemplate.service_label??"—"} · 绑定检验能力：${(previewTemplate.capability_codes??[]).join("、")||"无"} · 已关联订单：${previewTemplate.order_count??0} 单`}
-          badge={supportsLinkedReview?<Link className="button sm" href={templateHome}>返回版本仓库 · Back to versions</Link>:<button type="button" className="button sm" onClick={()=>setPreviewTemplate(null)}>收起模板审阅 ✕</button>}
+          title={copy(`检查模板全宽审阅与版本对比工作台 · ${previewTemplate.template_key} v${previewTemplate.version}`,`Template Full-Width Review & Diff · ${previewTemplate.template_key} v${previewTemplate.version}`)}
+          subtitle={copy(
+            `适用类目：${previewTemplate.category_label??"—"} · 服务类型：${previewTemplate.service_label??"—"} · 绑定检验能力：${(previewTemplate.capability_codes??[]).join("、")||"无"} · 已关联订单：${previewTemplate.order_count??0} 单`,
+            `Category: ${previewTemplate.category_label??"—"} · Service: ${previewTemplate.service_label??"—"} · Capabilities: ${(previewTemplate.capability_codes??[]).join(", ")||"None"} · Linked orders: ${previewTemplate.order_count??0}`,
+          )}
+          badge={supportsLinkedReview?<Link className="button sm" href={templateHome}>{copy("返回版本仓库","Back to versions")}</Link>:<button type="button" className="button sm" onClick={()=>setPreviewTemplate(null)}>{copy("收起模板审阅 ✕","Close review ✕")}</button>}
         >
           <div className="row between flexwrap" style={{marginBottom:12,gap:10}}>
             <div className="actions">
               <BizTag dict={TEMPLATE_STATE_ZH} value={previewTemplate.state}/>
-              <span className="small muted">作者：{previewTemplate.author_name??"系统预置"} · 审核人：{previewTemplate.reviewer_name??(previewTemplate.state==="PUBLISHED"?"已审核":"待独立复核")}</span>
+              <span className="small muted">{copy(
+                `作者：${previewTemplate.author_name??"系统预置"} · 审核人：${previewTemplate.reviewer_name??(previewTemplate.state==="PUBLISHED"?"已审核":"待独立复核")}`,
+                `Author: ${previewTemplate.author_name??"System Seed"} · Reviewer: ${previewTemplate.reviewer_name??(previewTemplate.state==="PUBLISHED"?"Reviewed":"Pending Review")}`,
+              )}</span>
               <CopyId value={previewTemplate.id}/>
               {previewTemplate.state==="IN_REVIEW"&&canReviewTemplate&&previewTemplate.author_id!==actor.id&&<Action sm primary run={async()=>{
                 await request("/staff/admin/templates/"+previewTemplate.id+"/publish","POST",{});
                 if(templateId) templateReview.reload(); else {setPreviewTemplate(null);reload();}
-              }}>确认全部字段无误并独立发布</Action>}
+              }}>{copy("确认全部字段无误并独立发布","Confirm All Fields & Publish")}</Action>}
             </div>
             {sameKeyTemplates.length>0&&(
               <label className="row" style={{gap:6,fontSize:12.5}}>
-                <span>对比同模板其他版本：</span>
+                <span>{copy("对比同模板其他版本：","Compare against version:")}</span>
                 <select value={compareTarget?.id??""} onChange={e=>setCompareTemplateId(e.target.value)}>
-                  {sameKeyTemplates.map((st:Row)=><option key={st.id} value={st.id}>v{st.version} ({TEMPLATE_STATE_ZH[st.state]?.label??st.state})</option>)}
+                  {sameKeyTemplates.map((st:Row)=>{
+                    const meta=TEMPLATE_STATE_ZH[st.state];
+                    const lbl=meta?(isZh?meta.label:meta.labelEn):st.state;
+                    return <option key={st.id} value={st.id}>v{st.version} ({lbl})</option>;
+                  })}
                 </select>
               </label>
             )}
@@ -2951,61 +3012,84 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
 
           {previewTemplate.content?.measure_conditions&&(
             <div className="notice" style={{marginBottom:14}}>
-              <strong>锁定测量环境与工器具条件：</strong> {previewTemplate.content.measure_conditions}
+              <strong>{copy("锁定测量环境与工器具条件：","Locked Measurement Conditions & Tools:")}</strong> {previewTemplate.content.measure_conditions}
             </div>
           )}
 
           {compareTarget&&(
             <div className="card-soft" style={{marginBottom:14}}>
-              <strong>版本差异摘要（当前 v{previewTemplate.version} vs 对照 v{compareTarget.version}）：</strong>
+              <strong>{copy(`版本差异摘要（当前 v${previewTemplate.version} vs 对照 v${compareTarget.version}）：`,`Version Diff Summary (v${previewTemplate.version} vs v${compareTarget.version}):`)}</strong>
               <p className="small muted" style={{margin:"4px 0 0"}}>
-                检查项数量：v{previewTemplate.version} 共 {(previewTemplate.content?.checks??[]).length} 项 vs v{compareTarget.version} 共 {(compareTarget.content?.checks??[]).length} 项；
-                必拍机位：v{previewTemplate.version} 共 {(previewTemplate.content?.shots??[]).length} 个 vs v{compareTarget.version} 共 {(compareTarget.content?.shots??[]).length} 个。
+                {copy(
+                  `检查项数量：v${previewTemplate.version} 共 ${(previewTemplate.content?.checks??[]).length} 项 vs v${compareTarget.version} 共 ${(compareTarget.content?.checks??[]).length} 项；必拍机位：v${previewTemplate.version} 共 ${(previewTemplate.content?.shots??[]).length} 个 vs v${compareTarget.version} 共 ${(compareTarget.content?.shots??[]).length} 个。`,
+                  `Checks: v${previewTemplate.version} has ${(previewTemplate.content?.checks??[]).length} vs v${compareTarget.version} has ${(compareTarget.content?.checks??[]).length}; Required shots: v${previewTemplate.version} has ${(previewTemplate.content?.shots??[]).length} vs v${compareTarget.version} has ${(compareTarget.content?.shots??[]).length}.`,
+                )}
               </p>
             </div>
           )}
 
           <div className="ops-columns">
             <div style={{gridColumn:"1 / -1"}}>
-              <h3 style={{marginTop:0}}>受控检查字段明细 ({(previewTemplate.content?.checks??[]).length} 项)</h3>
+              <h3 style={{marginTop:0}}>{copy(`受控检查字段明细 (${(previewTemplate.content?.checks??[]).length} 项)`,`Controlled Check Fields (${(previewTemplate.content?.checks??[]).length})`)}</h3>
               <Table
-                headers={["字段键 (Key)","中文检查项名称","英文报告标签 (Report Label)","值类型 / 单位","标准测量与检验方法","必检属性","强制拍照","版本变更"]}
+                headers={[
+                  copy("字段键 (Key)","Key"),
+                  copy("中文检查项名称","Check Name (ZH)"),
+                  copy("英文报告标签 (Report Label)","Report Label (EN)"),
+                  copy("值类型 / 单位","Type / Unit"),
+                  copy("标准测量与检验方法","Inspection Method"),
+                  copy("必检属性","Required"),
+                  copy("强制拍照","Photo Gate"),
+                  copy("版本变更","Diff"),
+                ]}
                 rows={(previewTemplate.content?.checks??[]).map((c:Row)=>{
                   const prevCheck=(compareTarget?.content?.checks??[]).find((x:Row)=>x.key===c.key);
-                  const diffStatus=!compareTarget
-                    ?"基准版本"
+                  const diffKey=!compareTarget
+                    ?"base"
                     :!prevCheck
-                      ?"新增字段"
+                      ?"added"
                       :(prevCheck.method!==c.method||prevCheck.type!==c.type||prevCheck.required!==c.required||prevCheck.evidence!==c.evidence)
-                        ?"规则已调整"
-                        :"与对照版一致";
+                        ?"changed"
+                        :"same";
+                  const diffLabel = diffKey==="base"
+                    ? copy("基准版本","Baseline")
+                    : diffKey==="added"
+                      ? copy("新增字段","Added")
+                      : diffKey==="changed"
+                        ? copy("规则已调整","Modified")
+                        : copy("与对照版一致","Unchanged");
                   return [
                     <span key="k" className="code nowrap">{c.key}</span>,
                     <strong key="zh">{c.zh??c.label??"—"}</strong>,
                     c.label??"—",
                     <span key="t" className="nowrap">{c.type}{c.unit?` (${c.unit})`:""}</span>,
                     c.method??"—",
-                    c.required?<Tag key="r" tone="blue">必检</Tag>:<Tag key="r" tone="gray">选检</Tag>,
-                    c.evidence?<Tag key="e" tone="yellow">必拍证据图</Tag>:"按需拍照",
-                    <Tag key="d" tone={diffStatus==="新增字段"?"green":diffStatus==="规则已调整"?"yellow":"gray"}>{diffStatus}</Tag>,
+                    c.required?<Tag key="r" tone="blue">{copy("必检","Required")}</Tag>:<Tag key="r" tone="gray">{copy("选检","Optional")}</Tag>,
+                    c.evidence?<Tag key="e" tone="yellow">{copy("必拍证据图","Photo Required")}</Tag>:copy("按需拍照","Optional Photo"),
+                    <Tag key="d" tone={diffKey==="added"?"green":diffKey==="changed"?"yellow":"gray"}>{diffLabel}</Tag>,
                   ];
                 })}
-                empty="未配置检查项。"
+                empty={copy("未配置检查项。","No checks configured.")}
               />
             </div>
           </div>
 
           <div style={{marginTop:14}}>
-            <h3>必拍标准证据机位 ({(previewTemplate.content?.shots??[]).length} 个)</h3>
+            <h3>{copy(`必拍标准证据机位 (${(previewTemplate.content?.shots??[]).length} 个)`,`Mandatory Camera Shots (${(previewTemplate.content?.shots??[]).length})`)}</h3>
             <Table
-              headers={["机位编码","中文拍摄说明","英文报告标签","适用组件"]}
+              headers={[
+                copy("机位编码","Shot Code"),
+                copy("中文拍摄说明","Description (ZH)"),
+                copy("英文报告标签","Report Label (EN)"),
+                copy("适用组件","Component"),
+              ]}
               rows={(previewTemplate.content?.shots??[]).map((s:Row)=>[
                 <span key="k" className="code">{s.code}</span>,
                 s.zh??"—",
                 s.name??"—",
-                s.component??"整件默认 (main)",
+                s.component??copy("整件默认 (main)","Main unit (main)"),
               ])}
-              empty="未配置必拍机位。"
+              empty={copy("未配置必拍机位。","No mandatory shots configured.")}
             />
           </div>
 
@@ -3014,18 +3098,18 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
               key={String(previewTemplate.id)}
               entityType="inspection_template"
               entityId={String(previewTemplate.id)}
-              entityLabel={`检查模板：${String(previewTemplate.template_key)} v${previewTemplate.version}`}
+              entityLabel={copy(`检查模板：${String(previewTemplate.template_key)} v${previewTemplate.version}`,`Template: ${String(previewTemplate.template_key)} v${previewTemplate.version}`)}
               actor={actor}
               fields={[
                 {
                   field_key: "measure_conditions",
-                  label: "测量环境与工器具条件",
+                  label: copy("测量环境与工器具条件","Measurement Conditions & Tools"),
                   source_text: String(previewTemplate.content?.measure_conditions??""),
                   source_revision: Number(previewTemplate.version??1),
                 },
                 ...(previewTemplate.content?.checks??[]).map((c:Row)=>({
                   field_key: `check_${String(c.key)}`,
-                  label: `检查项：${String(c.zh??c.label??c.key)}`,
+                  label: copy(`检查项：${String(c.zh??c.label??c.key)}`,`Check: ${String(c.label??c.zh??c.key)}`),
                   source_text: String(c.method??c.zh??""),
                   source_revision: Number(previewTemplate.version??1),
                 })),
@@ -3036,25 +3120,40 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
       )}
 
       {!supportsLinkedReview&&<>
-      <Panel title="检验能力准入与独立审批" subtitle="检查模板必须绑定已获独立批准的检验能力；能力创建人与审批人不得为同一人。" badge={<div className="actions"><Link className="button sm" href="/admin/knowledge">服装专业知识库 (PAGE-M47) →</Link><Link className="button sm" href="/admin/measurement-templates">动态测量 SVG 模板 (PAGE-M23) →</Link></div>}>
-        <Table headers={["能力编码","标准检验方法与工器具","审批状态","操作"]} rows={(data.allCapabilities??data.capabilities).map((cap:Row)=>[
+      <Panel title={copy("检验能力准入与独立审批","Inspection Capability Admission & Dual Approval")} subtitle={copy("检查模板必须绑定已获独立批准的检验能力；能力创建人与审批人不得为同一人。","Templates must bind approved capabilities; creator and approver cannot be the same user.")} badge={<div className="actions"><Link className="button sm" href="/admin/knowledge">{copy("服装专业知识库 →","Apparel Knowledge Hub →")}</Link><Link className="button sm" href="/admin/measurement-templates">{copy("动态测量 SVG 模板 →","Measurement SVG Templates →")}</Link></div>}>
+        <Table headers={[
+          copy("能力编码","Capability Code"),
+          copy("标准检验方法与工器具","Standard Method & Tools"),
+          copy("审批状态","Approval Status"),
+          copy("操作","Action"),
+        ]} rows={(data.allCapabilities??data.capabilities).map((cap:Row)=>[
           <span key="c" className="code">{cap.code}</span>,
           cap.method,
-          <Tag key="st" tone={cap.revoked_at?"red":cap.approved_by?"green":"yellow"}>{cap.revoked_at?"已撤销":cap.approved_by?"已独立批准":"待独立审批"}</Tag>,
+          <Tag key="st" tone={cap.revoked_at?"red":cap.approved_by?"green":"yellow"}>{cap.revoked_at?copy("已撤销","Revoked"):cap.approved_by?copy("已独立批准","Approved"):copy("待独立审批","Pending Approval")}</Tag>,
           !cap.revoked_at&&!cap.approved_by&&canReviewTemplate&&cap.approval?.author_id!==actor.id?
-            <Action key="a" sm primary run={async()=>{await request("/staff/admin/capabilities/"+cap.id+"/approve","POST",{});reload();}}>独立批准能力</Action>:
+            <Action key="a" sm primary run={async()=>{await request("/staff/admin/capabilities/"+cap.id+"/approve","POST",{});reload();}}>{copy("独立批准能力","Approve Capability")}</Action>:
           !cap.revoked_at&&cap.approved_by&&superAdmin?
-            <Action key="r" sm run={async()=>{await request("/staff/admin/capabilities/"+cap.id+"/revoke","POST",{reason:"后台调整能力准入"});reload();}}>撤销能力</Action>:null,
-        ])} empty="暂无检验能力记录。"/>
+            <Action key="r" sm run={async()=>{await request("/staff/admin/capabilities/"+cap.id+"/revoke","POST",{reason:"Admin revoked capability admission"});reload();}}>{copy("撤销能力","Revoke")}</Action>:null,
+        ])} empty={copy("暂无检验能力记录。","No capabilities found.")}/>
         {canAuthorTemplate&&<>
           <hr className="divider"/>
-          <Form inline label="提交新增检验能力" run={async f=>{
+          <Form inline label={copy("提交新增检验能力","Submit New Inspection Capability")} run={async f=>{
             await request("/staff/admin/capabilities","POST",{code:text(f,"code"),method:text(f,"method")});reload();
-          }}><Field name="code" label="能力编码"/><Field name="method" label="标准方法与工具说明"/></Form>
+          }}><Field name="code" label={copy("能力编码","Capability Code")}/><Field name="method" label={copy("标准方法与工具说明","Method & Equipment")}/></Form>
         </>}
       </Panel>
-      <Panel title="模板版本仓库与独立审核发布" subtitle="点击「全宽审阅与对比」在上方展开完整检查项、测量条件及版本差异对比；已绑定订单锁定下单时的模板版本。">
-        <Table headers={["模板键","版本","适用类目 / 服务","发布状态","关联能力","检查项 / 机位","作者 / 审核人","关联订单","操作"]} rows={(data.templates??[]).map((t:Row)=>{
+      <Panel title={copy("模板版本仓库与独立审核发布","Template Repository & Dual-Control Release")} subtitle={copy("点击「全宽审阅与对比」在上方展开完整检查项、测量条件及版本差异对比；已绑定订单锁定下单时的模板版本。","Click Review & Diff to expand full checks, conditions, and version comparisons; orders lock the template revision at purchase.")}>
+        <Table headers={[
+          copy("模板键","Template Key"),
+          copy("版本","Version"),
+          copy("适用类目 / 服务","Category / Service"),
+          copy("发布状态","Status"),
+          copy("关联能力","Capabilities"),
+          copy("检查项 / 机位","Checks / Shots"),
+          copy("作者 / 审核人","Author / Reviewer"),
+          copy("关联订单","Orders"),
+          copy("操作","Actions"),
+        ]} rows={(data.templates??[]).map((t:Row)=>{
           const isSelected = previewTemplate?.id === t.id;
           return [
             <strong key="k" className="code">{t.template_key}</strong>,
@@ -3062,20 +3161,20 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
             <span key="cs">{t.category_label??"—"} · {t.service_label??"—"}</span>,
             <BizTag key="st" dict={TEMPLATE_STATE_ZH} value={t.state}/>,
             (t.capability_codes??[]).join(", ")||"—",
-            t.content?.checks?`${t.content.checks.length} 项 / ${(t.content.shots??[]).length} 机位`:"—",
-            <span key="au" className="small">{t.author_name??"系统"} / {t.reviewer_name??(t.state==="PUBLISHED"?"已审":"待审")}</span>,
-            <span key="oc" className="nowrap"><strong>{t.order_count??0}</strong> 单</span>,
+            t.content?.checks?copy(`${t.content.checks.length} 项 / ${(t.content.shots??[]).length} 机位`,`${t.content.checks.length} checks / ${(t.content.shots??[]).length} shots`):"—",
+            <span key="au" className="small">{t.author_name??copy("系统","System")} / {t.reviewer_name??(t.state==="PUBLISHED"?copy("已审","Reviewed"):copy("待审","Pending"))}</span>,
+            <span key="oc" className="nowrap">{copy(`${t.order_count??0} 单`,`${t.order_count??0} orders`)}</span>,
             <div key="op" className="actions">
               <button type="button" className={`button sm nowrap${isSelected?"":" primary"}`} onClick={()=>setPreviewTemplate(isSelected?null:t)}>
-                {isSelected?"收起审阅":"全宽审阅与对比"}
+                {isSelected?copy("收起审阅","Hide Review"):copy("全宽审阅与对比","Review & Diff")}
               </button>
-              <Link className="button sm" href={`/admin/templates/${t.id}`}>版本直达 · Open version</Link>
+              <Link className="button sm" href={`/admin/templates/${t.id}`}>{copy("版本直达","Open version")}</Link>
               {t.state==="IN_REVIEW"&&canReviewTemplate&&t.author_id!==actor.id&&
-                <Action sm primary run={async()=>{await request("/staff/admin/templates/"+t.id+"/publish","POST",{});reload();}}>独立审核发布</Action>}
-              {t.state==="IN_REVIEW"&&t.author_id===actor.id&&<small className="muted">须非作者独立复核</small>}
+                <Action sm primary run={async()=>{await request("/staff/admin/templates/"+t.id+"/publish","POST",{});reload();}}>{copy("独立审核发布","Publish")}</Action>}
+              {t.state==="IN_REVIEW"&&t.author_id===actor.id&&<small className="muted">{copy("须非作者独立复核","Requires independent reviewer")}</small>}
             </div>,
           ];
-        })} empty="暂无模板版本。"/>
+        })} empty={copy("暂无模板版本。","No template versions found.")}/>
         {!!data.categories.length&&canAuthorTemplate&&<TemplateAuthorForm
           categories={data.categories}
           services={data.services}
@@ -3092,38 +3191,44 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
   </>;
 }
 
-const STAFF_ROLE_OPTIONS:[string,string,string][]=[
-  ["receiver","收货员 (receiver)","扫描运单、包裹实收建档、拆包上架与实物识别"],
-  ["inspector","检查员 (inspector)","领取质检任务、录入实测数据与上传机位证据照"],
-  ["reviewer","独立复核员 (reviewer)","非本人报告复核批准、检查能力与模板独立审核"],
-  ["warehouse_admin","仓管主管 (warehouse_admin)","库位管理、出库称重报价、打包交接与盘点复核"],
-  ["support","客服专员 (support)","订单查询、工单回复、未匹配包裹认领与异常跟进"],
-  ["finance","财务专员 (finance)","联合对账账本、退款核验与事故赔付打款核销"],
-  ["template_admin","模板管理员 (template_admin)","规划品类、提交检验能力与编写品类检查模板"],
-  ["super_admin","超级管理员 (super_admin)","全局配置、条款发布、价格上架、权限管控与双人终审"],
+const STAFF_ROLE_OPTIONS:[string,[string,string],[string,string]][]=[
+  ["receiver",["收货员 (receiver)","Receiver (receiver)"],["扫描运单、包裹实收建档、拆包上架与实物识别","Scan waybills, receive & unpack parcels, put away, identify items"]],
+  ["inspector",["检查员 (inspector)","Inspector (inspector)"],["领取质检任务、录入实测数据与上传机位证据照","Claim QC tasks, record measurements & upload camera evidence"]],
+  ["reviewer",["独立复核员 (reviewer)","Independent QA Reviewer (reviewer)"],["非本人报告复核批准、检查能力与模板独立审核","Review/approve other inspectors' reports, capabilities & templates"]],
+  ["warehouse_admin",["仓管主管 (warehouse_admin)","Warehouse Admin (warehouse_admin)"],["库位管理、出库称重报价、打包交接与盘点复核","Bins, outbound weigh/quote, packing/handover & stocktake approval"]],
+  ["support",["客服专员 (support)","Customer Support (support)"],["订单查询、工单回复、未匹配包裹认领与异常跟进","Order tracking, support tickets, unclaimed binding & manual quotes"]],
+  ["finance",["财务专员 (finance)","Finance Specialist (finance)"],["联合对账账本、退款核验与事故赔付打款核销","Reconciliation ledger, refund review & incident compensation payout"]],
+  ["template_admin",["模板管理员 (template_admin)","Template Admin (template_admin)"],["规划品类、提交检验能力与编写品类检查模板","Author category admissions, capabilities & inspection templates"]],
+  ["super_admin",["超级管理员 (super_admin)","Super Admin (super_admin)"],["全局配置、条款发布、价格上架、权限管控与双人终审","Global settings, legal publish, pricing, RBAC & dual-control sign-off"]],
 ];
 
 function QuotePolicyEditor({policy,onSave}:{policy?:Row;onSave:()=>void}) {
+  const { locale } = useLocale();
+  const isZh = locale === "zh-CN";
+  const copy = (zh: string, en: string) => (isZh ? zh : en);
   const [saved,setSaved]=useState(false);
-  if(!policy)return <p role="status">正在读取报价有效期…</p>;
-  return <Panel title="报价有效期" subtitle="仅影响保存后新生成的报价；历史报价和已提交订单保留原截止时间。人工报价仍可单独指定截止时间。">
-    <p className="muted">单位为分钟：60分钟=1小时，1440分钟=1天。保存需要最近10分钟内完成员工MFA。报价到期后原价失效，已打开的收银台同样需要关闭。</p>
-    <Form key={policy.updated_at??"default"} label="保存报价有效期" run={async fields=>{
+  if(!policy)return <p role="status">{copy("正在读取报价有效期…","Loading quote validity policy…")}</p>;
+  return <Panel title={copy("报价有效期","Quote Validity Policy")} subtitle={copy("仅影响保存后新生成的报价；历史报价和已提交订单保留原截止时间。人工报价仍可单独指定截止时间。","Applies only to quotes created after saving; existing quotes and submitted orders retain their original deadlines. Manual quotes can still specify custom validity windows.")}>
+    <p className="muted">{copy("单位为分钟：60分钟=1小时，1440分钟=1天。保存需要最近10分钟内完成员工MFA。报价到期后原价失效，已打开的收银台同样需要关闭。","Units are in minutes (60 min = 1 hr, 1440 min = 1 day). Requires recent staff MFA within 10 minutes. Expired quotes invalidate open checkout sessions.")}</p>
+    <Form key={policy.updated_at??"default"} label={copy("保存报价有效期","Save Quote Validity")} run={async fields=>{
       setSaved(false);
       await request("/staff/admin/quote-policy","POST",{
         inspection_minutes:Number(text(fields,"inspection_minutes")),dispatch_minutes:Number(text(fields,"dispatch_minutes")),
         storage_minutes:Number(text(fields,"storage_minutes")),expected_updated_at:policy.updated_at,
       });setSaved(true);onSave();
     }}>
-      <Field name="inspection_minutes" label="自动质检及范围补款报价（分钟）" type="number" min={30} max={43200} step={1} value={policy.inspection_minutes}/>
-      <Field name="dispatch_minutes" label="发运报价（分钟）" type="number" min={30} max={43200} step={1} value={policy.dispatch_minutes}/>
-      <Field name="storage_minutes" label="续存报价（分钟）" type="number" min={30} max={43200} step={1} value={policy.storage_minutes}/>
+      <Field name="inspection_minutes" label={copy("自动质检及范围补款报价（分钟）","Auto QC & Scope Adjustment Quotes (min)")} type="number" min={30} max={43200} step={1} value={policy.inspection_minutes}/>
+      <Field name="dispatch_minutes" label={copy("发运报价（分钟）","Outbound Dispatch Quotes (min)")} type="number" min={30} max={43200} step={1} value={policy.dispatch_minutes}/>
+      <Field name="storage_minutes" label={copy("续存报价（分钟）","Storage Extension Quotes (min)")} type="number" min={30} max={43200} step={1} value={policy.storage_minutes}/>
     </Form>
-    {saved&&<p role="status">报价有效期已保存。已有报价未作修改。</p>}
+    {saved&&<p role="status">{copy("报价有效期已保存。已有报价未作修改。","Quote validity saved. Historical quotes remain unchanged.")}</p>}
   </Panel>;
 }
 
 function BusinessCalendarEditor({calendar,onSave}:{calendar?:Row;onSave:()=>void}) {
+  const { locale } = useLocale();
+  const isZh = locale === "zh-CN";
+  const copy = (zh: string, en: string) => (isZh ? zh : en);
   const [holidays,setHolidays]=useState<string[]>(()=>[...(calendar?.holidays??[])].sort());
   const [workdays,setWorkdays]=useState<string[]>(()=>[...(calendar?.extra_workdays??[])].sort());
   const [pickHoliday,setPickHoliday]=useState("");
@@ -3136,30 +3241,30 @@ function BusinessCalendarEditor({calendar,onSave}:{calendar?:Row;onSave:()=>void
     if(!/^\d{4}-\d{2}-\d{2}$/.test(ymd) || list.includes(ymd)) return;
     setter([...list,ymd].sort());
   };
-  return <Panel title="工作日历与节假日配置" subtitle="通过日历点选添加或移除日期，SLA 承诺工作日自动跳过法定节假日并计入调休补班日。">
+  return <Panel title={copy("工作日历与节假日配置","Business Calendar & SLA Holidays")} subtitle={copy("通过日历点选添加或移除日期，SLA 承诺工作日自动跳过法定节假日并计入调休补班日。","Pick dates to add or remove; SLA business-day calculations skip statutory holidays and include adjusted workdays.")}>
     <div className="ops-columns">
       <div className="card" style={{margin:0}}>
-        <h3 style={{marginTop:0}}>法定节假日 ({holidays.length})</h3>
+        <h3 style={{marginTop:0}}>{copy("法定节假日","Statutory Holidays")} ({holidays.length})</h3>
         <div className="inline-form">
           <div style={{flex:"1 1 200px"}}>
             <DateInput name="pick_holiday" onValueChange={setPickHoliday}/>
           </div>
-          <button type="button" className="button sm" disabled={!pickHoliday} onClick={()=>addDate(holidays,setHolidays,pickHoliday)}>+ 添加节假日</button>
+          <button type="button" className="button sm" disabled={!pickHoliday} onClick={()=>addDate(holidays,setHolidays,pickHoliday)}>{copy("+ 添加节假日","+ Add Holiday")}</button>
         </div>
         <div className="date-chips">
-          {holidays.length?holidays.map(d=><span key={d} className="date-chip">{d}<button type="button" aria-label={`移除 ${d}`} onClick={()=>setHolidays(holidays.filter(x=>x!==d))}>×</button></span>):<span className="muted small">暂未配置节假日</span>}
+          {holidays.length?holidays.map(d=><span key={d} className="date-chip">{d}<button type="button" aria-label={copy(`移除 ${d}`,`Remove ${d}`)} onClick={()=>setHolidays(holidays.filter(x=>x!==d))}>×</button></span>):<span className="muted small">{copy("暂未配置节假日","No holidays configured")}</span>}
         </div>
       </div>
       <div className="card" style={{margin:0}}>
-        <h3 style={{marginTop:0}}>调休补班工作日 ({workdays.length})</h3>
+        <h3 style={{marginTop:0}}>{copy("调休补班工作日","Adjusted Workdays")} ({workdays.length})</h3>
         <div className="inline-form">
           <div style={{flex:"1 1 200px"}}>
             <DateInput name="pick_workday" onValueChange={setPickWorkday}/>
           </div>
-          <button type="button" className="button sm" disabled={!pickWorkday} onClick={()=>addDate(workdays,setWorkdays,pickWorkday)}>+ 添加补班日</button>
+          <button type="button" className="button sm" disabled={!pickWorkday} onClick={()=>addDate(workdays,setWorkdays,pickWorkday)}>{copy("+ 添加补班日","+ Add Workday")}</button>
         </div>
         <div className="date-chips">
-          {workdays.length?workdays.map(d=><span key={d} className="date-chip">{d}<button type="button" aria-label={`移除 ${d}`} onClick={()=>setWorkdays(workdays.filter(x=>x!==d))}>×</button></span>):<span className="muted small">暂未配置调休补班日</span>}
+          {workdays.length?workdays.map(d=><span key={d} className="date-chip">{d}<button type="button" aria-label={copy(`移除 ${d}`,`Remove ${d}`)} onClick={()=>setWorkdays(workdays.filter(x=>x!==d))}>×</button></span>):<span className="muted small">{copy("暂未配置调休补班日","No adjusted workdays configured")}</span>}
         </div>
       </div>
     </div>
@@ -3167,7 +3272,7 @@ function BusinessCalendarEditor({calendar,onSave}:{calendar?:Row;onSave:()=>void
       <Action primary run={async()=>{
         await request("/staff/admin/calendar","POST",{holidays,extra_workdays:workdays});
         onSave();
-      }}>保存工作日历配置</Action>
+      }}>{copy("保存工作日历配置","Save Calendar")}</Action>
     </div>
   </Panel>;
 }
@@ -3177,6 +3282,9 @@ function StaffAndCustomerUsersDesk({
 }:{
   staffUsers:Row[];customerCount:number;actor:Row;onSave:()=>void;
 }) {
+  const { locale } = useLocale();
+  const isZh = locale === "zh-CN";
+  const copy = (zh: string, en: string) => (isZh ? zh : en);
   const [editingStaff,setEditingStaff]=useState<Row|null>(null);
   const [selectedRoles,setSelectedRoles]=useState<string[]>([]);
   const openStaffEditor=(u:Row)=>{
@@ -3184,58 +3292,115 @@ function StaffAndCustomerUsersDesk({
     setEditingStaff(u);
   };
   return <>
-    <StatusBanner tone="info" title={`客户 360 档案目录与账号管控（累计注册客户 ${customerCount} 户）`}>
-      按永久收件码 <span className="code">QCW-...</span> 检索客户、排查归属与收支往来、或管控账号风控状态，请进入专用客户工作台。<Link className="button sm primary" href="/admin/customers">前往客户档案目录 →</Link>
+    <StatusBanner tone="info" title={copy(`客户 360 档案目录与账号管控（累计注册客户 ${customerCount} 户）`,`Customer 360 Directory & Account Governance (${customerCount} registered accounts)`)}>
+      {copy("按永久收件码 ","Search customers by permanent receiving code ")}
+      <span className="code">QCW-...</span>
+      {copy(" 检索客户、排查归属与收支往来、或管控账号风控状态，请进入专用客户工作台。"," for ownership, billing ledger, or risk controls in the Customer Directory.")}{" "}
+      <Link className="button sm primary" href="/admin/customers">{copy("前往客户档案目录 →","Open Customer Directory →")}</Link>
     </StatusBanner>
-    <Panel title="内部员工账号与 RBAC 角色列表" subtitle="点击「配置角色权限」通过多选卡片调整岗位权限；变更角色或停用账号均记录审计原因并即时生效。">
-      <Table headers={["员工账号","账号状态","已分配岗位角色","权限与账号管控"]} rows={staffUsers.map((u:Row)=>[
-        <div key={u.id} className="cell-stack">
+    <Panel title={copy("内部员工账号与 RBAC 角色列表","Staff Accounts & RBAC Roles")} subtitle={copy("点击「配置角色权限」通过多选卡片调整岗位权限；变更角色或停用账号均记录审计原因并即时生效。","Click Configure Roles to adjust staff roles; role changes and suspensions require an audit reason and take effect immediately.")}>
+      <Table headers={[
+        copy("员工账号","Staff Account"),
+        copy("账号状态","Status"),
+        copy("已分配岗位角色","Assigned Roles"),
+        copy("权限与账号管控","Actions"),
+      ]} rows={staffUsers.map((u:Row)=>[
+        <div key="u" className="cell-stack">
           <strong>{u.display_name??u.id.slice(0,8)}</strong>
           <small className="code">{u.email??"—"}</small>
         </div>,
-        <Tag key="st" tone={u.status==="disabled"?"red":"green"}>{u.status==="disabled"?"已停用":"正常在岗"}</Tag>,
+        <Tag key="st" tone={u.status==="disabled"?"red":"green"}>{u.status==="disabled"?copy("已停用","Disabled"):copy("正常在岗","Active")}</Tag>,
         <div key="roles" className="actions">
-          {(u.roles??[]).length?(u.roles as string[]).map(r=><Tag key={r} tone="blue">{ROLE_ZH[r]??r}</Tag>):<span className="muted">未分配角色</span>}
+          {(u.roles??[]).length?(u.roles as string[]).map(r=><Tag key={r} tone="blue">{roleLabel(r,locale)}</Tag>):<span className="muted">{copy("未分配角色","Unassigned")}</span>}
         </div>,
         <div key="ops" className="actions">
-          <button type="button" className="button sm primary" onClick={()=>openStaffEditor(u)}>配置角色权限</button>
+          <button type="button" className="button sm primary" onClick={()=>openStaffEditor(u)}>{copy("配置角色权限","Configure Roles")}</button>
           {u.id!==actor.id&&<Action sm run={async()=>{
             const nextStatus=u.status==="disabled"?"active":"disabled";
-            await request("/staff/users/"+u.id+"/status","POST",{status:nextStatus,reason:nextStatus==="disabled"?"后台停用员工账号":"后台恢复员工账号"});
+            await request("/staff/users/"+u.id+"/status","POST",{status:nextStatus,reason:nextStatus==="disabled"?"Admin disabled staff account":"Admin reactivated staff account"});
             onSave();
-          }}>{u.status==="disabled"?"恢复账号":"停用账号"}</Action>}
+          }}>{u.status==="disabled"?copy("恢复账号","Enable"):copy("停用账号","Disable")}</Action>}
         </div>,
-      ])} empty="暂无员工账号。"/>
+      ])} empty={copy("暂无员工账号。","No staff accounts found.")}/>
     </Panel>
-    <Panel title="各岗位业务模块访问与隐私隔离边界矩阵" subtitle="所有权限以服务端角色校验为准；非超管角色访问客户邮箱自动脱敏，非财务角色隐藏实付与赔付金额。">
-      <Table headers={["岗位名称","可进入工作台","核心可执行业务能力","禁止越权与脱敏边界"]} rows={[
-        ["收货与库管员 (receiver)","仓库台 + 物流监控","扫码实收包裹、拆包生成实物条码、绑定订单预期行、SKU 核身、库位移转、盘点录入","不可进入财务/退款/模板发布；客户完整邮箱不可见"],
-        ["现场质检员 (inspector)","仓库检查执行台","领取待检任务、录入多次实测数据与异常取证照、上传必拍机位照、提交检查任务","严禁批准本人或他人报告 (QA 复核)；不可修改订单状态或财务数据"],
-        ["独立 QA 复核员 (reviewer)","仓库报告复核台","校对报告英文表述与瑕疵标注、独立批准或退回非本人报告、独立审批检验能力与模板","严禁批准本人提交的报告或本人编写的模板；不可执行退款或收货"],
-        ["仓库主管 (warehouse_admin)","仓库全模块 + 物流","出库批次称重与运费报价、打包与承运商交接、盘点差异独立复核、运单号纠偏","不可执行退款终审或修改系统级条款与员工角色"],
-        ["客服与运营专员 (support)","管理后台 (订单/客户/工单/物流)","订单全链路追踪、人工报价核定、无主包裹认领核验、工单回复与转派、质检只读监督","客户邮箱脱敏显示 (如 c***@...)；财务实付/赔付金额隐藏；不可现场录入质检数据"],
-        ["财务专员 (finance)","管理后台 (财务/支付/退款/客户)","支付流水与渠道对账、争议冻结解冻、事故赔付方案审批与打款水单核销、导出账本 CSV","客户邮箱脱敏显示；不可操作仓库收货、质检录入或修改系统配置"],
-        ["模板管理员 (template_admin)","管理后台 (仓址及模板)","新建规划类目、提交新增检验能力、编写品类检查模板版本提交审核","严禁自行批准本人提交的检验能力或模板版本 (须独立 reviewer/super_admin 审核)"],
-        ["超级管理员 (super_admin)","管理后台 + 仓库台全模块","全局配置、法务条款发布、可售套餐定价、员工角色授权、非本人退款/处置/事故终审","同样受双人职责分离 (SoD) 约束：本人发起的退款、事故方案、处置单或模板不可自审"],
+    <Panel title={copy("各岗位业务模块访问与隐私隔离边界矩阵","Role Access & Privacy Redaction Matrix")} subtitle={copy("所有权限以服务端角色校验为准；非超管角色访问客户邮箱自动脱敏，非财务角色隐藏实付与赔付金额。","Enforced server-side; non-super-admin staff see masked customer emails and non-finance staff cannot inspect cash/compensation figures.")}>
+      <Table headers={[
+        copy("岗位名称","Role"),
+        copy("可进入工作台","Workspaces"),
+        copy("核心可执行业务能力","Authorized Capabilities"),
+        copy("禁止越权与脱敏边界","Restricted Boundaries"),
+      ]} rows={[
+        [
+          copy("收货与库管员 (receiver)","Receiver (receiver)"),
+          copy("仓库台 + 物流监控","Warehouse + Logistics"),
+          copy("扫码实收包裹、拆包生成实物条码、绑定订单预期行、SKU 核身、库位移转、盘点录入","Parcel intake, unpack & item labeling, order line assignment, verification, bin moves, stocktake entry"),
+          copy("不可进入财务/退款/模板发布；客户完整邮箱不可见","No admin finance/refunds/template publish; full customer email masked"),
+        ],
+        [
+          copy("现场质检员 (inspector)","Inspector (inspector)"),
+          copy("仓库检查执行台","Warehouse Inspection Workbench"),
+          copy("领取待检任务、录入多次实测数据与异常取证照、上传必拍机位照、提交检查任务","Claim QC tasks, record multi-round readings & defect photos, upload mandatory shots, submit tasks"),
+          copy("严禁批准本人或他人报告 (QA 复核)；不可修改订单状态或财务数据","Cannot QA-approve any report; no order-state overrides or finance actions"),
+        ],
+        [
+          copy("独立 QA 复核员 (reviewer)","QA Reviewer (reviewer)"),
+          copy("仓库报告复核台","Warehouse Report Review"),
+          copy("校对报告英文表述与瑕疵标注、独立批准或退回非本人报告、独立审批检验能力与模板","Proofread reports, approve/return other inspectors' reports, approve capabilities & templates"),
+          copy("严禁批准本人提交的报告或本人编写的模板；不可执行退款或收货","SoD blocks self-approval of reports/templates; no refunds or receiving"),
+        ],
+        [
+          copy("仓库主管 (warehouse_admin)","Warehouse Admin (warehouse_admin)"),
+          copy("仓库全模块 + 物流","Full Warehouse + Logistics"),
+          copy("出库批次称重与运费报价、打包与承运商交接、盘点差异独立复核、运单号纠偏","Outbound weigh & freight quote, pack & handover, stocktake variance approval, waybill correction"),
+          copy("不可执行退款终审或修改系统级条款与员工角色","Cannot execute refund final approval or edit legal terms / staff roles"),
+        ],
+        [
+          copy("客服与运营专员 (support)","Support Specialist (support)"),
+          copy("管理后台 (订单/客户/工单/物流)","Admin (Orders/Customers/Tickets/Logistics)"),
+          copy("订单全链路追踪、人工报价核定、无主包裹认领核验、工单回复与转派、质检只读监督","Order trace, manual quotes, unclaimed binding review, tickets, read-only QC monitoring"),
+          copy("客户邮箱脱敏显示 (如 c***@...)；财务实付/赔付金额隐藏；不可现场录入质检数据","Customer email masked; finance amounts hidden; no shop-floor QC data entry"),
+        ],
+        [
+          copy("财务专员 (finance)","Finance Specialist (finance)"),
+          copy("管理后台 (财务/支付/退款/客户)","Admin (Finance/Payments/Refunds/Customers)"),
+          copy("支付流水与渠道对账、争议冻结解冻、事故赔付方案审批与打款水单核销、导出账本 CSV","Payment reconciliation, dispute freezes, incident compensation payouts, ledger CSV exports"),
+          copy("客户邮箱脱敏显示；不可操作仓库收货、质检录入或修改系统配置","Customer email masked; no receiving, inspection entry, or global configuration writes"),
+        ],
+        [
+          copy("模板管理员 (template_admin)","Template Admin (template_admin)"),
+          copy("管理后台 (仓址及模板)","Admin (Catalog & Templates)"),
+          copy("新建规划类目、提交新增检验能力、编写品类检查模板版本提交审核","Draft category admissions, submit capabilities, author inspection template revisions"),
+          copy("严禁自行批准本人提交的检验能力或模板版本 (须独立 reviewer/super_admin 审核)","Cannot self-approve capabilities or templates (requires independent reviewer)"),
+        ],
+        [
+          copy("超级管理员 (super_admin)","Super Admin (super_admin)"),
+          copy("管理后台 + 仓库台全模块","All Admin & Warehouse Modules"),
+          copy("全局配置、法务条款发布、可售套餐定价、员工角色授权、非本人退款/处置/事故终审","Global config, legal publish, pricing, RBAC, second-person refund/disposal/incident sign-off"),
+          copy("同样受双人职责分离 (SoD) 约束：本人发起的退款、事故方案、处置单或模板不可自审","Still bound by SoD: cannot approve own refunds, compensations, disposals, or templates"),
+        ],
       ]}/>
     </Panel>
-    <Panel title="平台核心职责分离 (SoD) 守卫矩阵">
-      <Table headers={["敏感业务操作","授权角色","强制服务端守卫"]} rows={[
-        ["报告录入与独立复核","检查员 / 独立复核员","检查员不得批准本人生成的检查报告，且须逐项覆盖图片/测量字段"],
-        ["退款独立审批与驳回","超级管理员（第二人）","申请人不得审批本人发起的退款，须 15 分钟内员工 MFA 确认"],
-        ["价格与检查模板发布","模板管理员 + 独立审核人","非作者独立审阅全部字段后方可发布；已确认订单永久保留快照"],
-        ["逾期/违禁件双人处置","仓管提交 + 另一管理员复核","执行须受控开关开启且保留通知与毁弃见证记录"],
-        ["物流密钥与接口管理","超级管理员","供应商密钥仅在服务端环境变量加密加载"],
+    <Panel title={copy("平台核心职责分离 (SoD) 守卫矩阵","Separation of Duties (SoD) Guard Matrix")}>
+      <Table headers={[
+        copy("敏感业务操作","Sensitive Operation"),
+        copy("授权角色","Authorized Roles"),
+        copy("强制服务端守卫","Mandatory Server-Side Guard"),
+      ]} rows={[
+        [copy("报告录入与独立复核","Inspection & QA Review"),copy("检查员 / 独立复核员","Inspector / Independent Reviewer"),copy("检查员不得批准本人生成的检查报告，且须逐项覆盖图片/测量字段","Inspectors cannot approve their own reports; all readings & required photos must be complete")],
+        [copy("退款独立审批与驳回","Refund Approval / Rejection"),copy("超级管理员（第二人）","Super Admin (Second Person)"),copy("申请人不得审批本人发起的退款，须 15 分钟内员工 MFA 确认","Requester cannot approve their own refund; requires staff MFA within 15 minutes")],
+        [copy("价格与检查模板发布","Pricing & Template Publication"),copy("模板管理员 + 独立审核人","Author + Independent Reviewer"),copy("非作者独立审阅全部字段后方可发布；已确认订单永久保留快照","Separate reviewer checks all fields before publish; orders freeze purchase-time snapshots")],
+        [copy("逾期/违禁件双人处置","Overdue / Prohibited Disposal"),copy("仓管提交 + 另一管理员复核","Proposer + Second Admin Reviewer"),copy("执行须受控开关开启且保留通知与毁弃见证记录","Requires execution policy gate, customer notifications, and witness evidence")],
+        [copy("物流密钥与接口管理","Carrier Keys & Endpoints"),copy("超级管理员","Super Admin"),copy("供应商密钥仅在服务端环境变量加密加载","Provider secrets load strictly via encrypted server configuration")],
       ]}/>
     </Panel>
     <ModalDrawer
       open={Boolean(editingStaff)}
       onClose={()=>setEditingStaff(null)}
-      title={editingStaff?`配置员工角色权限 · ${editingStaff.display_name??editingStaff.email}`:""}
-      subtitle="勾选该员工需承担的岗位角色（至少保留 1 项或停用账号），保存后立即更新服务端权限。"
+      title={editingStaff?copy(`配置员工角色权限 · ${editingStaff.display_name??editingStaff.email}`,`Configure Staff Roles · ${editingStaff.display_name??editingStaff.email}`):""}
+      subtitle={copy("勾选该员工需承担的岗位角色（至少保留 1 项或停用账号），保存后立即更新服务端权限。","Select the roles assigned to this staff member (keep at least 1 role or disable account). Updates apply server-side immediately.")}
     >
-      {editingStaff&&<Form label="保存角色权限变更" run={async f=>{
-        if(!selectedRoles.length) throw new Error("请至少勾选一个员工角色，或直接停用该账号。");
+      {editingStaff&&<Form label={copy("保存角色权限变更","Save Role Assignments")} run={async f=>{
+        if(!selectedRoles.length) throw new Error(copy("请至少勾选一个员工角色，或直接停用该账号。","Select at least one role or disable the account instead."));
         await request("/staff/users/"+editingStaff.id+"/roles","POST",{
           roles:selectedRoles,
           reason:text(f,"reason"),
@@ -3244,19 +3409,19 @@ function StaffAndCustomerUsersDesk({
         onSave();
       }}>
         <div className="role-grid">
-          {STAFF_ROLE_OPTIONS.map(([code,title,desc])=><label key={code} className="role-chip">
+          {STAFF_ROLE_OPTIONS.map(([code,titlePair,descPair])=><label key={code} className="role-chip">
             <input
               type="checkbox"
               checked={selectedRoles.includes(code)}
               onChange={e=>setSelectedRoles(prev=>e.target.checked?[...prev,code]:prev.filter(x=>x!==code))}
             />
             <div>
-              <div>{title}</div>
-              <small>{desc}</small>
+              <div>{isZh?titlePair[0]:titlePair[1]}</div>
+              <small>{isZh?descPair[0]:descPair[1]}</small>
             </div>
           </label>)}
         </div>
-        <Field name="reason" label="权限变更原因（审计必填）" value="岗位职责调整"/>
+        <Field name="reason" label={copy("权限变更原因（审计必填）","Role Change Audit Reason (required)")} value={copy("岗位职责调整","Role responsibility adjustment")}/>
       </Form>}
     </ModalDrawer>
   </>;
@@ -3267,17 +3432,20 @@ function TemplateAuthorForm({
 }:{
   categories:Row[];services:Row[];capabilities:Row[];onSave:()=>void;
 }) {
+  const { locale } = useLocale();
+  const isZh = locale === "zh-CN";
+  const copy = (zh: string, en: string) => (isZh ? zh : en);
   const [editorMode,setEditorMode]=useState<"visual"|"json">("visual");
   const [selectedCaps,setSelectedCaps]=useState<string[]>(()=>capabilities[0]?.id?[capabilities[0].id]:[]);
   const [checks,setChecks]=useState<Row[]>([
-    {key:"overall_appearance",label:"Overall appearance",zh:"整体外观",type:"string",unit:"",method:"Visual inspection",required:true,evidence:false},
-    {key:"length_cm",label:"Length",zh:"长度",type:"number",unit:"cm",method:"Calibrated tape",required:true,evidence:true},
+    {key:"overall_appearance",label:"Overall appearance",zh:"\u6574\u4f53\u5916\u89c2",type:"string",unit:"",method:"Visual inspection",required:true,evidence:false},
+    {key:"length_cm",label:"Length",zh:"\u957f\u5ea6",type:"number",unit:"cm",method:"Calibrated tape",required:true,evidence:true},
   ]);
   const [shots,setShots]=useState<Row[]>([
-    {code:"front",name:"Front overview",zh:"正面全貌"},
-    {code:"label",name:"Brand / care label",zh:"品牌与洗水标"},
+    {code:"front",name:"Front overview",zh:"\u6b63\u9762\u5168\u8c8c"},
+    {code:"label",name:"Brand / care label",zh:"\u54c1\u724c\u4e0e\u6d17\u6c34\u6807"},
   ]);
-  const [measureCond,setMeasureCond]=useState("自然平铺无拉伸，使用校准卷尺测量。");
+  const [measureCond,setMeasureCond]=useState("Natural flat without tension, measured with calibrated tape.");
   const [rawJson,setRawJson]=useState("");
   const buildJsonObj=()=>({
     measure_conditions:measureCond,
@@ -3303,14 +3471,14 @@ function TemplateAuthorForm({
   };
   return <div className="card" style={{marginTop:14}}>
     <div className="row" style={{marginBottom:10}}>
-      <h3 style={{margin:0}}>编写并提交新模板版本</h3>
+      <h3 style={{margin:0}}>{copy("编写并提交新模板版本","Author & Submit New Template Revision")}</h3>
       <div className="actions">
-        <button type="button" className={"button sm"+(editorMode==="visual"?" primary":"")} onClick={()=>switchMode("visual")}>可视化构建器</button>
-        <button type="button" className={"button sm"+(editorMode==="json"?" primary":"")} onClick={()=>switchMode("json")}>高级 JSON 模式</button>
+        <button type="button" className={"button sm"+(editorMode==="visual"?" primary":"")} onClick={()=>switchMode("visual")}>{copy("可视化构建器","Visual Builder")}</button>
+        <button type="button" className={"button sm"+(editorMode==="json"?" primary":"")} onClick={()=>switchMode("json")}>{copy("高级 JSON 模式","Advanced JSON")}</button>
       </div>
     </div>
-    <Form label="提交模板至独立审核" run={async f=>{
-      if(!selectedCaps.length) throw new Error("请至少勾选一项已批准的检验能力。");
+    <Form label={copy("提交模板至独立审核","Submit Template for Review")} run={async f=>{
+      if(!selectedCaps.length) throw new Error(copy("请至少勾选一项已批准的检验能力。","Select at least one approved inspection capability."));
       const content=editorMode==="json"?JSON.parse(text(f,"content")):buildJsonObj();
       await request("/staff/admin/templates","POST",{
         template_key:text(f,"key"),
@@ -3322,12 +3490,12 @@ function TemplateAuthorForm({
       onSave();
     }}>
       <div className="fields three">
-        <Field name="key" label="模板键 (如 bags-std)"/>
-        <Select name="category" label="适用类目" choices={categories.map((c:Row)=>({id:c.id,label:c.labels["zh-CN"]}))}/>
-        <Select name="service" label="服务类型" choices={services.map((x:Row)=>({id:x.id,label:x.labels["zh-CN"]}))}/>
+        <Field name="key" label={copy("模板键 (如 bags-std)","Template Key (e.g. bags-std)")}/>
+        <Select name="category" label={copy("适用类目","Category")} choices={categories.map((c:Row)=>({id:c.id,label:isZh?(c.labels["zh-CN"]??c.labels.en):(c.labels.en??c.labels["zh-CN"])}))}/>
+        <Select name="service" label={copy("服务类型","Service Type")} choices={services.map((x:Row)=>({id:x.id,label:isZh?(x.labels["zh-CN"]??x.labels.en):(x.labels.en??x.labels["zh-CN"])}))}/>
       </div>
       <div>
-        <span style={{fontWeight:650,fontSize:12.5,display:"block",marginBottom:6}}>绑定获批检验能力（支持多选）</span>
+        <span style={{fontWeight:650,fontSize:12.5,display:"block",marginBottom:6}}>{copy("绑定获批检验能力（支持多选）","Bind Approved Capabilities (multi-select)")}</span>
         <div className="role-grid">
           {capabilities.map((cap:Row)=><label key={cap.id} className="role-chip">
             <input
@@ -3343,83 +3511,95 @@ function TemplateAuthorForm({
         </div>
       </div>
       {editorMode==="visual"?<>
-        <label>测量与拍摄环境说明
+        <label>{copy("测量与拍摄环境说明","Measurement & Capture Conditions")}
           <input value={measureCond} onChange={e=>setMeasureCond(e.target.value)}/>
         </label>
         <div>
           <div className="row" style={{marginBottom:6}}>
-            <strong>检查项列表 ({checks.length})</strong>
-            <button type="button" className="button sm" onClick={()=>setChecks([...checks,{key:`check_${checks.length+1}`,label:"New check",zh:"新增检查项",type:"string",unit:"",method:"Visual",required:true,evidence:false}])}>+ 新增检查项</button>
+            <strong>{copy("检查项列表","Check Items")} ({checks.length})</strong>
+            <button type="button" className="button sm" onClick={()=>setChecks([...checks,{key:`check_${checks.length+1}`,label:"New check",zh:copy("新增检查项","New check"),type:"string",unit:"",method:"Visual",required:true,evidence:false}])}>{copy("+ 新增检查项","+ Add Check")}</button>
           </div>
           {checks.map((ck,idx)=><div key={idx} className="card" style={{padding:10,marginBottom:8}}>
             <div className="fields three">
-              <label>字段键 (key)<input value={ck.key} onChange={e=>setChecks(checks.map((x,i)=>i===idx?{...x,key:e.target.value}:x))} required/></label>
-              <label>中文名称<input value={ck.zh??""} onChange={e=>setChecks(checks.map((x,i)=>i===idx?{...x,zh:e.target.value}:x))} required/></label>
-              <label>英文标签 (Report Label)<input value={ck.label??""} onChange={e=>setChecks(checks.map((x,i)=>i===idx?{...x,label:e.target.value}:x))} required/></label>
+              <label>{copy("字段键 (key)","Field Key")}<input value={ck.key} onChange={e=>setChecks(checks.map((x,i)=>i===idx?{...x,key:e.target.value}:x))} required/></label>
+              <label>{copy("中文名称","Label (ZH)")}<input value={ck.zh??""} onChange={e=>setChecks(checks.map((x,i)=>i===idx?{...x,zh:e.target.value}:x))} required/></label>
+              <label>{copy("英文标签 (Report Label)","Report Label (EN)")}<input value={ck.label??""} onChange={e=>setChecks(checks.map((x,i)=>i===idx?{...x,label:e.target.value}:x))} required/></label>
             </div>
             <div className="fields three" style={{marginTop:8}}>
-              <label>值类型
+              <label>{copy("值类型","Value Type")}
                 <select value={ck.type??"string"} onChange={e=>setChecks(checks.map((x,i)=>i===idx?{...x,type:e.target.value}:x))}>
-                  <option value="string">文本观察 (string)</option>
-                  <option value="number">数值测量 (number)</option>
-                  <option value="boolean">布尔判断 (boolean)</option>
+                  <option value="string">{copy("文本观察 (string)","Text note (string)")}</option>
+                  <option value="number">{copy("数值测量 (number)","Numeric measurement (number)")}</option>
+                  <option value="boolean">{copy("布尔判断 (boolean)","Pass/Fail boolean (boolean)")}</option>
                 </select>
               </label>
-              <label>单位（数值选填，如 cm / g）<input value={ck.unit??""} onChange={e=>setChecks(checks.map((x,i)=>i===idx?{...x,unit:e.target.value}:x))}/></label>
-              <label>检验方法/工具<input value={ck.method??""} onChange={e=>setChecks(checks.map((x,i)=>i===idx?{...x,method:e.target.value}:x))} required/></label>
+              <label>{copy("单位（数值选填，如 cm / g）","Unit (optional, e.g. cm / g)")}<input value={ck.unit??""} onChange={e=>setChecks(checks.map((x,i)=>i===idx?{...x,unit:e.target.value}:x))}/></label>
+              <label>{copy("检验方法/工具","Inspection Method / Tool")}<input value={ck.method??""} onChange={e=>setChecks(checks.map((x,i)=>i===idx?{...x,method:e.target.value}:x))} required/></label>
             </div>
             <div className="row" style={{marginTop:8}}>
               <div className="actions">
-                <label className="check"><input type="checkbox" checked={Boolean(ck.required)} onChange={e=>setChecks(checks.map((x,i)=>i===idx?{...x,required:e.target.checked}:x))}/> 必检项</label>
-                <label className="check"><input type="checkbox" checked={Boolean(ck.evidence)} onChange={e=>setChecks(checks.map((x,i)=>i===idx?{...x,evidence:e.target.checked}:x))}/> 强制拍照取证</label>
+                <label className="check"><input type="checkbox" checked={Boolean(ck.required)} onChange={e=>setChecks(checks.map((x,i)=>i===idx?{...x,required:e.target.checked}:x))}/> {copy("必检项","Required")}</label>
+                <label className="check"><input type="checkbox" checked={Boolean(ck.evidence)} onChange={e=>setChecks(checks.map((x,i)=>i===idx?{...x,evidence:e.target.checked}:x))}/> {copy("强制拍照取证","Photo Required")}</label>
               </div>
-              {checks.length>1&&<button type="button" className="button sm" onClick={()=>setChecks(checks.filter((_,i)=>i!==idx))}>移除此项</button>}
+              {checks.length>1&&<button type="button" className="button sm" onClick={()=>setChecks(checks.filter((_,i)=>i!==idx))}>{copy("移除此项","Remove")}</button>}
             </div>
           </div>)}
         </div>
         <div>
           <div className="row" style={{marginBottom:6}}>
-            <strong>组件必拍机位 ({shots.length})</strong>
-            <button type="button" className="button sm" onClick={()=>setShots([...shots,{code:`shot_${shots.length+1}`,name:"Detail view",zh:"细节机位"}])}>+ 新增必拍机位</button>
+            <strong>{copy("组件必拍机位","Mandatory Camera Shots")} ({shots.length})</strong>
+            <button type="button" className="button sm" onClick={()=>setShots([...shots,{code:`shot_${shots.length+1}`,name:"Detail view",zh:copy("细节机位","Detail view")}])}>{copy("+ 新增必拍机位","+ Add Shot")}</button>
           </div>
           {shots.map((sh,idx)=><div key={idx} className="inline-form" style={{marginBottom:6}}>
-            <label>机位编码<input value={sh.code} onChange={e=>setShots(shots.map((x,i)=>i===idx?{...x,code:e.target.value}:x))} required/></label>
-            <label>中文名称<input value={sh.zh??""} onChange={e=>setShots(shots.map((x,i)=>i===idx?{...x,zh:e.target.value}:x))} required/></label>
-            <label>英文名称<input value={sh.name??""} onChange={e=>setShots(shots.map((x,i)=>i===idx?{...x,name:e.target.value}:x))} required/></label>
-            {shots.length>1&&<button type="button" className="button sm" onClick={()=>setShots(shots.filter((_,i)=>i!==idx))}>移除</button>}
+            <label>{copy("机位编码","Shot Code")}<input value={sh.code} onChange={e=>setShots(shots.map((x,i)=>i===idx?{...x,code:e.target.value}:x))} required/></label>
+            <label>{copy("中文名称","Label (ZH)")}<input value={sh.zh??""} onChange={e=>setShots(shots.map((x,i)=>i===idx?{...x,zh:e.target.value}:x))} required/></label>
+            <label>{copy("英文名称","Label (EN)")}<input value={sh.name??""} onChange={e=>setShots(shots.map((x,i)=>i===idx?{...x,name:e.target.value}:x))} required/></label>
+            {shots.length>1&&<button type="button" className="button sm" onClick={()=>setShots(shots.filter((_,i)=>i!==idx))}>{copy("移除","Remove")}</button>}
           </div>)}
         </div>
-      </>:<label>模板结构 JSON<textarea name="content" rows={10} value={rawJson} onChange={e=>setRawJson(e.target.value)} required/></label>}
+      </>:<label>{copy("模板结构 JSON","Template Structure JSON")}<textarea name="content" rows={10} value={rawJson} onChange={e=>setRawJson(e.target.value)} required/></label>}
     </Form>
   </div>;
 }
 
 function ShippingRateConfigPanel({rates,onSave}:{rates:Row[];onSave:()=>void}) {
+  const { locale } = useLocale();
+  const isZh = locale === "zh-CN";
+  const copy = (zh: string, en: string) => (isZh ? zh : en);
   const [preview,setPreview]=useState<Row>();
   const latestRate=rates[0];
   return <>
-    <Panel title="01 / 国内运费费率版本管理" subtitle="所有已签发的出库运费报价永久锁定签发时的费率版本；发布新版本仅对后续新称重报价生效。">
+    <Panel title={copy("01 / 国内运费费率版本管理","01 / Domestic Freight Tier Versions")} subtitle={copy("所有已签发的出库运费报价永久锁定签发时的费率版本；发布新版本仅对后续新称重报价生效。","Issued dispatch quotes permanently lock their effective rate version; publishing a new version affects only future quotes.")}>
       {latestRate&&(
-        <div className="metric-strip" style={{marginBottom:14}} aria-label="当前生效运费版本摘要">
-          <div className="metric"><span>当前生效版本</span><strong>v{latestRate.version}</strong><small>生效于 {stamp(latestRate.effective_at??latestRate.published_at,true)}</small></div>
-          <div className="metric"><span>首重标准 ({latestRate.rules?.first_weight_g??1000} g)</span><strong><Money cents={latestRate.rules?.first_cents??0} align="left"/></strong><small>单个包裹基础首重费</small></div>
-          <div className="metric"><span>续重阶梯 (每 {latestRate.rules?.extra_step_g??500} g)</span><strong><Money cents={latestRate.rules?.extra_cents??0} align="left"/></strong><small>超出首重后向上取整计费</small></div>
-          <div className="metric"><span>每批次打包操作费</span><strong><Money cents={latestRate.rules?.handling_cents??0} align="left"/></strong><small>按出库批次固定收取一次</small></div>
+        <div className="metric-strip" style={{marginBottom:14}} aria-label={copy("当前生效运费版本摘要","Active freight rate version summary")}>
+          <div className="metric"><span>{copy("当前生效版本","Active Version")}</span><strong>v{latestRate.version}</strong><small>{copy("生效于 ","Effective ")}{stamp(latestRate.effective_at??latestRate.published_at,true,locale)}</small></div>
+          <div className="metric"><span>{copy(`首重标准 (${latestRate.rules?.first_weight_g??1000} g)`,`First Weight (${latestRate.rules?.first_weight_g??1000} g)`)}</span><strong><Money cents={latestRate.rules?.first_cents??0} align="left"/></strong><small>{copy("单个包裹基础首重费","Base first-weight charge per parcel")}</small></div>
+          <div className="metric"><span>{copy(`续重阶梯 (每 ${latestRate.rules?.extra_step_g??500} g)`,`Extra Tier (per ${latestRate.rules?.extra_step_g??500} g)`)}</span><strong><Money cents={latestRate.rules?.extra_cents??0} align="left"/></strong><small>{copy("超出首重后向上取整计费","Rounded up in steps past first weight")}</small></div>
+          <div className="metric"><span>{copy("每批次打包操作费","Batch Handling Fee")}</span><strong><Money cents={latestRate.rules?.handling_cents??0} align="left"/></strong><small>{copy("按出库批次固定收取一次","Flat fee per outbound batch")}</small></div>
         </div>
       )}
-      <Table headers={["费率版本","状态","首重上限 (g)","首重费 (USD)","续重步长 (g)","续重单价 (USD)","每批操作费 (USD)","发布生效时间"]} rows={rates.map((r:Row,idx:number)=>[
+      <Table headers={[
+        copy("费率版本","Version"),
+        copy("状态","Status"),
+        copy("首重上限 (g)","First Limit (g)"),
+        copy("首重费 (USD)","First Fee (USD)"),
+        copy("续重步长 (g)","Extra Step (g)"),
+        copy("续重单价 (USD)","Extra Fee (USD)"),
+        copy("每批操作费 (USD)","Handling (USD)"),
+        copy("发布生效时间","Effective At"),
+      ]} rows={rates.map((r:Row,idx:number)=>[
         <strong key="v" className="code">v{r.version}</strong>,
-        idx===0?<Tag key="st" tone="green">当前生效版本</Tag>:<Tag key="st" tone="gray">历史锁定版本</Tag>,
+        idx===0?<Tag key="st" tone="green">{copy("当前生效版本","Current Active")}</Tag>:<Tag key="st" tone="gray">{copy("历史锁定版本","Archived Locked")}</Tag>,
         <span key="fw" className="nowrap">{r.rules?.first_weight_g??1000} g</span>,
         <Money key="fc" cents={r.rules?.first_cents??0}/>,
         <span key="es" className="nowrap">{r.rules?.extra_step_g??500} g</span>,
         <Money key="ec" cents={r.rules?.extra_cents??0}/>,
         <Money key="hc" cents={r.rules?.handling_cents??0}/>,
-        stamp(r.effective_at??r.published_at),
-      ])} empty="暂无运价版本。"/>
+        stamp(r.effective_at??r.published_at,true,locale),
+      ])} empty={copy("暂无运价版本。","No shipping rate versions yet.")}/>
       <hr className="divider"/>
-      <h3 style={{marginTop:0}}>发布新国内运费阶梯版本</h3>
-      <Form label="正式发布新运价版本" run={async f=>{
+      <h3 style={{marginTop:0}}>{copy("发布新国内运费阶梯版本","Publish New Domestic Freight Version")}</h3>
+      <Form label={copy("正式发布新运价版本","Publish Freight Rate Version")} run={async f=>{
         await request("/staff/admin/shipping-rates","POST",{
           first_weight_g:Number(text(f,"first_weight_g")),
           first_cents:Math.round(Number(text(f,"first_usd"))*100),
@@ -3430,41 +3610,41 @@ function ShippingRateConfigPanel({rates,onSave}:{rates:Row[];onSave:()=>void}) {
         onSave();
       }}>
         <div className="inline-form">
-          <Field name="first_weight_g" label="首重克重 (g)" type="number" min={1} value={1000}/>
-          <Field name="first_usd" label="首重费用 (USD)" type="number" min={0} step=".01" value={8}/>
-          <Field name="step_g" label="续重步长 (g)" type="number" min={1} value={500}/>
-          <Field name="step_usd" label="续重单价 (USD)" type="number" min={0} step=".01" value={2}/>
-          <Field name="handling_usd" label="每批操作费 (USD)" type="number" min={0} step=".01" value={1}/>
+          <Field name="first_weight_g" label={copy("首重克重 (g)","First Weight (g)")} type="number" min={1} value={1000}/>
+          <Field name="first_usd" label={copy("首重费用 (USD)","First Fee (USD)")} type="number" min={0} step=".01" value={8}/>
+          <Field name="step_g" label={copy("续重步长 (g)","Extra Step (g)")} type="number" min={1} value={500}/>
+          <Field name="step_usd" label={copy("续重单价 (USD)","Extra Fee (USD)")} type="number" min={0} step=".01" value={2}/>
+          <Field name="handling_usd" label={copy("每批操作费 (USD)","Handling Fee (USD)")} type="number" min={0} step=".01" value={1}/>
         </div>
       </Form>
     </Panel>
 
-    <Panel title="02 / 独立多包裹运费试算器" subtitle="仅用于运营或客服试算单票/多包裹合批出库运费，不会修改或发布任何线上费率版本。">
-      <Form inline label="执行运费试算" run={async f=>{
+    <Panel title={copy("02 / 独立多包裹运费试算器","02 / Standalone Multi-Parcel Freight Calculator")} subtitle={copy("仅用于运营或客服试算单票/多包裹合批出库运费，不会修改或发布任何线上费率版本。","Calculate estimates for single or multi-parcel dispatch batches without modifying live rate versions.")}>
+      <Form inline label={copy("执行运费试算","Calculate Freight Estimate")} run={async f=>{
         const weights=text(f,"weights").split(",").map(s=>Number(s.trim())).filter(n=>n>0);
-        if(!weights.length) throw new Error("请输入至少一个大于 0 的包裹克重。");
+        if(!weights.length) throw new Error(copy("请输入至少一个大于 0 的包裹克重。","Enter at least one positive parcel weight in grams."));
         const res=await request("/staff/admin/shipping-rates/calculate","POST",{
           ...(text(f,"rate_version_id")?{rate_version_id:text(f,"rate_version_id")}:{}),
           parcels:weights.map(weight_g=>({weight_g})),
         });
         setPreview(res);
       }}>
-        <Select name="rate_version_id" label="选用试算费率版本（默认最新生效版本）" required={false}
-          choices={rates.map(r=>({id:r.id,label:`v${r.version}（首重 $${((r.rules?.first_cents??0)/100).toFixed(2)} / ${r.rules?.first_weight_g??1000}g）`}))}/>
-        <Field name="weights" label="包裹重量列表（单位：克，多包裹用逗号分隔，如 800, 1350）" value="1200"/>
+        <Select name="rate_version_id" label={copy("选用试算费率版本（默认最新生效版本）","Rate Version (defaults to active)")} required={false}
+          choices={rates.map(r=>({id:r.id,label:copy(`v${r.version}（首重 $${((r.rules?.first_cents??0)/100).toFixed(2)} / ${r.rules?.first_weight_g??1000}g）`,`v${r.version} (First $${((r.rules?.first_cents??0)/100).toFixed(2)} / ${r.rules?.first_weight_g??1000}g)`)}))}/>
+        <Field name="weights" label={copy("包裹重量列表（单位：克，多包裹用逗号分隔，如 800, 1350）","Parcel Weights (grams, comma-separated, e.g. 800, 1350)")} value="1200"/>
       </Form>
       {preview&&<div className="card-soft" style={{marginTop:14}} role="status">
         <div className="row between" style={{marginBottom:8}}>
-          <strong>试算结果明细 · 适用费率版本 v{preview.version}</strong>
-          <span className="actions"><strong>应收运费总计：</strong><Money cents={preview.total_cents}/></span>
+          <strong>{copy(`试算结果明细 · 适用费率版本 v${preview.version}`,`Estimate Breakdown · Rate v${preview.version}`)}</strong>
+          <span className="actions"><strong>{copy("应收运费总计：","Total Freight:")}</strong><Money cents={preview.total_cents}/></span>
         </div>
         <Table
-          headers={["计费项","实测克重","费用金额 (USD)"]}
+          headers={[copy("计费项","Item"),copy("实测克重","Measured Weight"),copy("费用金额 (USD)","Amount (USD)")]}
           rows={[
             ...(preview.parcels??[]).map((p:Row,idx:number)=>[
-              `出库包裹 #${idx+1}`,`${p.weight_g} g`,<Money key={`p-${idx}`} cents={p.amount_cents}/>,
+              copy(`出库包裹 #${idx+1}`,`Outbound Parcel #${idx+1}`),`${p.weight_g} g`,<Money key={`p-${idx}`} cents={p.amount_cents}/>,
             ]),
-            ["批次打包与面单操作费","按批次固定计收",<Money key="h" cents={preview.handling_cents??0}/>],
+            [copy("批次打包与面单操作费","Batch Packing & Label Handling"),copy("按批次固定计收","Flat per batch"),<Money key="h" cents={preview.handling_cents??0}/>],
           ]}
         />
       </div>}
@@ -3472,16 +3652,40 @@ function ShippingRateConfigPanel({rates,onSave}:{rates:Row[];onSave:()=>void}) {
   </>;
 }
 
-const ZONE_ZH:Record<string,string>={receiving:"收货区",queue:"待检区",inspecting:"检查区",post_inspection:"检后区",storage:"在库保管区",quarantine:"隔离区",unmatched:"未认领区",reference:"确认样专柜 (REF_SAFE)"};
-const SCAN_ACTION_ZH:Record<string,string>={
-  open_package:"打开包裹工作台",unpack_items:"拆包建档",print_label:"打印标签",
-  open_item:"打开样品详情",move_storage:"移转库位",assign_order_position:"绑定委托位置",
-  open_inspection_task:"打开质检任务",open_order:"打开订单详情",open_customer:"打开客户档案",
-  open_storage:"前往库位移转",start_stocktake:"发起库区盘点",view_location:"仅查看库位明细",
-  open_dispatch_batch:"打开出库批次",open_logistics:"查看物流监控",select_carrier:"选择承运商重查",
-  check_in:"前往收货实收",
+const ZONE_LABELS:Record<string,[string,string]>={
+  receiving:["收货区","Receiving"],
+  queue:["待检区","QC Queue"],
+  inspecting:["检查区","Inspecting"],
+  post_inspection:["检后区","Post-Inspection"],
+  storage:["在库保管区","General Storage"],
+  quarantine:["隔离区","Quarantine"],
+  unmatched:["未认领区","Unmatched Hold"],
+  reference:["确认样专柜 (REF_SAFE)","Golden Vault (REF_SAFE)"],
+};
+const SCAN_ACTION_LABELS:Record<string,[string,string]>={
+  open_package:["打开包裹工作台","Open Package Workbench"],
+  unpack_items:["拆包建档","Unpack Items"],
+  print_label:["打印标签","Print Label"],
+  open_item:["打开样品详情","Open Item Details"],
+  move_storage:["移转库位","Move Storage Bin"],
+  assign_order_position:["绑定委托位置","Assign Order Position"],
+  open_inspection_task:["打开质检任务","Open Inspection Task"],
+  open_order:["打开订单详情","Open Order Details"],
+  open_customer:["打开客户档案","Open Customer Profile"],
+  open_storage:["前往库位移转","Go to Storage Move"],
+  start_stocktake:["发起库区盘点","Start Zone Stocktake"],
+  view_location:["仅查看库位明细","View Bin Details Only"],
+  open_dispatch_batch:["打开出库批次","Open Dispatch Batch"],
+  open_logistics:["查看物流监控","View Logistics Monitor"],
+  select_carrier:["选择承运商重查","Select Carrier"],
+  check_in:["前往收货实收","Go to Receiving Intake"],
 };
 export function WarehouseScan({actor}:{actor?:Row}={}) {
+  const { locale } = useLocale();
+  const isZh = locale === "zh-CN";
+  const copy = (zh: string, en: string) => (isZh ? zh : en);
+  const zoneLabel = (zone?: string) => (zone && ZONE_LABELS[zone] ? (isZh ? ZONE_LABELS[zone][0] : ZONE_LABELS[zone][1]) : zone ?? "—");
+  const scanActionLabel = (act: string) => (SCAN_ACTION_LABELS[act] ? (isZh ? SCAN_ACTION_LABELS[act][0] : SCAN_ACTION_LABELS[act][1]) : act);
   const [match,setMatch]=useState<{title:string;detail:string;link?:string|null;action?:string;allowed?:string[];raw?:Row}>();
   const [scanText,setScanText]=useState("");
   const [scanCarrier,setScanCarrier]=useState("");
@@ -3494,14 +3698,14 @@ export function WarehouseScan({actor}:{actor?:Row}={}) {
   const canIntakeRead=roles.some(r=>["receiver","warehouse_admin","super_admin"].includes(r));
   const canMove=roles.some(r=>["receiver","warehouse_admin"].includes(r));
   function applyScanResult(result:Row) {
-    const actionLabel=result.kind==="package"?"打开包裹详情"
-      :result.kind==="item"?(result.link?.startsWith("/wh/task/")?"打开质检任务":"打开实物详情")
-      :result.kind==="location"?"前往库位移转"
-      :result.kind==="order"?(result.link?.startsWith("/wh/task/")?"打开质检任务":result.link?.startsWith("/admin/orders/")?"打开管理订单":"打开收货工作台")
-      :result.kind==="customer"?(result.link?.startsWith("/admin/customers/")?"查看客户档案":"查看关联包裹")
-      :result.kind==="reference_seal"?"查看确认样详情"
-      :result.kind==="outbound_waybill"?(result.link?.startsWith("/wh/dispatch/")?"打开发运批次":"查看物流监控")
-      :result.package_id?"打开包裹详情":"前往收货核对";
+    const actionLabel=result.kind==="package"?copy("打开包裹详情","Open Package")
+      :result.kind==="item"?(result.link?.startsWith("/wh/task/")?copy("打开质检任务","Open QC Task"):copy("打开实物详情","Open Item"))
+      :result.kind==="location"?copy("前往库位移转","Go to Storage Move")
+      :result.kind==="order"?(result.link?.startsWith("/wh/task/")?copy("打开质检任务","Open QC Task"):result.link?.startsWith("/admin/orders/")?copy("打开管理订单","Open Admin Order"):copy("打开收货工作台","Open Receiving"))
+      :result.kind==="customer"?(result.link?.startsWith("/admin/customers/")?copy("查看客户档案","View Customer"):copy("查看关联包裹","View Parcels"))
+      :result.kind==="reference_seal"?copy("查看确认样详情","View Reference Seal")
+      :result.kind==="outbound_waybill"?(result.link?.startsWith("/wh/dispatch/")?copy("打开发运批次","Open Dispatch Batch"):copy("查看物流监控","View Logistics"))
+      :result.package_id?copy("打开包裹详情","Open Package"):copy("前往收货核对","Go to Receiving");
     setMatch({
       title:result.code,
       detail:result.summary,
@@ -3518,33 +3722,33 @@ export function WarehouseScan({actor}:{actor?:Row}={}) {
       const result=await request("/staff/scan/"+encodeURIComponent(code.trim())+query);
       applyScanResult(result);
     } catch(e) {
-      setScanErr(e instanceof Error?e.message:"未找到匹配对象，请核对条码并确认类型或承运商。");
+      setScanErr(e instanceof Error?e.message:copy("未找到匹配对象，请核对条码并确认类型或承运商。","No matching entity found. Verify the barcode and carrier."));
     }
   }
   return <>
     <div className="page-head row">
-      <div><h1>扫码查询与对象工作台</h1>
-        <p className="muted">支持扫码枪连续回车扫描（卖家运单、出库运单、订单 QW、客户码 QCW/@QCW...@、包裹 P、实物 S/DSP、铅封 GS-、库位码），扫后直达对应作业上下文。</p></div>
+      <div><h1>{copy("扫码查询与对象工作台","Barcode Scan & Object Lookup")}</h1>
+        <p className="muted">{copy("支持扫码枪连续回车扫描（卖家运单、出库运单、订单 QW、客户码 QCW/@QCW...@、包裹 P、实物 S/DSP、铅封 GS-、库位码），扫后直达对应作业上下文。","Supports continuous barcode scanner input (seller waybills, outbound tracking, QW orders, QCW codes, P parcels, S/DSP items, GS- seals, bin codes) to jump straight to operations.")}</p></div>
       <div className="head-actions">
-        {canIntakeWrite&&<Link className="button primary sm" href="/wh/intake">收货入库台</Link>}
+        {canIntakeWrite&&<Link className="button primary sm" href="/wh/intake">{copy("收货入库台","Receiving Intake")}</Link>}
       </div>
     </div>
-    <Panel title="连续扫码 / 条码图像识别">
+    <Panel title={copy("连续扫码 / 条码图像识别","Continuous Scan / Barcode Image Decode")}>
       <div className="actions" style={{marginBottom:10}}>
         <button type="button" className="button sm" onClick={async()=>{
           setCameraNotice(undefined);
           if(typeof navigator==="undefined" || !navigator.mediaDevices?.getUserMedia) {
-            setCameraNotice("当前设备或浏览器未开放相机扫码权限，请使用扫码枪、上传条码图片或下方手动输入。");
+            setCameraNotice(copy("当前设备或浏览器未开放相机扫码权限，请使用扫码枪、上传条码图片或下方手动输入。","Camera scanning unavailable in this browser; use a hardware scanner, upload an image, or enter the code below."));
             return;
           }
           try {
             const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment"}});
             stream.getTracks().forEach(t=>t.stop());
-            setCameraNotice("相机权限已就绪，推荐使用蓝牙/USB 扫码枪直扫或上传条码照片自动识别。");
+            setCameraNotice(copy("相机权限已就绪，推荐使用蓝牙/USB 扫码枪直扫或上传条码照片自动识别。","Camera access ready; hardware scanner or barcode photo upload is recommended."));
           } catch {
-            setCameraNotice("未能获取相机权限，已切换为扫码枪/图片解码/手动输入模式。");
+            setCameraNotice(copy("未能获取相机权限，已切换为扫码枪/图片解码/手动输入模式。","Camera permission denied; switched to scanner/image upload/manual input."));
           }
-        }}>测试相机扫码</button>
+        }}>{copy("测试相机扫码","Test Camera Access")}</button>
       </div>
       {cameraNotice&&<p className="muted small" role="status">{cameraNotice}</p>}
       <form className="form inline-form" onSubmit={async e=>{
@@ -3555,20 +3759,20 @@ export function WarehouseScan({actor}:{actor?:Row}={}) {
         setScanText("");
         scanInputRef.current?.focus();
       }}>
-        <label>扫描或输入编码（自动清空以便连扫）
-          <input ref={scanInputRef} autoFocus name="scan_code" value={scanText} onChange={e=>setScanText(e.target.value)} placeholder="QW261121835 / QCW56084 / P86425 / S39204 / DSP / GS- / 库位 / 运单" required/>
+        <label>{copy("扫描或输入编码（自动清空以便连扫）","Scan or Enter Code (auto-clears)")}
+          <input ref={scanInputRef} autoFocus name="scan_code" value={scanText} onChange={e=>setScanText(e.target.value)} placeholder={copy("QW261121835 / QCW56084 / P86425 / S39204 / DSP / GS- / 库位 / 运单","QW... / QCW... / P... / S... / DSP... / GS- / Bin / Tracking")} required/>
         </label>
-        <label>承运商（运单歧义时选填）
+        <label>{copy("承运商（运单歧义时选填）","Carrier (if waybill ambiguous)")}
           <select value={scanCarrier} onChange={e=>setScanCarrier(e.target.value)}>
-            <option value="">自动识别</option>
-            {(carriers.data?.carriers??[]).map((c:Row)=><option key={c.code} value={c.code}>{c.labels["zh-CN"]??c.labels.en}</option>)}
+            <option value="">{copy("自动识别","Auto-detect")}</option>
+            {(carriers.data?.carriers??[]).map((c:Row)=><option key={c.code} value={c.code}>{isZh?(c.labels["zh-CN"]??c.labels.en):(c.labels.en??c.labels["zh-CN"])}</option>)}
           </select>
         </label>
-        <button type="submit" className="button primary">扫码定位</button>
+        <button type="submit" className="button primary">{copy("扫码定位","Lookup")}</button>
       </form>
-      <Form inline label="上传条码照片自动解码" run={async f=>{
+      <Form inline label={copy("上传条码照片自动解码","Decode Barcode Photo")} run={async f=>{
         const file=f.get("barcode_image");
-        if(!(file instanceof File)||!file.size) throw new Error("请选择包含 QR 或 Code-128 条码的图片。");
+        if(!(file instanceof File)||!file.size) throw new Error(copy("请选择包含 QR 或 Code-128 条码的图片。","Select an image containing a QR or Code-128 barcode."));
         const buf=await file.arrayBuffer();
         const bytes=new Uint8Array(buf);
         let binary="";
@@ -3576,13 +3780,13 @@ export function WarehouseScan({actor}:{actor?:Row}={}) {
         const res=await request("/staff/scan/decode-image","POST",{image_base64:btoa(binary)});
         if(res.scan_result) applyScanResult(res.scan_result);
         else if(res.decoded_code) await lookupScan(res.decoded_code);
-        else throw new Error("未能从该图像中识别出有效条码，请确认条码清晰度后手动补录编号。");
+        else throw new Error(copy("未能从该图像中识别出有效条码，请确认条码清晰度后手动补录编号。","Could not decode a valid barcode from that image; please verify clarity or enter the code manually."));
       }}>
-        <label>条码照片 (QR / Code-128)<FileInput name="barcode_image" accept="image/*"/></label>
+        <label>{copy("条码照片 (QR / Code-128)","Barcode Image (QR / Code-128)")}<FileInput name="barcode_image" accept="image/*"/></label>
       </Form>
       {scanErr&&<div className="notice" role="alert" style={{borderLeft:"4px solid #dc2626"}}>
         <p style={{margin:"0 0 6px"}}>{scanErr}</p>
-        {canIntakeWrite&&<Link className="button sm" href={"/wh/intake?"+new URLSearchParams(scanText?{tracking:scanText.trim()}:{})}>前往收货入库手动补录 / 登记隔离 →</Link>}
+        {canIntakeWrite&&<Link className="button sm" href={"/wh/intake?"+new URLSearchParams(scanText?{tracking:scanText.trim()}:{})}>{copy("前往收货入库手动补录 / 登记隔离 →","Open Receiving Intake to Log / Quarantine →")}</Link>}
       </div>}
       {match&&match.raw&&(()=>{
         const r=match.raw;
@@ -3596,43 +3800,43 @@ export function WarehouseScan({actor}:{actor?:Row}={}) {
               {match.link&&match.action&&<Link className="button primary" href={match.link}>{match.action} →</Link>}
             </div>
           </div>
-          {r.custody_state&&["disposed","outbound"].includes(r.custody_state)&&<p className="notice small"><Tag tone="gray">{label(r.custody_state)}</Tag> 该实物已出库或已处置完成，不得再次上架或补打内部标签。</p>}
+          {r.custody_state&&["disposed","outbound"].includes(r.custody_state)&&<p className="notice small"><Tag tone="gray">{label(r.custody_state,locale)}</Tag> {copy("该实物已出库或已处置完成，不得再次上架或补打内部标签。","This item is outbound or disposed and cannot be put away or relabeled.")}</p>}
           <div className="inline-workbench-grid">
-            {r.receiving_code&&<div className="task-ctx-cell"><small>客户专属码</small><strong className="code">{r.receiving_code}</strong></div>}
-            {r.order_number&&<div className="task-ctx-cell"><small>关联订单</small><strong className="code">{r.order_number}</strong></div>}
-            {r.package_code&&<div className="task-ctx-cell"><small>来源包裹</small><strong className="code">{r.package_code}</strong></div>}
-            {r.location&&<div className="task-ctx-cell"><small>当前库位</small><strong className="code">{r.location}</strong></div>}
-            {r.tracking_norm&&<div className="task-ctx-cell"><small>关联运单</small><strong className="code">{r.tracking_norm}</strong></div>}
-            {r.product_name&&<div className="task-ctx-cell"><small>商品 / 款号</small><strong>{r.product_name} {r.sku_code?`(${r.sku_code})`:""}</strong></div>}
-            {r.kind==="order"&&<div className="task-ctx-cell"><small>订单状态 / 数量口径</small><strong>{label(r.state)} · 预计 {r.expected_qty??0} / 实收 {r.logged_qty??0} / 核身 {r.identified_qty??0}</strong></div>}
-            {r.kind==="waybill"&&<div className="task-ctx-cell"><small>承运商 / 物流状态</small><strong>{r.carrier_code??"待识别"} · {r.transport_state?label(r.transport_state):"未查询"}</strong></div>}
-            {r.kind==="location"&&<div className="task-ctx-cell"><small>库位容量占用</small><strong>{ZONE_ZH[r.zone]??r.zone} · {r.occupied}/{r.capacity??"∞"} 件</strong></div>}
-            {r.kind==="reference_seal"&&<div className="task-ctx-cell"><small>铅封状态</small><strong>{label(r.state)} · 实物 {r.item_code}</strong></div>}
+            {r.receiving_code&&<div className="task-ctx-cell"><small>{copy("客户专属码","Customer Code")}</small><strong className="code">{r.receiving_code}</strong></div>}
+            {r.order_number&&<div className="task-ctx-cell"><small>{copy("关联订单","Order")}</small><strong className="code">{r.order_number}</strong></div>}
+            {r.package_code&&<div className="task-ctx-cell"><small>{copy("来源包裹","Parcel")}</small><strong className="code">{r.package_code}</strong></div>}
+            {r.location&&<div className="task-ctx-cell"><small>{copy("当前库位","Bin Location")}</small><strong className="code">{r.location}</strong></div>}
+            {r.tracking_norm&&<div className="task-ctx-cell"><small>{copy("关联运单","Waybill")}</small><strong className="code">{r.tracking_norm}</strong></div>}
+            {r.product_name&&<div className="task-ctx-cell"><small>{copy("商品 / 款号","Product / SKU")}</small><strong>{r.product_name} {r.sku_code?`(${r.sku_code})`:""}</strong></div>}
+            {r.kind==="order"&&<div className="task-ctx-cell"><small>{copy("订单状态 / 数量口径","Order State / Quantities")}</small><strong>{label(r.state,locale)} · {copy(`预计 ${r.expected_qty??0} / 实收 ${r.logged_qty??0} / 核身 ${r.identified_qty??0}`,`Exp ${r.expected_qty??0} / Rec ${r.logged_qty??0} / ID ${r.identified_qty??0}`)}</strong></div>}
+            {r.kind==="waybill"&&<div className="task-ctx-cell"><small>{copy("承运商 / 物流状态","Carrier / Transit")}</small><strong>{r.carrier_code??copy("待识别","Pending")} · {r.transport_state?label(r.transport_state,locale):copy("未查询","Unchecked")}</strong></div>}
+            {r.kind==="location"&&<div className="task-ctx-cell"><small>{copy("库位容量占用","Bin Occupancy")}</small><strong>{zoneLabel(r.zone)} · {r.occupied}/{r.capacity??"∞"} {copy("件","pcs")}</strong></div>}
+            {r.kind==="reference_seal"&&<div className="task-ctx-cell"><small>{copy("铅封状态","Seal State")}</small><strong>{label(r.state,locale)} · {copy("实物","Item")} {r.item_code}</strong></div>}
           </div>
           {r.kind==="package"&&Array.isArray(r.items_preview)&&r.items_preview.length>0&&<Table
-            headers={["包内实物预览（前 10 件）","身份状态","库位","操作"]}
+            headers={[copy("包内实物预览（前 10 件）","Parcel Items Preview (Top 10)"),copy("身份状态","Identity"),copy("库位","Bin"),copy("操作","Action")]}
             rows={r.items_preview.map((it:Row)=>[
               <span key="c" className="code">{it.code}</span>,
-              <Tag key="id" tone={it.identity_state==="identified"?"green":"yellow"}>{label(it.identity_state)}</Tag>,
+              <Tag key="id" tone={it.identity_state==="identified"?"green":"yellow"}>{label(it.identity_state,locale)}</Tag>,
               <span key="lc" className="code">{it.location??"—"}</span>,
-              canIntakeRead?<Link key="go" className="button sm" href={"/wh/samples/"+encodeURIComponent(it.code)}>详情</Link>:"—",
+              canIntakeRead?<Link key="go" className="button sm" href={"/wh/samples/"+encodeURIComponent(it.code)}>{copy("详情","Open")}</Link>:"—",
             ])}
           />}
           {r.kind==="location"&&<Table
-            headers={["库位内实物编码","库存与身份","关联订单","包裹","操作"]}
+            headers={[copy("库位内实物编码","Item Code"),copy("库存与身份","Custody & Identity"),copy("关联订单","Order"),copy("包裹","Parcel"),copy("操作","Actions")]}
             rows={(r.items??[]).map((it:Row)=>[
               <span key="c" className="code">{it.code}</span>,
-              <span key="s">{label(it.custody_state)} · {label(it.identity_state)}</span>,
+              <span key="s">{label(it.custody_state,locale)} · {label(it.identity_state,locale)}</span>,
               <span key="o" className="code">{it.order_number??"—"}</span>,
               <span key="p" className="code">{it.package_code??"—"}</span>,
               <div key="op" className="actions">
-                {canIntakeRead&&<Link className="button sm" href={"/wh/samples/"+encodeURIComponent(it.code)}>查看实物</Link>}
-                {canMove&&<Link className="button sm" href={"/wh/storage?"+new URLSearchParams({item:it.code})}>移位</Link>}
+                {canIntakeRead&&<Link className="button sm" href={"/wh/samples/"+encodeURIComponent(it.code)}>{copy("查看实物","View Item")}</Link>}
+                {canMove&&<Link className="button sm" href={"/wh/storage?"+new URLSearchParams({item:it.code})}>{copy("移位","Move")}</Link>}
               </div>,
             ])}
-            empty="当前库位内无在库登记实物。"
+            empty={copy("当前库位内无在库登记实物。","No items stored in this bin.")}
           />}
-          {(r.allowed_actions?.length??0)>0&&<p className="small muted" style={{margin:"8px 0 0"}}>当前岗位可执行动作：{r.allowed_actions.map((a:string)=>SCAN_ACTION_ZH[a]??a).join(" · ")}</p>}
+          {(r.allowed_actions?.length??0)>0&&<p className="small muted" style={{margin:"8px 0 0"}}>{copy("当前岗位可执行动作：","Permitted actions: ")}{r.allowed_actions.map(scanActionLabel).join(" · ")}</p>}
         </div>;
       })()}
     </Panel>
@@ -3640,11 +3844,14 @@ export function WarehouseScan({actor}:{actor?:Row}={}) {
 }
 
 function LabelPrintPanel({targetType,targetId,code}:{targetType:"package"|"item"|"location";targetId:string;code:string}) {
+  const { locale } = useLocale();
+  const isZh = locale === "zh-CN";
+  const copy = (zh: string, en: string) => (isZh ? zh : en);
   const [printed,setPrinted]=useState<{print_id:string;pdf_url:string;preview_png_url?:string;reprint:boolean;print_count:number;label_size?:string}>();
   const [verified,setVerified]=useState(false);
-  return <Panel title="内部标签打印与扫码回读">
-    <p className="muted">内部标签采用标准 ISO/IEC 18004 QR Code + ISO/IEC 15417 Code-128B 双码生成，仅含 <span className="code">{code}</span>，不含客户姓名、邮箱或外部地址。</p>
-    <Form inline label="打印 / 重打标签" run={async f=>{
+  return <Panel title={copy("内部标签打印与扫码回读","Internal Label Print & Readback Check")}>
+    <p className="muted">{copy("内部标签采用标准 ISO/IEC 18004 QR Code + ISO/IEC 15417 Code-128B 双码生成，仅含 ","Internal labels encode ISO/IEC 18004 QR + Code-128B containing only ")}<span className="code">{code}</span>{copy("，不含客户姓名、邮箱或外部地址。",", with no customer name, email, or external address.")}</p>
+    <Form inline label={copy("打印 / 重打标签","Print / Reprint Label")} run={async f=>{
       const reason=text(f,"reprint_reason");
       const labelSize=text(f,"label_size")||"standard_80x50";
       const res=await request("/staff/labels/print","POST",{
@@ -3663,28 +3870,31 @@ function LabelPrintPanel({targetType,targetId,code}:{targetType:"package"|"item"
       });
       setVerified(false);
     }}>
-      <Select name="label_size" label="标签尺寸" value="standard_80x50" choices={[
-        {id:"standard_80x50",label:"80×50mm 标准热敏标签"},
-        {id:"compact_50x30",label:"50×30mm 样品吊牌小签"},
-        {id:"shelf_100x60",label:"100×60mm 货架/外箱大签"},
+      <Select name="label_size" label={copy("标签尺寸","Label Size")} value="standard_80x50" choices={[
+        {id:"standard_80x50",label:copy("80×50mm 标准热敏标签","80×50mm Standard Thermal Label")},
+        {id:"compact_50x30",label:copy("50×30mm 样品吊牌小签","50×30mm Compact Sample Tag")},
+        {id:"shelf_100x60",label:copy("100×60mm 货架/外箱大签","100×60mm Shelf / Carton Label")},
       ]}/>
-      <Field name="reprint_reason" label="重打原因（首次打印可留空）" required={false}/>
+      <Field name="reprint_reason" label={copy("重打原因（首次打印可留空）","Reprint Reason (blank on first print)")} required={false}/>
     </Form>
     {printed&&<div className="notice" role="status">
-      <p>已生成标签（第 {printed.print_count} 次打印 · 规格 {printed.label_size??"standard_80x50"}） · <a href={"/api/v1/staff/labels/"+printed.print_id+"/file"} target="_blank" rel="noreferrer">打开标签 PDF</a> · <a href={"/api/v1/staff/labels/"+printed.print_id+"/preview.png"} target="_blank" rel="noreferrer">打开条码 PNG</a></p>
-      <img src={"/api/v1/staff/labels/"+printed.print_id+"/preview.png"} alt={`条码预览 ${code}`} style={{maxWidth:320,border:"1px solid #cbd5e1",borderRadius:6,marginTop:6}}/>
+      <p>{copy(`已生成标签（第 ${printed.print_count} 次打印 · 规格 ${printed.label_size??"standard_80x50"}）`,`Generated label (print #${printed.print_count} · ${printed.label_size??"standard_80x50"})`)} · <a href={"/api/v1/staff/labels/"+printed.print_id+"/file"} target="_blank" rel="noreferrer">{copy("打开标签 PDF","Open PDF")}</a> · <a href={"/api/v1/staff/labels/"+printed.print_id+"/preview.png"} target="_blank" rel="noreferrer">{copy("打开条码 PNG","Open PNG")}</a></p>
+      <img src={"/api/v1/staff/labels/"+printed.print_id+"/preview.png"} alt={copy(`条码预览 ${code}`,`Barcode preview ${code}`)} style={{maxWidth:320,border:"1px solid #cbd5e1",borderRadius:6,marginTop:6}}/>
     </div>}
-    <Form inline label="回读核验标签" run={async f=>{
+    <Form inline label={copy("回读核验标签","Verify Label Scanback")} run={async f=>{
       await request("/staff/labels/verify","POST",{expected_code:code,scanned_code:text(f,"scanned_code")});
       setVerified(true);
     }}>
-      <label>请扫码枪扫入贴好后的标签码以核验一致<input name="scanned_code" placeholder={`扫入 ${code}`} required/></label>
+      <label>{copy("请扫码枪扫入贴好后的标签码以核验一致","Scan applied label to confirm readback")}<input name="scanned_code" placeholder={copy(`扫入 ${code}`,`Scan ${code}`)} required/></label>
     </Form>
-    {verified&&<p className="notice" role="status">标签回读核验通过：<span className="code">{code}</span></p>}
+    {verified&&<p className="notice" role="status">{copy("标签回读核验通过：","Label readback verified: ")}<span className="code">{code}</span></p>}
   </Panel>;
 }
 
 export function WarehousePackageView({code,actor}:{code:string;actor?:Row}) {
+  const { locale } = useLocale();
+  const isZh = locale === "zh-CN";
+  const copy = (zh: string, en: string) => (isZh ? zh : en);
   const {data,error,reload}=useLoad("/staff/packages/by-code/"+code);
   const [itemSearch,setItemSearch]=useState("");
   const [itemPage,setItemPage]=useState(1);
@@ -3707,51 +3917,65 @@ export function WarehousePackageView({code,actor}:{code:string;actor?:Row}) {
   const inTransitCount=Number(data?.intake_context?.in_transit_advices_count??0);
   const unreceivedGap=data?.intake_context?.remaining_unreceived_qty??Math.max(0,(data?.intake_context?.total_declared_qty??0)-(data?.intake_context?.cumulative_received_qty??0));
   return <>
-    <div className="page-head row"><div><p className="eyebrow">WAREHOUSE / PACKAGE RECORD</p><h1>包裹详情</h1>
+    <div className="page-head row"><div><p className="eyebrow">WAREHOUSE / PACKAGE RECORD</p><h1>{copy("包裹详情","Parcel Details")}</h1>
       <p className="code">{code}</p></div>
       <div className="head-actions">
-        {parcel&&canIntakeWrite&&parcel.state!=="quarantined"&&<Link className="button primary" href={"/wh/intake?package="+parcel.id+"#intake-unpack"}>打开拆包登记</Link>}
-        <Link className="button" href="/wh/packages">返回包裹列表</Link>
+        {parcel&&canIntakeWrite&&parcel.state!=="quarantined"&&<Link className="button primary" href={"/wh/intake?package="+parcel.id+"#intake-unpack"}>{copy("打开拆包登记","Open Unpack Desk")}</Link>}
+        <Link className="button" href="/wh/packages">{copy("返回包裹列表","Back to Parcels")}</Link>
       </div></div>
-    {!canIntakeWrite&&<div className="notice" style={{marginBottom:12}}><strong>只读监督模式：</strong>收货拆包、包裹隔离与库位操作仅限收货员（receiver）及仓库主管（warehouse_admin）执行。</div>}
-    {error&&<><ErrorBlock error={error}/><button type="button" onClick={reload}>重试</button></>}
-    {!data&&!error&&<p role="status">正在读取包裹…</p>}
+    {!canIntakeWrite&&<div className="notice" style={{marginBottom:12}}><strong>{copy("只读监督模式：","Read-only view:")}</strong> {copy("收货拆包、包裹隔离与库位操作仅限收货员（receiver）及仓库主管（warehouse_admin）执行。","Receiving, unpacking, quarantine, and bin operations require receiver or warehouse_admin role.")}</div>}
+    {error&&<><ErrorBlock error={error}/><button type="button" onClick={reload}>{copy("重试","Retry")}</button></>}
+    {!data&&!error&&<p role="status">{copy("正在读取包裹…","Loading parcel…")}</p>}
     {data&&parcel&&<>
-      {parcel.late_sample_review&&<Panel title="对比检迟到包裹核验" subtitle={`工单 ${parcel.late_sample_review}。核对外箱证据、收件码和原委托后再放行拆包。`}>
-        {canIntakeWrite&&<Form label="核验通过并转拆包" idempotent run={async(fields,key)=>{
+      {parcel.late_sample_review&&<Panel title={copy("对比检迟到包裹核验","Late Compare Sample Verification")} subtitle={copy(`工单 ${parcel.late_sample_review}。核对外箱证据、收件码和原委托后再放行拆包。`,`Case ${parcel.late_sample_review}. Verify carton evidence, receiving code, and order scope before releasing for unpack.`)}>
+        {canIntakeWrite&&<Form label={copy("核验通过并转拆包","Approve & Release for Unpack")} idempotent run={async(fields,key)=>{
           await request(`/staff/packages/${parcel.id}/late-sample-review`,"POST",{revision:parcel.revision,reason:text(fields,"reason")},key);
           reload();
-        }}><label>核验依据（必填）<textarea name="reason" required minLength={4} maxLength={1000}/></label></Form>}
+        }}><label>{copy("核验依据（必填）","Verification Reason (required)")}<textarea name="reason" required minLength={4} maxLength={1000}/></label></Form>}
       </Panel>}
       <div className="ops-columns">
-        <Panel title="仓库实收与外箱证据">
+        <Panel title={copy("仓库实收与外箱证据","Warehouse Intake & Outer Box Evidence")}>
           <dl className="location-facts">
-            <div><dt>包裹状态</dt><dd><Tag>{label(parcel.state)}</Tag></dd></div>
-            <div><dt>外箱状况</dt><dd><Tag tone={parcel.outer_condition&&parcel.outer_condition!=="intact"?"red":"green"}>{label(parcel.outer_condition??"intact")}</Tag></dd></div>
-            <div><dt>实际入仓时间</dt><dd>{stamp(parcel.received_at)}</dd></div>
-            <div><dt>实收件数</dt><dd>{parcel.received_quantity} 件</dd></div>
-            <div><dt>外箱实重</dt><dd>{parcel.weight_g==null?"未记录":parcel.weight_g+" 克"}</dd></div>
-            <div><dt>存放库位</dt><dd className="code">{parcel.location_code??"未设定"}</dd></div>
-            <div><dt>客户收件码</dt><dd className="code">{parcel.receiving_code??"待核验"}</dd></div>
-            <div><dt>关联委托</dt><dd className="code">{parcel.order_numbers.join("、")||"尚未关联"}</dd></div>
-            {parcel.outer_media_ids?.length>0&&<div><dt>入库外箱实拍照</dt><dd><MediaButton ids={parcel.outer_media_ids} label={`查看外箱照 (${parcel.outer_media_ids.length})`}/></dd></div>}
-            {parcel.open_media_ids?.length>0&&<div><dt>开箱清点照</dt><dd><MediaButton ids={parcel.open_media_ids} label={`查看开箱照 (${parcel.open_media_ids.length})`}/></dd></div>}
-            {parcel.condition_note&&<div><dt>外箱异常与隔离说明</dt><dd>{parcel.condition_note}</dd></div>}
+            <div><dt>{copy("包裹状态","Parcel State")}</dt><dd><Tag>{label(parcel.state,locale)}</Tag></dd></div>
+            <div><dt>{copy("外箱状况","Outer Condition")}</dt><dd><Tag tone={parcel.outer_condition&&parcel.outer_condition!=="intact"?"red":"green"}>{label(parcel.outer_condition??"intact",locale)}</Tag></dd></div>
+            <div><dt>{copy("实际入仓时间","Received At")}</dt><dd>{stamp(parcel.received_at,true,locale)}</dd></div>
+            <div><dt>{copy("实收件数","Received Qty")}</dt><dd>{copy(`${parcel.received_quantity} 件`,`${parcel.received_quantity} pcs`)}</dd></div>
+            <div><dt>{copy("外箱实重","Carton Weight")}</dt><dd>{parcel.weight_g==null?copy("未记录","Unrecorded"):`${parcel.weight_g} g`}</dd></div>
+            <div><dt>{copy("存放库位","Bin Location")}</dt><dd className="code">{parcel.location_code??copy("未设定","Unassigned")}</dd></div>
+            <div><dt>{copy("客户收件码","Receiving Code")}</dt><dd className="code">{parcel.receiving_code??copy("待核验","Pending")}</dd></div>
+            <div><dt>{copy("关联委托","Linked Orders")}</dt><dd className="code">{parcel.order_numbers.join(isZh?"、":", ")||copy("尚未关联","Unlinked")}</dd></div>
+            {parcel.outer_media_ids?.length>0&&<div><dt>{copy("入库外箱实拍照","Outer Carton Photos")}</dt><dd><MediaButton ids={parcel.outer_media_ids} label={copy(`查看外箱照 (${parcel.outer_media_ids.length})`,`View Outer Photos (${parcel.outer_media_ids.length})`)}/></dd></div>}
+            {parcel.open_media_ids?.length>0&&<div><dt>{copy("开箱清点照","Unpack Photos")}</dt><dd><MediaButton ids={parcel.open_media_ids} label={copy(`查看开箱照 (${parcel.open_media_ids.length})`,`View Unpack Photos (${parcel.open_media_ids.length})`)}/></dd></div>}
+            {parcel.condition_note&&<div><dt>{copy("外箱异常与隔离说明","Condition & Quarantine Note")}</dt><dd>{parcel.condition_note}</dd></div>}
           </dl>
         </Panel>
-        <Panel title="承运商运输">
-          <p>卖家运单 <strong className="code">{parcel.tracking_norm??"尚无运单"}</strong></p>
-          {parcel.tracking_norm&&<p>{label(parcel.transport_state)} · {label(parcel.sync_state)}</p>}
+        <Panel title={copy("承运商运输","Carrier Tracking")}>
+          <p>{copy("卖家运单","Seller Waybill")} <strong className="code">{parcel.tracking_norm??copy("尚无运单","No waybill")}</strong></p>
+          {parcel.tracking_norm&&<p>{label(parcel.transport_state,locale)} · {label(parcel.sync_state,locale)}</p>}
           {parcel.tracking_events?.length?<ol className="timeline">{parcel.tracking_events.map((event:Row)=>
-            <li key={event.id}>{stamp(event.occurred_at)} · {event.text}</li>)}</ol>:<Empty>暂无承运商中文轨迹。</Empty>}
+            <li key={event.id}>{stamp(event.occurred_at,true,locale)} · {event.text}</li>)}</ol>:<Empty>{copy("暂无承运商轨迹。","No carrier events recorded.")}</Empty>}
         </Panel>
       </div>
-      {data.intake_context&&data.intake_context.orders?.length>0&&<Panel title="SKU 数量汇总与到货差额对照">
+      {data.intake_context&&data.intake_context.orders?.length>0&&<Panel title={copy("SKU 数量汇总与到货差额对照","SKU Quantity & Arrival Gap Summary")}>
         <p className="small muted">
-          订单申报总件数：<strong>{data.intake_context.total_declared_qty}</strong> 件 · 仓库累计实收：<strong>{data.intake_context.cumulative_received_qty}</strong> 件 · {inTransitCount>0?<>仍差在途件数：<strong>{unreceivedGap}</strong> 件（在途未到仓运单 {inTransitCount} 单）</>:<>全部预报运单已到仓 · 实收差额：<strong>{unreceivedGap}</strong> 件</>}
+          {copy(
+            `订单申报总件数：${data.intake_context.total_declared_qty} 件 · 仓库累计实收：${data.intake_context.cumulative_received_qty} 件`,
+            `Declared qty: ${data.intake_context.total_declared_qty} pcs · Cumulative received: ${data.intake_context.cumulative_received_qty} pcs`,
+          )} · {inTransitCount>0
+            ? copy(`仍差在途件数：${unreceivedGap} 件（在途未到仓运单 ${inTransitCount} 单）`,`Remaining in-transit gap: ${unreceivedGap} pcs (${inTransitCount} waybill(s) in transit)`)
+            : copy(`全部预报运单已到仓 · 实收差额：${unreceivedGap} 件`,`All advised waybills arrived · Receipt gap: ${unreceivedGap} pcs`)}
         </p>
         <Table
-          headers={["订单号","品名 / SKU","颜色 / 尺码","供应商","预计","已关联","待核身","确认短少"]}
+          headers={[
+            copy("订单号","Order"),
+            copy("品名 / SKU","Product / SKU"),
+            copy("颜色 / 尺码","Color / Size"),
+            copy("供应商","Supplier"),
+            copy("预计","Expected"),
+            copy("已关联","Linked"),
+            copy("待核身","Unidentified"),
+            copy("确认短少","Shortage"),
+          ]}
           rows={skuGroups.map((sg:Row)=>[
             <span key="o" className="code">{sg.order_public_no}</span>,
             <span key="s">{sg.product_name||"—"} {sg.sku_code?<span className="code">({sg.sku_code})</span>:null}</span>,
@@ -3759,25 +3983,31 @@ export function WarehousePackageView({code,actor}:{code:string;actor?:Row}) {
             sg.supplier_alias||"—",
             sg.expected_qty,sg.arrived_qty,sg.unidentified_pending_qty??0,sg.missing_qty??0,
           ])}
-          empty="暂无客户 SKU 汇总。"
+          empty={copy("暂无客户 SKU 汇总。","No customer SKU breakdown.")}
         />
         {(data.intake_context.declared_items?.length??0)>0&&<details style={{marginTop:8}}>
-          <summary className="small" style={{cursor:"pointer"}}>展开客户逐件申报位置槽位 ({data.intake_context.declared_items.length})</summary>
+          <summary className="small" style={{cursor:"pointer"}}>{copy(`展开客户逐件申报位置槽位 (${data.intake_context.declared_items.length})`,`Expand Declared Position Slots (${data.intake_context.declared_items.length})`)}</summary>
           <Table
-            headers={["订单号 / 位置","款号","颜色 / 尺码","申报运单","当前绑定实物"]}
+            headers={[
+              copy("订单号 / 位置","Order / Slot"),
+              copy("款号","Style"),
+              copy("颜色 / 尺码","Color / Size"),
+              copy("申报运单","Advised Waybill"),
+              copy("当前绑定实物","Bound Item"),
+            ]}
             rows={data.intake_context.declared_items.slice(0,50).map((di:Row)=>[
               <span key="p" className="code">{di.order_public_no} #{di.position}</span>,
               <span key="s" className="code">{di.sample_code??"—"}</span>,
               [di.color,di.size].filter(Boolean).join(" / ")||"—",
               <span key="t" className="code">{di.declared_tracking_no??"—"}</span>,
-              di.bound_item_code?<Link key="b" className="code" href={"/wh/samples/"+encodeURIComponent(di.bound_item_code)}>{di.bound_item_code}</Link>:<Tag key="b" tone="yellow">待绑定</Tag>,
+              di.bound_item_code?<Link key="b" className="code" href={"/wh/samples/"+encodeURIComponent(di.bound_item_code)}>{di.bound_item_code}</Link>:<Tag key="b" tone="yellow">{copy("待绑定","Unbound")}</Tag>,
             ])}
           />
         </details>}
       </Panel>}
-      {canBindOwner&&parcel.state==="unmatched"&&<Panel title="无预报包裹归属核验">
-        <p className="muted">若外箱面单写有客户专属收件码（如 QCW56084 或 @QCW56084@），上传面单标签照并核验绑定归属。</p>
-        <Form label="核验面单并绑定客户" run={async f=>{
+      {canBindOwner&&parcel.state==="unmatched"&&<Panel title={copy("无预报包裹归属核验","Unmatched Parcel Ownership Binding")}>
+        <p className="muted">{copy("若外箱面单写有客户专属收件码（如 QCW56084 或 @QCW56084@），上传面单标签照并核验绑定归属。","If the shipping label shows a customer receiving code (e.g. QCW56084), upload a label photo and bind ownership.")}</p>
+        <Form label={copy("核验面单并绑定客户","Verify Label & Bind Customer")} run={async f=>{
           const proof=await upload(f.get("photo"),"label_photo");
           await request("/staff/packages/"+parcel.id+"/bind-owner","POST",{
             revision:parcel.revision,
@@ -3787,57 +4017,70 @@ export function WarehousePackageView({code,actor}:{code:string;actor?:Row}) {
           });
           reload();
         }}>
-          <Field name="receiving_code" label="面单上的客户专属收件码"/>
-          <Field name="reason" label="核验依据说明"/>
-          <Photo label="面单收件码核对照"/>
+          <Field name="receiving_code" label={copy("面单上的客户专属收件码","Receiving Code on Label")}/>
+          <Field name="reason" label={copy("核验依据说明","Verification Reason")}/>
+          <Photo label={copy("面单收件码核对照","Label Verification Photo")}/>
         </Form>
       </Panel>}
-      {canIntakeWrite&&(parcel.state!=="quarantined"||parcel.late_sample_review)&&<Panel title="禁限品与异常包裹隔离">
+      {canIntakeWrite&&(parcel.state!=="quarantined"||parcel.late_sample_review)&&<Panel title={copy("禁限品与异常包裹隔离","Prohibited & Exception Parcel Quarantine")}>
         <details className="card">
-          <summary>登记为禁限品或拒收异常并转入隔离区（Quarantine）</summary>
-          <Form label="确认转入隔离区" run={async f=>{
+          <summary>{copy("登记为禁限品或拒收异常并转入隔离区（Quarantine）","Flag Restricted/Exception & Move to Quarantine")}</summary>
+          <Form label={copy("确认转入隔离区","Confirm Quarantine")} run={async f=>{
             await request("/staff/packages/"+parcel.id+"/quarantine","POST",{
               revision:parcel.revision,
               reason:text(f,"reason"),
             });
             reload();
           }}>
-            <Field name="reason" label="禁限品或异常原因"/>
+            <Field name="reason" label={copy("禁限品或异常原因","Restricted / Exception Reason")}/>
           </Form>
         </details>
       </Panel>}
       {canPrintLabels&&parcel.state!=="quarantined"&&<LabelPrintPanel targetType="package" targetId={parcel.id} code={parcel.code}/>}
-      <Panel title={`拆包实物明细 (${pkgItems.length} 件)`}>
+      <Panel title={copy(`拆包实物明细 (${pkgItems.length} 件)`,`Unpacked Items (${pkgItems.length})`)}>
         <div className="admin-toolbar" style={{marginBottom:10}}>
-          <label>筛选包内实物编号 / 库位 / SKU
-            <input type="search" value={itemSearch} onChange={e=>{setItemSearch(e.target.value);setItemPage(1);}} placeholder="S-... / DSP-... / 库位"/>
+          <label>{copy("筛选包内实物编号 / 库位 / SKU","Filter by Item Code / Bin / SKU")}
+            <input type="search" value={itemSearch} onChange={e=>{setItemSearch(e.target.value);setItemPage(1);}} placeholder={copy("S-... / DSP-... / 库位","S-... / DSP-... / Bin")}/>
           </label>
           {pkgItemTotalPages>1&&<div className="actions">
-            <button type="button" className="button sm" disabled={pkgItemCurPage<=1} onClick={()=>setItemPage(pkgItemCurPage-1)}>上一页</button>
-            <span className="small muted">第 {pkgItemCurPage} / {pkgItemTotalPages} 页</span>
-            <button type="button" className="button sm" disabled={pkgItemCurPage>=pkgItemTotalPages} onClick={()=>setItemPage(pkgItemCurPage+1)}>下一页</button>
+            <button type="button" className="button sm" disabled={pkgItemCurPage<=1} onClick={()=>setItemPage(pkgItemCurPage-1)}>{copy("上一页","Previous")}</button>
+            <span className="small muted">{copy(`第 ${pkgItemCurPage} / ${pkgItemTotalPages} 页`,`Page ${pkgItemCurPage} / ${pkgItemTotalPages}`)}</span>
+            <button type="button" className="button sm" disabled={pkgItemCurPage>=pkgItemTotalPages} onClick={()=>setItemPage(pkgItemCurPage+1)}>{copy("下一页","Next")}</button>
           </div>}
         </div>
-        <Table headers={["实物码","类型","身份/库存状态","质检阶段","当前位置","操作"]} rows={pkgItemSlice.map((item:Row)=>[
+        <Table headers={[
+          copy("实物码","Item Code"),
+          copy("类型","Kind"),
+          copy("身份/库存状态","Identity / Custody"),
+          copy("质检阶段","QC Stage"),
+          copy("当前位置","Bin"),
+          copy("操作","Action"),
+        ]} rows={pkgItemSlice.map((item:Row)=>[
           <span key="c" className="code">{item.code}</span>,
-          item.parent_item_id?"套装组件":"主件",
-          `${label(item.identity_state)} · ${label(item.custody_state)}`,
-          <Tag key="qc" tone={item.inspection_stage==="in_inspection"?"yellow":item.inspection_stage==="inspected"?"green":"gray"}>{label(item.inspection_stage??"pending")}</Tag>,
+          item.parent_item_id?copy("套装组件","Suit Component"):copy("主件","Main Unit"),
+          `${label(item.identity_state,locale)} · ${label(item.custody_state,locale)}`,
+          <Tag key="qc" tone={item.inspection_stage==="in_inspection"?"yellow":item.inspection_stage==="inspected"?"green":"gray"}>{label(item.inspection_stage??"pending",locale)}</Tag>,
           item.location??"—",
-          <Link key="go" href={"/wh/samples/"+encodeURIComponent(item.code)}>核对实物</Link>,
-        ])} empty="尚未登记包内实物。"/>
+          <Link key="go" href={"/wh/samples/"+encodeURIComponent(item.code)}>{copy("核对实物","Inspect Item")}</Link>,
+        ])} empty={copy("尚未登记包内实物。","No unpacked items yet.")}/>
       </Panel>
-      <Panel title={`包裹与包内件操作历史 (${(data.history??[]).length})`}>
+      <Panel title={copy(`包裹与包内件操作历史 (${(data.history??[]).length})`,`Parcel & Item History (${(data.history??[]).length})`)}>
         <Table
-          headers={["时间","操作动作","实物码","原库位 → 目标库位","操作人"]}
+          headers={[
+            copy("时间","Timestamp"),
+            copy("操作动作","Action"),
+            copy("实物码","Item Code"),
+            copy("原库位 → 目标库位","From → To Bin"),
+            copy("操作人","Operator"),
+          ]}
           rows={(data.history??[]).map((h:Row)=>[
-            stamp(h.created_at),
+            stamp(h.created_at,true,locale),
             h.action,
-            h.item_code?<span className="code">{h.item_code}</span>:"包裹级",
+            h.item_code?<span className="code">{h.item_code}</span>:copy("包裹级","Parcel-level"),
             [h.from_location,h.to_location].some(Boolean)?`${h.from_location??"—"} → ${h.to_location??"—"}`:"—",
             h.actor_name??"—",
           ])}
-          empty="暂无历史记录。"
+          empty={copy("暂无历史记录。","No history recorded.")}
         />
       </Panel>
     </>}
@@ -3845,6 +4088,9 @@ export function WarehousePackageView({code,actor}:{code:string;actor?:Row}) {
 }
 
 function ItemIdentity({data,actor,onSave}:{data:Row;actor?:Row;onSave:()=>void}) {
+  const { locale } = useLocale();
+  const isZh = locale === "zh-CN";
+  const copy = (zh: string, en: string) => (isZh ? zh : en);
   const {item}=data;
   const positions:Row[]=data.positions;
   const canIntakeWrite=Boolean(!actor?.roles || actor.roles.some((r:string)=>["receiver","warehouse_admin"].includes(r)));
@@ -3868,51 +4114,52 @@ function ItemIdentity({data,actor,onSave}:{data:Row;actor?:Row;onSave:()=>void})
   const storageEvents:Row[]=data.storage_events??[];
   const inspectionTasks:Row[]=data.inspection_tasks??[];
   const activeTickets:Row[]=data.active_tickets??[];
+  const ticketStateMap:Record<string,[string,string]>={open:["待处理","Open"],in_progress:["跟进中","In progress"],waiting_customer:["待客户回复","Awaiting customer"],resolved:["已解决","Resolved"],closed:["已结案","Closed"]};
   return <>
-    {!canIntakeWrite&&<div className="notice" style={{marginBottom:12}}><strong>只读监督模式：</strong>实物核身确认、绑定委托、解绑与违禁隔离仅限收货员（receiver）或仓库主管（warehouse_admin）执行；当前账号仅查看关联状态与证据。</div>}
+    {!canIntakeWrite&&<div className="notice" style={{marginBottom:12}}><strong>{copy("只读监督模式：","Read-only view:")}</strong> {copy("实物核身确认、绑定委托、解绑与违禁隔离仅限收货员（receiver）或仓库主管（warehouse_admin）执行；当前账号仅查看关联状态与证据。","Item verification, order binding, unassigning, and quarantine require receiver or warehouse_admin permissions.")}</div>}
     <div className="task-ctx-grid" style={{marginBottom:12}}>
-      <div className="task-ctx-cell"><small>实物编码 / 保管状态</small><strong className="code">{item.code} · {label(item.custody_state)}</strong></div>
-      <div className="task-ctx-cell"><small>核身 / 质检状态</small><span><Tag tone={item.identity_state==="identified"?"green":item.identity_state==="quarantined"?"red":"yellow"}>{label(item.identity_state)}</Tag> <Tag tone={item.inspection_stage==="inspected"?"green":"outline"}>{item.inspection_stage==="inspected"?"已质检":item.inspection_stage==="in_progress"?"质检中":"待质检"}</Tag></span></div>
-      <div className="task-ctx-cell"><small>来源包裹与运单</small><span><Link className="code" href={"/wh/packages/"+encodeURIComponent(item.package_code)}>{item.package_code}</Link>{item.source_tracking_no?<> · <span className="code">{item.source_tracking_no}</span></>:""}</span></div>
-      <div className="task-ctx-cell"><small>客户 / 订单 / 服务</small><span><strong className="code">{item.customer_receiving_code??"无主待核验"}</strong>{item.order_number?<> · <span className="code">{item.order_number}</span></>:" · 未绑单"}{item.service_title?` (${item.service_title["zh-CN"]??item.service_title.en})`:""}</span></div>
-      <div className="task-ctx-cell"><small>当前库位 / 免费保管至</small><strong className="code">{item.location??"未上架"}{item.location_zone?` (${item.location_zone})`:""} · {stamp(item.storage_until)}</strong></div>
-      <div className="task-ctx-cell"><small>冻结 / 处置去向</small><span>{item.handling_hold?<Tag tone="red">冻结：{item.handling_hold}</Tag>:item.active_disposition?<Tag tone="yellow">{item.active_disposition.action} · {item.active_disposition.state}</Tag>:"正常在库"}</span></div>
+      <div className="task-ctx-cell"><small>{copy("实物编码 / 保管状态","Item Code / Custody")}</small><strong className="code">{item.code} · {label(item.custody_state,locale)}</strong></div>
+      <div className="task-ctx-cell"><small>{copy("核身 / 质检状态","Identity / QC Stage")}</small><span><Tag tone={item.identity_state==="identified"?"green":item.identity_state==="quarantined"?"red":"yellow"}>{label(item.identity_state,locale)}</Tag> <Tag tone={item.inspection_stage==="inspected"?"green":"outline"}>{item.inspection_stage==="inspected"?copy("已质检","Inspected"):item.inspection_stage==="in_progress"?copy("质检中","Inspecting"):copy("待质检","Pending QC")}</Tag></span></div>
+      <div className="task-ctx-cell"><small>{copy("来源包裹与运单","Source Parcel & Waybill")}</small><span><Link className="code" href={"/wh/packages/"+encodeURIComponent(item.package_code)}>{item.package_code}</Link>{item.source_tracking_no?<> · <span className="code">{item.source_tracking_no}</span></>:""}</span></div>
+      <div className="task-ctx-cell"><small>{copy("客户 / 订单 / 服务","Customer / Order / Service")}</small><span><strong className="code">{item.customer_receiving_code??copy("无主待核验","Unclaimed")}</strong>{item.order_number?<> · <span className="code">{item.order_number}</span></>:copy(" · 未绑单"," · Unassigned")}{item.service_title?` (${isZh?(item.service_title["zh-CN"]??item.service_title.en):(item.service_title.en??item.service_title["zh-CN"])})`:""}</span></div>
+      <div className="task-ctx-cell"><small>{copy("当前库位 / 免费保管至","Bin Location / Free Storage Until")}</small><strong className="code">{item.location??copy("未上架","Not put away")}{item.location_zone?` (${item.location_zone})`:""} · {stamp(item.storage_until,true,locale)}</strong></div>
+      <div className="task-ctx-cell"><small>{copy("冻结 / 处置去向","Hold / Disposition")}</small><span>{item.handling_hold?<Tag tone="red">{copy("冻结：","Hold: ")}{item.handling_hold}</Tag>:item.active_disposition?<Tag tone="yellow">{item.active_disposition.action} · {item.active_disposition.state}</Tag>:copy("正常在库","Normal Custody")}</span></div>
     </div>
-    {item.components?.length>0&&<p className="small">包含套装组件：{item.components.map((c:Row)=>c.code).join("、")}</p>}
+    {item.components?.length>0&&<p className="small">{copy("包含套装组件：","Suit components: ")}{item.components.map((c:Row)=>c.code).join(isZh?"、":", ")}</p>}
     {(item.is_reference_sample||item.reference_sample_state)&&<div className="notice" style={{marginBottom:10}}>
-      <Tag tone="yellow">确认样记录 ({item.reference_sample_state})</Tag> 铅封号 <span className="code">{item.reference_seal_code??"—"}</span> · 到期 {stamp(item.reference_expires_at)} {item.reference_in_use?" · 当前正被批次引用锁定中":""}
+      <Tag tone="yellow">{copy("确认样记录","Golden Sample")} ({item.reference_sample_state})</Tag> {copy("铅封号","Seal Code")} <span className="code">{item.reference_seal_code??"—"}</span> · {copy("到期","Expires")} {stamp(item.reference_expires_at,true,locale)} {item.reference_in_use?copy(" · 当前正被批次引用锁定中"," · Currently locked by batch"):""}
       {item.reference_zone_warning&&<p className="bad" style={{margin:"4px 0 0"}}>{item.reference_zone_warning}</p>}
     </div>}
-    {!item.ownership_verified&&<p className="notice">待核验客户归属。完成认领后才能关联委托。</p>}
+    {!item.ownership_verified&&<p className="notice">{copy("待核验客户归属。完成认领后才能关联委托。","Pending customer ownership verification before binding to an order.")}</p>}
     {item.declared_fields&&<div className="card">
-      <strong>客户委托申报与实物标签核对依据（位置 #{item.expected_position}）</strong>
+      <strong>{copy(`客户委托申报与实物标签核对依据（位置 #${item.expected_position}）`,`Customer Declaration vs Physical Label Check (Slot #${item.expected_position})`)}</strong>
       <p className="small">
-        品名：{item.declared_summary?.product_name||"—"} · 款号：<span className="code">{item.declared_summary?.sample_code||item.declared_fields.sample_code||"—"}</span> · 颜色：{item.declared_summary?.color||item.declared_fields.color_declared||"—"} · 尺码：{item.declared_summary?.size||item.declared_fields.size_label||"—"} · 供应商：{item.declared_summary?.supplier_alias||item.declared_fields.supplier_alias||"—"}
+        {copy("品名：","Product: ")}{item.declared_summary?.product_name||"—"} · {copy("款号：","Style: ")}<span className="code">{item.declared_summary?.sample_code||item.declared_fields.sample_code||"—"}</span> · {copy("颜色：","Color: ")}{item.declared_summary?.color||item.declared_fields.color_declared||"—"} · {copy("尺码：","Size: ")}{item.declared_summary?.size||item.declared_fields.size_label||"—"} · {copy("供应商：","Supplier: ")}{item.declared_summary?.supplier_alias||item.declared_fields.supplier_alias||"—"}
       </p>
-      {item.actual_label_info&&<p className="small muted">实际吊牌核对：尺码 {item.actual_label_info.size_label??"—"} · 颜色 {item.actual_label_info.color_found??"—"}</p>}
-      {(item.label_media_ids?.length??0)>0&&<MediaButton ids={item.label_media_ids} label={`查看标签/实物证据照 (${item.label_media_ids.length})`}/>}
-      {item.declared_fields.mismatch_note&&<p className="bad small">当前登记不符：{item.declared_fields.mismatch_note}</p>}
+      {item.actual_label_info&&<p className="small muted">{copy(`实际吊牌核对：尺码 ${item.actual_label_info.size_label??"—"} · 颜色 ${item.actual_label_info.color_found??"—"}`,`Measured label tags: Size ${item.actual_label_info.size_label??"—"} · Color ${item.actual_label_info.color_found??"—"}`)}</p>}
+      {(item.label_media_ids?.length??0)>0&&<MediaButton ids={item.label_media_ids} label={copy(`查看标签/实物证据照 (${item.label_media_ids.length})`,`View Label/Item Photos (${item.label_media_ids.length})`)}/>}
+      {item.declared_fields.mismatch_note&&<p className="bad small">{copy("当前登记不符：","Logged mismatch: ")}{item.declared_fields.mismatch_note}</p>}
     </div>}
     {inspectionTasks.length>0&&<div className="card">
-      <strong>关联质检任务 ({inspectionTasks.length})</strong>
+      <strong>{copy("关联质检任务","Linked QC Tasks")} ({inspectionTasks.length})</strong>
       <div className="actions" style={{marginTop:6,flexWrap:"wrap"}}>
-        {inspectionTasks.map((t:Row)=><Link key={t.id} className="button sm" href={`/wh/task/${t.id}`}>任务 #{t.id.slice(0,8)} · {label(t.state)} ({t.assignee_name??"待领取"}) →</Link>)}
+        {inspectionTasks.map((t:Row)=><Link key={t.id} className="button sm" href={`/wh/task/${t.id}`}>{copy("任务","Task")} #{t.id.slice(0,8)} · {label(t.state,locale)} ({t.assignee_name??copy("待领取","Unclaimed")}) →</Link>)}
       </div>
     </div>}
     {activeTickets.length>0&&<div className="card">
-      <strong>关联异常工单 ({activeTickets.length})</strong>
-      <ul>{activeTickets.map((tk:Row)=><li key={tk.id}><span className="code">{tk.public_no}</span> · {tk.subject} (<Tag>{({open:"待处理",in_progress:"跟进中",waiting_customer:"待客户回复",resolved:"已解决",closed:"已结案"} as Record<string,string>)[tk.state]??tk.state}</Tag>)</li>)}</ul>
+      <strong>{copy("关联异常工单","Linked Exception Tickets")} ({activeTickets.length})</strong>
+      <ul>{activeTickets.map((tk:Row)=>{const tp=ticketStateMap[tk.state];return <li key={tk.id}><span className="code">{tk.public_no}</span> · {tk.subject} (<Tag>{tp?(isZh?tp[0]:tp[1]):tk.state}</Tag>)</li>;})}</ul>
     </div>}
     {storageEvents.length>0&&<details className="card">
-      <summary style={{cursor:"pointer"}}>查看实物库位流转历史 ({storageEvents.length})</summary>
+      <summary style={{cursor:"pointer"}}>{copy(`查看实物库位流转历史 (${storageEvents.length})`,`View Item Bin History (${storageEvents.length})`)}</summary>
       <Table
-        headers={["时间","动作","原库位","目标库位","操作员"]}
-        rows={storageEvents.map((ev:Row)=>[stamp(ev.created_at),ev.action,ev.from_location??"—",ev.to_location??"—",ev.operator_name??"—"])}
+        headers={[copy("时间","Timestamp"),copy("动作","Action"),copy("原库位","From Bin"),copy("目标库位","To Bin"),copy("操作员","Operator")]}
+        rows={storageEvents.map((ev:Row)=>[stamp(ev.created_at,true,locale),ev.action,ev.from_location??"—",ev.to_location??"—",ev.operator_name??"—"])}
       />
     </details>}
     {canIntakeWrite&&item.can_identify&&<details className="card" open={item.identity_state==="mismatch"}>
-      <summary>实物身份核对与收货不符登记</summary>
-      <Form label="提交身份核对结论" run={async f=>{
+      <summary>{copy("实物身份核对与收货不符登记","Item Identity Check & Mismatch Logging")}</summary>
+      <Form label={copy("提交身份核对结论","Submit Identity Check")} run={async f=>{
         const matches=text(f,"matches_advice")==="true";
         const file=f.get("photo");
         const mediaIds:string[]=[];
@@ -3931,24 +4178,33 @@ function ItemIdentity({data,actor,onSave}:{data:Row;actor?:Row;onSave:()=>void})
         });
         onSave();
       }}>
-        <Select name="matches_advice" label="核对结论" choices={[
-          {id:"true",label:"实物标签与客户申报一致（确认 identified）"},
-          {id:"false",label:"实物与申报不符（暂停订单并通知客户确认）"},
+        <Select name="matches_advice" label={copy("核对结论","Verification Verdict")} choices={[
+          {id:"true",label:copy("实物标签与客户申报一致（确认 identified）","Physical tag matches declaration (mark identified)")},
+          {id:"false",label:copy("实物与申报不符（暂停订单并通知客户确认）","Mismatch vs declaration (hold order & notify customer)")},
         ]}/>
-        <Field name="actual_size" label="实拍吊牌/洗标尺码（选填）" required={false}/>
-        <Field name="actual_color" label="实收外观颜色（选填）" required={false}/>
-        <Field name="mismatch_note" label="不符说明（客户可见英文，不符时必填）" required={false}/>
-        <label>补充标签核对照（选填）<FileInput name="photo" accept="image/jpeg,image/png,image/webp"/></label>
+        <Field name="actual_size" label={copy("实拍吊牌/洗标尺码（选填）","Observed Hangtag/Care Size (optional)")} required={false}/>
+        <Field name="actual_color" label={copy("实收外观颜色（选填）","Observed Physical Color (optional)")} required={false}/>
+        <Field name="mismatch_note" label={copy("不符说明（客户可见英文，不符时必填）","Mismatch Note (shown to customer, required on mismatch)")} required={false}/>
+        <label>{copy("补充标签核对照（选填）","Optional Label Verification Photo")}<FileInput name="photo" accept="image/jpeg,image/png,image/webp"/></label>
       </Form>
     </details>}
     {canIntakeWrite&&(positions.length>0?<>
       <div className="card" style={{marginBottom:10}}>
-        <strong>候选待绑定委托位置明细（请核对款号、颜色、尺码、供应商及运单来源）</strong>
+        <strong>{copy("候选待绑定委托位置明细（请核对款号、颜色、尺码、供应商及运单来源）","Candidate Order Slots for Binding (check style, color, size, supplier & waybill)")}</strong>
         <Table
-          headers={["订单与位置","服务","款号 (Sample Code)","颜色","尺码","供应商","服装子类","申报运单"]}
+          headers={[
+            copy("订单与位置","Order & Slot"),
+            copy("服务","Service"),
+            copy("款号 (Sample Code)","Style Code"),
+            copy("颜色","Color"),
+            copy("尺码","Size"),
+            copy("供应商","Supplier"),
+            copy("服装子类","Garment Type"),
+            copy("申报运单","Advised Waybill"),
+          ]}
           rows={positions.map(p=>[
             <span className="code">{p.public_no} #{p.position}</span>,
-            p.title["zh-CN"],
+            isZh?(p.title["zh-CN"]??p.title.en):(p.title.en??p.title["zh-CN"]),
             <span className="code">{p.sample_code??"—"}</span>,
             p.color??"—",
             p.size??"—",
@@ -3958,9 +4214,9 @@ function ItemIdentity({data,actor,onSave}:{data:Row;actor?:Row;onSave:()=>void})
           ])}
         />
       </div>
-      <Form key={item.id} label="核对并绑定" run={async f=>{
+      <Form key={item.id} label={copy("核对并绑定","Verify & Bind")} run={async f=>{
         const position=positions.find(p=>p.id===text(f,"position"));
-        if(!position)throw new Error("请选择同一客户的委托位置。");
+        if(!position)throw new Error(copy("请选择同一客户的委托位置。","Select an order slot owned by this customer."));
         const proof=await upload(f.get("photo"),"label_photo");
         const forceMismatch=checked(f,"force_tracking_mismatch");
         const overrideReason=text(f,"override_reason");
@@ -3974,59 +4230,63 @@ function ItemIdentity({data,actor,onSave}:{data:Row;actor?:Row;onSave:()=>void})
         });
         onSave();
       }}>
-        <label>同一客户的待收委托位置（含款号/颜色/尺码/供应商/运单）
+        <label>{copy("同一客户的待收委托位置（含款号/颜色/尺码/供应商/运单）","Customer's Pending Order Slot (style/color/size/supplier/waybill)")}
           <select name="position" value={selectedPos?.id??""} onChange={e=>setSelectedPosId(e.target.value)} required>
             {positions.map(p=><option key={p.id} value={p.id}>
-              {`${p.public_no} · ${p.title["zh-CN"]} · #${p.position}${p.sample_code?` · 款号:${p.sample_code}`:""}${p.color?` · 颜色:${p.color}`:""}${p.size?` · 尺码:${p.size}`:""}${p.supplier_alias?` · 供应商:${p.supplier_alias}`:""}${(p.declared_tracking_no||p.source_tracking_no)?` · 申报运单:${p.declared_tracking_no||p.source_tracking_no}`:""}`}
+              {`${p.public_no} · ${isZh?(p.title["zh-CN"]??p.title.en):(p.title.en??p.title["zh-CN"])} · #${p.position}${p.sample_code?` · ${p.sample_code}`:""}${p.color?` · ${p.color}`:""}${p.size?` · ${p.size}`:""}${p.supplier_alias?` · ${p.supplier_alias}`:""}${(p.declared_tracking_no||p.source_tracking_no)?` · ${p.declared_tracking_no||p.source_tracking_no}`:""}`}
             </option>)}
           </select>
         </label>
         {hasTrackingMismatch&&<div className="notice" style={{borderLeft:"4px solid #dc2626"}}>
           <p className="bad" style={{margin:"0 0 6px"}}>
-            <strong>运单不一致拦截预警：</strong>当前实物实际入库运单为 <span className="code">{actualTrack}</span>，所选委托申报运单为 <span className="code">{expectedTrackDisplay}</span>。禁止静默跨运单绑定！
+            <strong>{copy("运单不一致拦截预警：","Waybill Mismatch Guard:")}</strong>{" "}
+            {copy(`当前实物实际入库运单为 ${actualTrack}，所选委托申报运单为 ${expectedTrackDisplay}。禁止静默跨运单绑定！`,`Actual inbound waybill is ${actualTrack}, while selected slot advised ${expectedTrackDisplay}. Silent cross-waybill binding is blocked.`)}
           </p>
           <p className="small muted" style={{margin:"0 0 8px"}}>
-            若经核对卖家发货凭证确认属于换单/拆包到货，请勾选下方受控异常处理确认框、填写不少于 4 字的核实依据并上传标签/面单核对照，系统将写入审计日志。
+            {copy("若经核对卖家发货凭证确认属于换单/拆包到货，请勾选下方受控异常处理确认框、填写不少于 4 字的核实依据并上传标签/面单核对照，系统将写入审计日志。","If verified split-parcel/re-shipped, check the override box below, provide a reason (>= 4 chars), and attach label proof (logged to audit).")}
           </p>
-          <label className="check"><input type="checkbox" name="force_tracking_mismatch"/>确认已核实换单/分包依据，执行受控跨运单绑定（写入审计）</label>
-          <Field name="override_reason" label="跨运单核实依据说明（受控绑定时必填，≥4字）" required={false}/>
+          <label className="check"><input type="checkbox" name="force_tracking_mismatch"/>{copy("确认已核实换单/分包依据，执行受控跨运单绑定（写入审计）","Confirm verified re-shipped/split parcel for audited cross-waybill binding")}</label>
+          <Field name="override_reason" label={copy("跨运单核实依据说明（受控绑定时必填，≥4字）","Cross-Waybill Audit Reason (required for override, >=4 chars)")} required={false}/>
         </div>}
-        <Photo label="商品标签核对照"/>
+        <Photo label={copy("商品标签核对照","Item Label Verification Photo")}/>
       </Form>
-    </>:item.ownership_verified&&!item.order_number&&<Empty>当前实物没有可绑定的委托位置（可保留为无委托实物或由客户直接发起退回/转运）。</Empty>)}
+    </>:item.ownership_verified&&!item.order_number&&<Empty>{copy("当前实物没有可绑定的委托位置（可保留为无委托实物或由客户直接发起退回/转运）。","No open order slots to bind (may remain unallocated or customer may request return/forwarding).")}</Empty>)}
     {canIntakeWrite&&item.can_unassign&&<details className="card">
-      <summary>解除当前委托绑定（跨本人订单重新映射）</summary>
-      <Form label="确认解除委托位置关联" run={async f=>{
+      <summary>{copy("解除当前委托绑定（跨本人订单重新映射）","Unbind Current Order Assignment (Remap Within Account)")}</summary>
+      <Form label={copy("确认解除委托位置关联","Confirm Unassign")} run={async f=>{
         await request("/staff/items/"+item.id+"/unassign","POST",{revision:item.revision,reason:text(f,"reason")});
         onSave();
       }}>
-        <Field name="reason" label="解除并重新映射原因"/>
+        <Field name="reason" label={copy("解除并重新映射原因","Reason for Unbinding")}/>
       </Form>
     </details>}
     {canIntakeWrite&&item.identity_state!=="quarantined"&&["received","stored"].includes(item.custody_state)&&<details className="card">
-      <summary>将单件实物隔离为违禁/受损异常件 (Quarantine)</summary>
-      <Form label="确认转入隔离区" run={async f=>{
+      <summary>{copy("将单件实物隔离为违禁/受损异常件 (Quarantine)","Quarantine Item (Prohibited / Damaged)")}</summary>
+      <Form label={copy("确认转入隔离区","Confirm Quarantine")} run={async f=>{
         await request("/staff/items/"+item.id+"/quarantine","POST",{revision:item.revision,reason:text(f,"reason")});
         onSave();
       }}>
-        <Field name="reason" label="单件异常/禁限原因（≥4 字）"/>
+        <Field name="reason" label={copy("单件异常/禁限原因（≥4 字）","Exception / Restricted Reason (>=4 chars)")}/>
       </Form>
     </details>}
-    {canIntakeWrite&&item.movable&&<Link className="button" href={"/wh/storage?"+new URLSearchParams({item:item.code})}>移转此实物</Link>}
+    {canIntakeWrite&&item.movable&&<Link className="button" href={"/wh/storage?"+new URLSearchParams({item:item.code})}>{copy("移转此实物","Move This Item")}</Link>}
   </>;
 }
 
 export function WarehouseItemView({code,actor}:{code:string;actor?:Row}) {
+  const { locale } = useLocale();
+  const isZh = locale === "zh-CN";
+  const copy = (zh: string, en: string) => (isZh ? zh : en);
   const {data,error,reload}=useLoad("/staff/items/by-code?"+new URLSearchParams({code}));
   const canPrintLabels=Boolean(!actor?.roles || actor.roles.some((r:string)=>["receiver","warehouse_admin","super_admin"].includes(r)));
   const itemState=data?.item?.custody_state;
   return <>
-    <div className="page-head row"><div><p className="eyebrow">WAREHOUSE / ITEM RECORD</p><h1>实物建档与识别</h1>
-      <p className="code">{code}</p></div><Link className="button" href="/wh/scan">返回扫码</Link></div>
-    {error&&<><ErrorBlock error={error}/><button type="button" onClick={reload}>重试</button></>}
-    {!data&&!error&&<p role="status">正在读取实物…</p>}
+    <div className="page-head row"><div><p className="eyebrow">WAREHOUSE / ITEM RECORD</p><h1>{copy("实物建档与识别","Item Record & Identification")}</h1>
+      <p className="code">{code}</p></div><Link className="button" href="/wh/scan">{copy("返回扫码","Back to Scan")}</Link></div>
+    {error&&<><ErrorBlock error={error}/><button type="button" onClick={reload}>{copy("重试","Retry")}</button></>}
+    {!data&&!error&&<p role="status">{copy("正在读取实物…","Loading item…")}</p>}
     {data&&!error&&<>
-      <Panel title="库存与委托"><ItemIdentity data={data} actor={actor} onSave={reload}/></Panel>
+      <Panel title={copy("库存与委托","Custody & Assignment")}><ItemIdentity data={data} actor={actor} onSave={reload}/></Panel>
       {canPrintLabels&&!["disposed","outbound"].includes(itemState)&&data.item.identity_state!=="quarantined"&&<LabelPrintPanel targetType="item" targetId={data.item.id} code={data.item.code}/>}
     </>}
   </>;

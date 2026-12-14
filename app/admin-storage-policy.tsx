@@ -26,7 +26,7 @@ export function AdminStoragePolicyDesk({ actor }: { actor: Row }) {
   return (
     <div className="stack">
       <div className="page-head">
-        <h1>{copy("仓储政策与计费配置 (PAGE-M26)", "Storage Policy & Custody Clocks (PAGE-M26)")}</h1>
+        <h1>{copy("仓储政策与计费配置", "Storage Policy & Custody Clocks")}</h1>
         <p className="muted">
           {copy(
             "管理普通/大货 15 自然日免费期、互斥按件/箱/体积日费率、独立 SoD 审核发布及实物托管计费状态；所有已锁定的历史订单保持原政策不变。",

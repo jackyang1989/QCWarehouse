@@ -434,7 +434,7 @@ export function CustomerOrderInstructionsPanel({
                             onChange={(e) => updateAck(key, { postPublish: e.target.checked })}
                           />
                           <span className="small">
-                            {copy("I understand the report was published and changes proceed via controlled post-publish revision (§91.6).","我理解报告已发布，改动将走受控修订流程（§91.6）。")}
+                            {copy("I understand the report was published and changes proceed via controlled post-publish revision.","我理解报告已发布，改动将走受控修订流程。")}
                           </span>
                         </label>
                       )}

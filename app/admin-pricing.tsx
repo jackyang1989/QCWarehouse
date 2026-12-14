@@ -199,7 +199,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
         discount_rules: activeDiscountRules,
         volume_discount_tiers: activeVolumeTiers,
         commercial_policy_matrix: book.commercial_policy_matrix ?? {},
-        note: "Saved via PAGE-M22 Unified Pricing Console",
+        note: "Saved via Unified Pricing Console",
       });
       resetDrafts();
       setBanner(copy("已保存统一价格簿修订草稿，等待非作者独立审核后生效", "Unified pricing book revision draft saved; awaiting independent non-author review."));
@@ -247,21 +247,21 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
           className={`button sm${deskTab === "pricing" ? " primary" : ""}`}
           onClick={() => setDeskTab("pricing")}
         >
-          {copy("统一价格簿与审批（TASK-197）", "Unified Pricing Books & Approval (TASK-197)")}
+          {copy("统一价格簿与审批", "Unified Pricing Books & Approval")}
         </button>
         <button
           type="button"
           className={`button sm${deskTab === "cost_margin" ? " primary" : ""}`}
           onClick={() => setDeskTab("cost_margin")}
         >
-          {copy("工时统计、成本模型与毛利沙盘（TASK-198）", "Hours, Cost Model & Margin Sandbox (TASK-198)")}
+          {copy("工时统计、成本模型与毛利沙盘", "Hours, Cost Model & Margin Sandbox")}
         </button>
         <button
           type="button"
           className={`button sm${deskTab === "capacity_sla" ? " primary" : ""}`}
           onClick={() => setDeskTab("capacity_sla")}
         >
-          {copy("产能与 SLA 计算底座（TASK-199）", "Capacity & SLA Engine (TASK-199)")}
+          {copy("产能与 SLA 计算底座", "Capacity & SLA Engine")}
         </button>
       </div>
       {deskTab === "capacity_sla" ? (
@@ -271,10 +271,10 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
       ) : (
         <>
       <Panel
-        title={copy("统一商业定价与审批配置中心（PAGE-M22）", "Unified Commercial Pricing & Approval Hub (PAGE-M22)")}
+        title={copy("统一商业定价与审批配置中心", "Unified Commercial Pricing & Approval Hub")}
         subtitle={copy(
-          "管理内部复杂度基价（对客严格隐藏）、M01–M11 模块分项定价与依赖/互斥、21 种合法计费单位、Compare/Golden 专项模型、优惠与覆盖规则、批量调价预览与 §43.2 算例核算。",
-          "Manage internal complexity base rates (hidden from customers), M01–M11 module rates & dependencies/exclusions, 21 valid billing units, Compare/Golden fees, overrides & discounts, batch adjustment previews, and §43.2 worked examples.",
+          "管理内部复杂度基价（对客严格隐藏）、M01–M11 模块分项定价与依赖/互斥、21 种合法计费单位、Compare/Golden 专项模型、优惠与覆盖规则、批量调价预览与标准算例核算。",
+          "Manage internal complexity base rates (hidden from customers), M01–M11 module rates & dependencies/exclusions, 21 valid billing units, Compare/Golden fees, overrides & discounts, batch adjustment previews, and worked examples.",
         )}
         badge={
           <div className="actions">
@@ -294,14 +294,14 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                     const res = (await request("/staff/admin/pricing/seed-init", "POST", {})) as Row;
                     setBanner(
                       copy(
-                        `§43.2 定价簿幂等初始化完成（${String(res.seed_version)}）：新增 ${String(res.inserted_counts?.pricing_books ?? 0)} 套，保留既有 ${String(res.skipped_existing_counts?.pricing_books ?? 0)} 套（默认沙盒草稿态，需 TASK-197B 商业签收后方可开放真实生产售卖）。`,
-                        `§43.2 pricing books initialized (${String(res.seed_version)}): inserted ${String(res.inserted_counts?.pricing_books ?? 0)}, kept ${String(res.skipped_existing_counts?.pricing_books ?? 0)} (sandbox draft; live production sale requires TASK-197B commercial sign-off).`,
+                        `基准定价簿幂等初始化完成（${String(res.seed_version)}）：新增 ${String(res.inserted_counts?.pricing_books ?? 0)} 套，保留既有 ${String(res.skipped_existing_counts?.pricing_books ?? 0)} 套（默认沙盒草稿态，需完成商业审批后方可开放真实生产售卖）。`,
+                        `Baseline pricing books initialized (${String(res.seed_version)}): inserted ${String(res.inserted_counts?.pricing_books ?? 0)}, kept ${String(res.skipped_existing_counts?.pricing_books ?? 0)} (sandbox draft; live production sale requires commercial sign-off).`,
                       ),
                     );
                     reloadAll();
                   }}
                 >
-                  {copy("幂等初始化 §43.2 定价草稿簿", "Initialize §43.2 Draft Books")}
+                  {copy("幂等初始化定价草稿簿", "Initialize Draft Books")}
                 </Action>
               </>
             )}
@@ -329,7 +329,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
               run={async (f) => {
                 const baselineId = text(f, "baseline_id");
                 if (!baselineId) {
-                  throw new Error(copy("请先点击右上角「幂等初始化 §43.2 定价草稿簿」生成基线模板后再新建。", "Click 'Initialize §43.2 Draft Books' first to generate a baseline template."));
+                  throw new Error(copy("请先点击右上角「幂等初始化定价草稿簿」生成基线模板后再新建。", "Click 'Initialize Draft Books' first to generate a baseline template."));
                 }
                 const baseRes = (await request(`/staff/admin/pricing/books/${baselineId}`)) as Row;
                 const base = baseRes.book as Row;
@@ -356,7 +356,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   discount_rules: [],
                   volume_discount_tiers: [],
                   commercial_policy_matrix: {},
-                  note: "Created via PAGE-M22 + New Pricing Book",
+                  note: "Created via Unified Pricing Console + New Pricing Book",
                 })) as Row;
                 setShowCreateForm(false);
                 setSelectedId(String(created.id));
@@ -547,7 +547,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   <Action sm run={async () => {
                     await request(`/staff/admin/pricing/books/${b.id}/publish`, "POST", { publication_scope: "production_pending_197b" });
                     resetDrafts();
-                    setBanner(copy("已冻结正式候选价表，待商业批准与 TASK-243 签收", "Production candidate frozen pending commercial approval & TASK-243 sign-off"));
+                    setBanner(copy("已冻结正式候选价表，待商业批准与上线签收", "Production candidate frozen pending commercial approval & go-live sign-off"));
                     reloadAll();
                   }}>{copy("冻结正式候选", "Freeze Production Candidate")}</Action>
                 )}
@@ -574,7 +574,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
               </div>,
             ];
           })}
-          empty={copy("尚未初始化定价簿，请点击上方按钮初始化 §43.2 服装模块化定价草稿。", "No pricing books yet; click Initialize above to seed §43.2 apparel modular drafts.")}
+          empty={copy("尚未初始化定价簿，请点击上方按钮初始化服装模块化定价草稿。", "No pricing books yet; click Initialize above to seed apparel modular drafts.")}
         />
 
         {exportSnapshot && (
@@ -596,7 +596,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
         <>
           <Panel
             title={`${copy("可视化定价矩阵编辑器：", "Visual Pricing Matrix Editor: ")}${String(zh ? (draftMeta?.name_zh ?? book.name_zh) : (draftMeta?.name_en ?? book.name_en ?? book.name_zh))} (${String(book.code)})`}
-            subtitle={copy("禁止散落硬编码，全部费率使用整数最小货币单位，支持所见即所得调整后一键运行 §43.2 四组算例检验。", "All rates stored in integer minor units; supports live adjustments and one-click §43.2 worked-example verification.")}
+            subtitle={copy("禁止散落硬编码，全部费率使用整数最小货币单位，支持所见即所得调整后一键运行四组算例检验。", "All rates stored in integer minor units; supports live adjustments and one-click worked-example verification.")}
             badge={
               canEdit && hasUnsaved ? (
                 <div className="actions">
@@ -845,7 +845,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
               </fieldset>
             </div>
             <div className="card-soft" style={{ marginBottom: 14 }}>
-              <strong>{copy("3. 样品比较、确认样匹配、自动数量折扣政策与订单/风险阈值（§07–§08 / §43.2）", "3. Comparison, Golden Match, Auto Volume Discount & Order/Risk Caps (§07–§08 / §43.2)")}</strong>
+              <strong>{copy("3. 样品比较、确认样匹配、自动数量折扣政策与订单/风险阈值", "3. Comparison, Golden Match, Auto Volume Discount & Order/Risk Caps")}</strong>
               <div className="inline-form" style={{ marginTop: 8 }}>
                 <label>
                   <span>{copy("两件比较费 (cents)", "2-Item Compare Fee (cents)")}</span>
@@ -1272,8 +1272,8 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
           </Panel>
 
           <Panel
-            title={copy("§43.2 四组强制算例自动核算与沙盒报价模拟器", "§43.2 Mandatory Worked Examples & Sandbox Simulator")}
-            subtitle={copy("验证四组逐项金额、计费单位与编译任务数；测试草稿即使发布也不代表真实营业批准（TASK-197B）。", "Verifies all four worked examples, units & compiled tasks; sandbox publish never grants live commercial approval (TASK-197B).")}
+            title={copy("四组强制算例自动核算与沙盒报价模拟器", "Mandatory Worked Examples & Sandbox Simulator")}
+            subtitle={copy("验证四组逐项金额、计费单位与编译任务数；测试草稿即使发布也不代表真实营业批准。", "Verifies all four worked examples, units & compiled tasks; sandbox publish never grants live commercial approval.")}
           >
             <Table
               headers={[copy("算例场景", "Scenario"), copy("标准预期", "Expected"), copy("引擎实算总额", "Calculated"), copy("明细分项", "Line Items"), copy("编译任务覆盖", "Compiled Tasks"), copy("结论", "Verdict")]}
@@ -1393,7 +1393,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                           <Action
                             sm
                             run={async () => {
-                              await request(`/staff/admin/pricing/books/${book.id}/versions/${v.version}/revoke`, "POST", { note: "Revoked before effective_from via PAGE-M22" });
+                              await request(`/staff/admin/pricing/books/${book.id}/versions/${v.version}/revoke`, "POST", { note: "Revoked before effective_from via Unified Pricing Console" });
                               resetDrafts();
                               setBanner(copy(`已撤销尚未生效的定时版本 v${String(v.version)}`, `Revoked scheduled version v${String(v.version)}`));
                               reloadAll();

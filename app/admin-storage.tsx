@@ -71,7 +71,7 @@ export function AdminStorageDesk({ actor }: { actor: Actor }) {
       {error && <StatusBanner tone="error" title={copy("加载失败", "Load Failed")}>{error}</StatusBanner>}
 
       <Panel
-        title={copy("对象存储多实例中心 (PAGE-M21)", "Multi-Instance Object Storage Center (PAGE-M21)")}
+        title={copy("对象存储多实例中心", "Multi-Instance Object Storage Center")}
         subtitle={copy(
           "支持 R2 / S3 / B2 / 通用 S3 多实例分角色管理、AES-GCM 密文凭证、真实 RW+Range+Multipart+CORS 探针与无停机切换",
           "Role-scoped R2 / S3 / B2 / generic S3 instances with AES-GCM encrypted credentials, live RW+Range+Multipart+CORS probes, and zero-downtime switching",
@@ -163,7 +163,7 @@ export function AdminStorageDesk({ actor }: { actor: Actor }) {
                     try {
                       const res = await request("/staff/admin/storage/switch-primary", "POST", {
                         target_instance_id: selected.id,
-                        reason: "Operator primary storage switch via PAGE-M21",
+                        reason: "Operator primary storage switch via Storage Center",
                       });
                       setNotice({
                         tone: "success",
@@ -413,7 +413,7 @@ export function AdminStorageDesk({ actor }: { actor: Actor }) {
       )}
 
       <Panel
-        title={copy("历史 private_files 迁移准备与可控执行 (§40)", "Legacy private_files Migration Preparation & Execution (§40)")}
+        title={copy("历史 private_files 迁移准备与可控执行", "Legacy private_files Migration Preparation & Execution")}
         subtitle={copy(
           "采用 expand -> migrate -> verify 非破坏模式，保留原始 private_files 副本，支持逐条 SHA-256 校验、暂停/恢复、失败重试与回滚",
           "Non-destructive expand -> migrate -> verify workflow retaining source private_files copies, per-object SHA-256 verification, pause/resume, retries, and rollback",

@@ -105,10 +105,10 @@ export function AdminInstructionsDesk({ actor: _actor }: { actor: Row }) {
         <div>
           <h1>{copy("客户追加指令、双向翻译与范围授权台", "Customer Instructions, Bidirectional Translation & Scope Desk")}</h1>
           <p className="muted">
-            {copy("统一管理追加要求与规格变更（TASK-209）：强制区分 ", "Manage post-order instructions and scope changes (TASK-209): enforces ")}
+            {copy("统一管理追加要求与规格变更：强制区分 ", "Manage post-order instructions and scope changes: enforces ")}
             <strong>{copy("已批准（approved）", "Approved (approved)")}</strong>
             {copy(" 与 ", " vs ")}
-            <strong>{copy("已绑定任务应用（applied · TASK-209B）", "Task-Bound Applied (applied · TASK-209B)")}</strong>
+            <strong>{copy("已绑定任务应用（applied）", "Task-Bound Applied (applied)")}</strong>
             {copy("，保护高风险双向译文与发布后修订边界。", ", protecting high-risk translations and post-publish revision boundaries.")}
           </p>
         </div>
@@ -465,7 +465,7 @@ export function AdminInstructionsDesk({ actor: _actor }: { actor: Row }) {
 
               {String(instr.status) === "approved" && (
                 <div className="card" style={{ padding: 12 }}>
-                  <strong>{copy("绑定真实质检任务版本 (Instruction.apply · TASK-209B)", "Bind Approved Instruction to QC Tasks (Instruction.apply · TASK-209B)")}</strong>
+                  <strong>{copy("绑定真实质检任务版本", "Bind Approved Instruction to QC Tasks")}</strong>
                   <p className="small muted" style={{ marginTop: 4 }}>
                     {copy("严格校验已批授权、补款到账、译文确认与仓库范围，绑定目标任务版本后才标记为 ", "Verifies authorization, paid balance, confirmed translation, and scope before marking ")}
                     <span className="code">applied</span>
@@ -563,14 +563,14 @@ export function AdminInstructionsDesk({ actor: _actor }: { actor: Row }) {
                             {copy("任务版", "Task")} rev {String(tb.task_revision_before)} → {String(tb.task_revision_after)}
                           </span>
                           {tb.binding_mode === "post_publish_revision_pending" ? (
-                            <Tag tone="gray">{copy("待发布后修订 (TASK-221)", "Post-publish revision (TASK-221)")}</Tag>
+                            <Tag tone="gray">{copy("待发布后修订", "Post-publish revision")}</Tag>
                           ) : tb.task_state === "SUBMITTED" || tb.task_state === "QA_APPROVED" ? (
-                            <Tag tone="gray">{copy("待 QA 复核 (TASK-219)", "Pending QA (TASK-219)")}</Tag>
+                            <Tag tone="gray">{copy("待 QA 复核", "Pending QA")}</Tag>
                           ) : (
-                            <Tag tone="gray">{copy("待仓库执行 (TASK-212)", "Pending warehouse ops (TASK-212)")}</Tag>
+                            <Tag tone="gray">{copy("待仓库执行", "Pending warehouse ops")}</Tag>
                           )}
                           {Boolean(instr.refund_ticket_id) && (
-                            <Tag tone="gray">{copy("待售后/财务退补处置 (TASK-232)", "Pending finance/support settlement (TASK-232)")}</Tag>
+                            <Tag tone="gray">{copy("待售后/财务退补处置", "Pending finance/support settlement")}</Tag>
                           )}
                         </div>
                         <div className="small muted">
@@ -590,7 +590,7 @@ export function AdminInstructionsDesk({ actor: _actor }: { actor: Row }) {
 
               {["assessed", "awaiting_acceptance", "awaiting_payment"].includes(String(instr.status)) && (
                 <div className="card" style={{ padding: 10 }}>
-                  <strong>{copy("作废并生成替代版本 (§91.5)", "Supersede & Re-issue Version (§91.5)")}</strong>
+                  <strong>{copy("作废并生成替代版本", "Supersede & Re-issue Version")}</strong>
                   {paymentHeld && <p role="status">{copy("当前付款正在核验、已结清或状态不明，不能作废重发。请先核对账款。", "Payment is under review, settled, or unknown; cannot supersede now.")}{" "}
                     <button className="button sm" type="button" onClick={detailLoad.reload}>{copy("刷新状态", "Refresh Status")}</button></p>}
                   <div className="row" style={{ gap: 8, marginTop: 6 }}>

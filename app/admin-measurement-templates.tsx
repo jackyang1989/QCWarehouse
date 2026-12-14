@@ -221,7 +221,7 @@ export function AdminMeasurementTemplatesDesk({ actor }: { actor: Actor }) {
         nextMeta.camera_presets_text !== undefined
           ? splitCsv(nextMeta.camera_presets_text)
           : (rawTpl.camera_preset_codes ?? []),
-      note: isInheritedChild ? "Updated inherited child overrides via PAGE-M23 visual editor" : "Updated via PAGE-M23 visual SVG editor",
+      note: isInheritedChild ? "Updated inherited child overrides via Measurement SVG Editor" : "Updated via Measurement SVG Editor",
     });
     resetDraftBuffers();
     setBanner(
@@ -243,10 +243,10 @@ export function AdminMeasurementTemplatesDesk({ actor }: { actor: Actor }) {
   return (
     <div className="desk-stack">
       <Panel
-        title={copy("动态服装测量图与点位知识库编辑器（PAGE-M23）", "Apparel Measurement Diagrams & POM Template Editor (PAGE-M23)")}
+        title={copy("动态服装测量图与点位知识库编辑器", "Apparel Measurement Diagrams & POM Template Editor")}
         subtitle={copy(
-          "管理 23+ 服装品类专属矢量图模板（覆盖 §04 全部 54 类）、父子继承与局部覆盖、稳定 POM 点位、引导线坐标、多视图、单位公差、摄影机位预设与严格 SVG XSS 清洗。",
-          "Manages 23+ garment SVG diagram templates (covering all 54 §04 categories), parent-child overrides, stable POM landmarks, callout coordinates, multi-views, tolerances, camera presets, and SVG sanitization.",
+          "管理 23+ 服装品类专属矢量图模板（覆盖全部 54 类）、父子继承与局部覆盖、稳定 POM 点位、引导线坐标、多视图、单位公差、摄影机位预设与严格 SVG XSS 清洗。",
+          "Manages 23+ garment SVG diagram templates (covering all 54 apparel categories), parent-child overrides, stable POM landmarks, callout coordinates, multi-views, tolerances, camera presets, and SVG sanitization.",
         )}
         badge={
           <div className="actions">
@@ -573,7 +573,7 @@ export function AdminMeasurementTemplatesDesk({ actor }: { actor: Actor }) {
               ))}
             </div>
             <label className="row" style={{ gap: 6, fontSize: 12 }}>
-              <span>{copy("实测联调预览态（§41.4 颜色+图标+文字）：", "Live inspection badge preview (§41.4): ")}</span>
+              <span>{copy("实测联调预览态（颜色+图标+文字）：", "Live inspection badge preview: ")}</span>
               <select value={previewMode} onChange={(e) => setPreviewMode(e.target.value)}>
                 {PREVIEW_STATE_BADGES.map((b) => (
                   <option key={b.key} value={b.key}>
@@ -1138,7 +1138,7 @@ export function AdminMeasurementTemplatesDesk({ actor }: { actor: Actor }) {
                     run={async () => {
                       await request(`/staff/admin/measurement-templates/${rawTpl.id}/rollback`, "POST", {
                         target_version: Number(v.version),
-                        note: `Rollback to v${String(v.version)} via PAGE-M23`,
+                        note: `Rollback to v${String(v.version)} via Measurement SVG Editor`,
                       });
                       setBanner(copy(`已从 v${String(v.version)} 回滚生成新草稿，等待独立复核发布`, `Rolled back from v${String(v.version)} into new draft for independent review.`));
                       reloadAll();

@@ -101,7 +101,7 @@ export function AdminCapacitySlaPanel({ actor }: { actor: Actor }) {
   return (
     <div className="desk-stack">
       <Panel
-        title={copy("仓库有效产能与动态 SLA 引擎（§11 / §58 / E405–E407）", "Effective Warehouse Capacity & Dynamic SLA Engine (§11 / §58 / E405–E407)")}
+        title={copy("仓库有效产能与动态 SLA 引擎", "Effective Warehouse Capacity & Dynamic SLA Engine")}
         subtitle={copy(
           "基于班次净有效工时（扣减休息/开班准备/任务切换）、复杂度/模块/测量拍照负荷、QA 与机位瓶颈、70%/85%/95% 阈值与法定工作日截止历自动计算。",
           "Computes net shift minutes (deducting breaks, prep, and task switches), workload across complexity/modules/photos, QA/rig bottlenecks, 70%/85%/95% alert thresholds, and business-day due dates.",
@@ -206,8 +206,8 @@ export function AdminCapacitySlaPanel({ actor }: { actor: Actor }) {
       <Panel
         title={copy("1. 产能与 SLA 策略版本治理（SoD 双人审批）", "1. Capacity & SLA Policy Versions (SoD Dual Control)")}
         subtitle={copy(
-          "独立审核先冻结策略版本。正式启用同时要求有效商业批准和 TASK-243 对价表与 SLA 的独立签收。",
-          "Independent review freezes a policy revision; production activation additionally requires commercial approval and TASK-243 pricing/SLA sign-off.",
+          "独立审核先冻结策略版本。正式启用同时要求有效商业批准及对价表与 SLA 的独立上线签收。",
+          "Independent review freezes a policy revision; production activation additionally requires commercial approval and independent pricing/SLA go-live sign-off.",
         )}
       >
         <Table

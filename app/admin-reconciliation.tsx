@@ -78,7 +78,7 @@ export function AdminReconciliationDesk({ actor }: { actor: Row }) {
     <>
       <div className="page-head row">
         <div>
-          <h1>{copy("四端六维事实守恒与业务对账中心 (PAGE-M39)", "6-Dimension Fact Conservation & Reconciliation (PAGE-M39)")}</h1>
+          <h1>{copy("四端六维事实守恒与业务对账中心", "6-Dimension Fact Conservation & Reconciliation")}</h1>
           <p className="muted">{copy("只读不变量扫描、去重差异队列、合法受控补偿与自动再次核验（严格禁止无核验伪装已解决）。", "Read-only invariant scans, deduplicated discrepancy queue, controlled compensation, and automatic re-verification.")}</p>
         </div>
         <div className="head-actions">
@@ -279,7 +279,7 @@ export function AdminReconciliationDesk({ actor }: { actor: Row }) {
         })()}
       </Panel>
 
-      <Panel title={copy("跨端全链路双向追溯检索 (UX-A02 / §52 / §81)", "Cross-Portal Bidirectional Entity Trace (UX-A02 / §52 / §81)")}>
+      <Panel title={copy("跨端全链路双向追溯检索", "Cross-Portal Bidirectional Entity Trace")}>
         <Form
           label={copy("按业务编号或 UUID 双向查询关联对象", "Trace linked objects by code or UUID")}
           run={async (f) => {

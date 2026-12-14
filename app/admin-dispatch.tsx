@@ -35,11 +35,11 @@ export function AdminDispatchVerificationDesk({ actor }: { actor: Row }) {
   return (
     <>
       <div className="page-head">
-        <h1>{copy("排班调度与真实工时/动态负荷/成本复验（PAGE-M36 · TASK-199B）", "Dispatch Scheduling & Labor/Load/Cost Verification (PAGE-M36 · TASK-199B)")}</h1>
+        <h1>{copy("排班调度与真实工时/动态负荷/成本复验", "Dispatch Scheduling & Labor/Load/Cost Verification")}</h1>
         <p className="muted">
           {copy(
-            "区分人工主动工时、不可并行等待、后台系统耗时与总交期四桶 P50/P75/P90 统计；隔离软件基准永远标为 PENDING_REAL_WAREHOUSE_TRIALS，商业定价与 SLA 正式批准留归 TASK-197B。",
-            "Tracks P50/P75/P90 across active labor, non-parallel wait, background system, and total lead buckets; isolated benchmarks remain PENDING_REAL_WAREHOUSE_TRIALS, and commercial sign-off stays under TASK-197B.",
+            "区分人工主动工时、不可并行等待、后台系统耗时与总交期四桶 P50/P75/P90 统计；隔离软件基准永远标为 PENDING_REAL_WAREHOUSE_TRIALS，商业定价与 SLA 正式批准由商业审批中心统一签发。",
+            "Tracks P50/P75/P90 across active labor, non-parallel wait, background system, and total lead buckets; isolated benchmarks remain PENDING_REAL_WAREHOUSE_TRIALS, and formal commercial pricing & SLA sign-off stays under Commercial Approval.",
           )}
         </p>
       </div>
@@ -77,7 +77,7 @@ export function AdminDispatchVerificationDesk({ actor }: { actor: Row }) {
               <strong>
                 <Tag tone={canViewCost ? "green" : "gray"}>{canViewCost ? copy("已授权查看成本明细", "Cost breakdown authorized") : copy("成本已脱敏", "Cost redacted")}</Tag>
               </strong>
-              <small>{copy("商业审批归口：", "Commercial sign-off owner: ")}{d.commercial_approval_owner ?? "TASK-197B"}</small>
+              <small>{copy("商业审批归口：", "Commercial sign-off owner: ")}{d.commercial_approval_owner && d.commercial_approval_owner !== "TASK-197B" ? d.commercial_approval_owner : copy("商业审批中心", "Commercial Approval Center")}</small>
             </div>
           </div>
 
@@ -120,7 +120,7 @@ export function AdminDispatchVerificationDesk({ actor }: { actor: Row }) {
                   </div>
                   <div className="grid two">
                     <label>{copy("每工序最小实测样本", "Min samples per activity")}<input name="min_samples_per_activity" type="number" defaultValue={3} min={1} /></label>
-                    <span className="muted">{copy("商业审批归口：", "Commercial sign-off owner: ")}{d.commercial_approval_owner ?? "TASK-197B"}</span>
+                    <span className="muted">{copy("商业审批归口：", "Commercial sign-off owner: ")}{d.commercial_approval_owner && d.commercial_approval_owner !== "TASK-197B" ? d.commercial_approval_owner : copy("商业审批中心", "Commercial Approval Center")}</span>
                   </div>
                 </Form>
               </Panel>

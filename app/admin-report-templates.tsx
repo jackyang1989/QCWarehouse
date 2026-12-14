@@ -121,7 +121,7 @@ export function AdminReportTemplatesDesk({ actor }: { actor: Actor }) {
   return (
     <div className="desk-stack">
       <Panel
-        title={copy("报告模板管理与同源 A4 渲染预览（PAGE-M24）", "Report Templates & Unified A4 Render Preview (PAGE-M24)")}
+        title={copy("报告模板管理与同源 A4 渲染预览", "Report Templates & Unified A4 Render Preview")}
         subtitle={copy("管理五类专业质检报告模板（标准质检 / 横向对比 / 确认样比对 / 专项测量附表 / 复检修订）、A4 版式、条件显示区块、中英文双语固定文案、独立复核发布（SoD）与同源 HTML/PDF 预览。", "Manage 5 QC report template families, A4 layout settings, conditional sections, EN/ZH copy bundles, independent QA release (SoD), and unified HTML/PDF previews.")}
         badge={
           canManage ? (
@@ -219,7 +219,7 @@ export function AdminReportTemplatesDesk({ actor }: { actor: Actor }) {
                         page_config: activePage,
                         sections_config: activeSections,
                         copy_bundle: activeCopy,
-                        change_summary: changeSummary.trim() || "Updated via PAGE-M24 visual editor",
+                        change_summary: changeSummary.trim() || "Updated via Report Template Visual Editor",
                       });
                       setBanner(copy("已保存为模板草稿版本（未影响线上已发布版本与历史报告）。", "Saved as draft version (active & historical reports unaffected)."));
                       resetDrafts();
@@ -296,7 +296,7 @@ export function AdminReportTemplatesDesk({ actor }: { actor: Actor }) {
             </div>
 
             <div className="card-soft" style={{ marginBottom: 14 }}>
-              <strong>{copy("2. 报告章节顺序与条件渲染规则（§47.2）", "2. Report Section Order & Conditional Display (§47.2)")}</strong>
+              <strong>{copy("2. 报告章节顺序与条件渲染规则", "2. Report Section Order & Conditional Display")}</strong>
               <Table
                 headers={[copy("顺序", "Order"), copy("区块键", "Section Key"), copy("中文标题", "Chinese Title"), copy("英文标题", "English Title"), copy("条件显示规则", "Display Condition"), copy("启用", "Enabled")]}
                 rows={activeSections.map((sec, idx) => [

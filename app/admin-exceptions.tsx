@@ -84,11 +84,11 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
   return (
     <>
       <div className="page-head">
-        <h1>{copy("Unified Exception Operations & True Profit Analytics (PAGE-M30 · TASK-239)", "统一异常运营中心与真实经营利润分析（PAGE-M30 · TASK-239）")}</h1>
+        <h1>{copy("Unified Exception Operations & True Profit Analytics", "统一异常运营中心与真实经营利润分析")}</h1>
         <p className="muted">
           {copy(
-            "Aggregates 10 real operational exception domains (excluding customer product defects) with no manual fake closure; separates multi-currency USD/CNY revenue from labor, packing, actual shipping, AI, notifications, and deduplicated physical storage costs without masking unknown costs as zero. Commercial approval belongs to TASK-197B.",
-            "聚合十类真实业务源异常（严格剔除客户商品缺陷），禁止手工伪关闭；多币种 USD/CNY 收入与人工/包材/实付运费/AI/通知/去重物理存储字节分开核算，未知成本绝不伪装 0，商业审批归口 TASK-197B。",
+            "Aggregates 10 real operational exception domains (excluding customer product defects) with no manual fake closure; separates multi-currency USD/CNY revenue from labor, packing, actual shipping, AI, notifications, and deduplicated physical storage costs without masking unknown costs as zero. Formal release requires commercial approval.",
+            "聚合十类真实业务源异常（严格剔除客户商品缺陷），禁止手工伪关闭；多币种 USD/CNY 收入与人工/包材/实付运费/AI/通知/去重物理存储字节分开核算，未知成本绝不伪装 0，正式发布需完成商业审批。",
           )}
         </p>
       </div>

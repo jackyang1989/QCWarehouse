@@ -86,7 +86,7 @@ export function PublicPayClient({ token }: { token: string }) {
     <main id="main-content" className="shell public-shell">
       <div className="page-head">
         <div className="row between flexwrap">
-          <p className="eyebrow">{copy("QC WAREHOUSE / 查看与支付 · PAGE-C27", "QC WAREHOUSE / LIMITED REVIEW & PAY · PAGE-C27")}</p>
+          <p className="eyebrow">{copy("QC WAREHOUSE / 查看与支付", "QC WAREHOUSE / LIMITED REVIEW & PAY")}</p>
           <WorkspaceLanguageSwitcher />
         </div>
         <h1>{copy("账单核对与安全支付", "Statement Review & Secure Payment")}</h1>

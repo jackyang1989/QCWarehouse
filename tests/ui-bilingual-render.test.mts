@@ -62,7 +62,7 @@ const req = createRequire(import.meta.url);
 (req as any).extensions[".css"] = (mod: { exports: unknown }) => {
   mod.exports = new Proxy({}, { get: (_target, prop) => String(prop) });
 };
-const { LogisticsConfiguration, TaskView, WarehouseDispatchBatch } = await import("../app/staff");
+const { AdminDesk, LogisticsConfiguration, TaskView, WarehouseDispatchBatch, WarehouseItemView, WarehousePackageView, WarehouseScan } = await import("../app/staff");
 
 const TEST_ACTOR = {
   id: "00000000-0000-0000-0000-000000000001",
@@ -191,6 +191,10 @@ const CASES: Array<{ name: string; build: (locale: "en-US" | "zh-CN") => ReactEl
   { name: "WarehouseDispatchBatch (staff)", build: () => createElement(WarehouseDispatchBatch, { id: "00000000-0000-0000-0000-000000000001", actor: TEST_ACTOR }) },
   { name: "TaskView (staff)", build: () => createElement(TaskView, { id: "00000000-0000-0000-0000-000000000001", actor: TEST_ACTOR }) },
   { name: "LogisticsConfiguration (staff)", build: () => createElement(LogisticsConfiguration) },
+  { name: "AdminDesk (staff)", build: () => createElement(AdminDesk, { actor: TEST_ACTOR, path: "/admin/config" }) },
+  { name: "WarehouseScan (staff)", build: () => createElement(WarehouseScan, { actor: TEST_ACTOR }) },
+  { name: "WarehousePackageView (staff)", build: () => createElement(WarehousePackageView, { code: "P000001", actor: TEST_ACTOR }) },
+  { name: "WarehouseItemView (staff)", build: () => createElement(WarehouseItemView, { code: "S000001", actor: TEST_ACTOR }) },
 ];
 
 for (const entry of CASES) {

@@ -58,7 +58,7 @@ export function AdminCostMarginPanel({ actor }: { actor: Actor }) {
   return (
     <div className="desk-stack">
       <Panel
-        title={copy("真实工时采集、成本模型与贡献毛利沙盘（§10 / §43.3）", "Actual Labor Capture, Cost Model & Contribution Margin Sandbox (§10 / §43.3)")}
+        title={copy("真实工时采集、成本模型与贡献毛利沙盘", "Actual Labor Capture, Cost Model & Contribution Margin Sandbox")}
         subtitle={copy(
           "区分有效人工、不可并行等待、后台异步耗时与工作中断；初始暂估与现场实测严格标明，绝不自动修改已发布价格。",
           "Separates active labor, non-parallel waits, background async jobs, and interruptions; marks provisional estimates vs field-calibrated times and never auto-edits published prices.",
@@ -73,14 +73,14 @@ export function AdminCostMarginPanel({ actor }: { actor: Actor }) {
                   const res = (await request("/staff/admin/cost-models/seed-init", "POST", {})) as Row;
                   setBanner(
                     copy(
-                      `§43.3 成本与工时暂估基线初始化完成（${String(res.seed_version)}）：新增工时基准 ${String(res.inserted_counts?.labor_baselines ?? 0)} 项、成本模型 ${String(res.inserted_counts?.cost_models ?? 0)} 套。`,
-                      `§43.3 baseline init (${String(res.seed_version)}): added ${String(res.inserted_counts?.labor_baselines ?? 0)} labor baseline(s) and ${String(res.inserted_counts?.cost_models ?? 0)} cost model(s).`,
+                      `成本与工时暂估基线初始化完成（${String(res.seed_version)}）：新增工时基准 ${String(res.inserted_counts?.labor_baselines ?? 0)} 项、成本模型 ${String(res.inserted_counts?.cost_models ?? 0)} 套。`,
+                      `Provisional baseline init (${String(res.seed_version)}): added ${String(res.inserted_counts?.labor_baselines ?? 0)} labor baseline(s) and ${String(res.inserted_counts?.cost_models ?? 0)} cost model(s).`,
                     ),
                   );
                   reloadAll();
                 }}
               >
-                {copy("幂等初始化 §43.3 成本与工时基线", "Initialize §43.3 Cost & Labor Baselines")}
+                {copy("幂等初始化成本与工时暂估基线", "Initialize Cost & Labor Baselines")}
               </Action>
             </div>
           ) : null
@@ -193,7 +193,7 @@ export function AdminCostMarginPanel({ actor }: { actor: Actor }) {
               </div>,
             ];
           })}
-          empty={copy("尚未初始化成本模型，请点击上方按钮初始化 §43.3 沙盘模型。", "No cost models initialized yet. Click the seed button above.")}
+          empty={copy("尚未初始化成本模型，请点击上方按钮初始化沙盘模型。", "No cost models initialized yet. Click the seed button above.")}
         />
 
         {activeModel && (
@@ -439,7 +439,7 @@ export function AdminCostMarginPanel({ actor }: { actor: Actor }) {
       </Panel>
 
       <Panel
-        title={copy("3. 实测工时分位数（P50/P75/P90/Max）与 §43.3 暂估基准对照", "3. Measured Labor Percentiles (P50/P75/P90/Max) vs §43.3 Provisional Baselines")}
+        title={copy("3. 实测工时分位数（P50/P75/P90/Max）与暂估基准对照", "3. Measured Labor Percentiles (P50/P75/P90/Max) vs Provisional Baselines")}
         subtitle={copy(
           "样本不足明确标记，并行上传等后台系统时间独立统计，绝不重复累计人工工时或自动改价。",
           "Low-sample metrics are explicitly flagged; async background uploads are bucketed separately without double-counting labor or auto-adjusting prices.",
@@ -462,7 +462,7 @@ export function AdminCostMarginPanel({ actor }: { actor: Actor }) {
           </div>
         )}
         <Table
-          headers={[copy("作业动作", "Activity"), copy("时间归属桶", "Time Bucket"), copy("样本数", "Samples"), "P50 (s)", "P75 (s)", "P90 (s)", "Max (s)", copy("§43.3 暂估 (s)", "§43.3 Baseline (s)")]}
+          headers={[copy("作业动作", "Activity"), copy("时间归属桶", "Time Bucket"), copy("样本数", "Samples"), "P50 (s)", "P75 (s)", "P90 (s)", "Max (s)", copy("暂估基线 (s)", "Provisional Baseline (s)")]}
           rows={(stats?.activity_breakdown ?? []).map((r: Row) => [
             <span key="a" className="code">{String(r.activity_code)}</span>,
             <Tag key="b" tone={r.time_bucket === "active_labor" ? "green" : "gray"}>{String(r.time_bucket)}</Tag>,
@@ -478,7 +478,7 @@ export function AdminCostMarginPanel({ actor }: { actor: Actor }) {
 
         {baselines.length > 0 && (
           <div style={{ marginTop: 12 }}>
-            <strong>{copy("§43.3 初始暂估作业基准表（明确标注来源，等待 TASK-199B 实仓复验校准）", "§43.3 Provisional Activity Baselines (Pending TASK-199B Field Calibration)")}</strong>
+            <strong>{copy("初始暂估作业基准表（明确标注来源，等待实仓复验校准）", "Provisional Activity Baselines (Pending Field Calibration)")}</strong>
             <Table
               headers={[copy("作业", "Activity"), copy("复杂度", "Complexity"), copy("单位", "Unit"), copy("暂估区间 (分钟)", "Est. Range (min)"), copy("当前模型假设 (分钟)", "Model Assumption (min)"), copy("来源 / 样本数", "Source / Samples")]}
               rows={baselines.map((b) => [

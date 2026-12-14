@@ -78,7 +78,7 @@ export function AdminCaptureVerificationPanel() {
 
   return (
     <Panel
-      title={copy("早期无线摄影技术验证与路线门禁（TASK-189A · §113.3）", "Wireless Capture Verification & Track Gate (TASK-189A · §113.3)")}
+      title={copy("无线摄影技术验证与路线门禁", "Wireless Capture Verification & Track Gate")}
       subtitle={copy(
         "严格隔离于 device_test 探针上下文，不触发任何真实客户订单/报告业务；未完成真机矩阵前真实硬件状态保持 PENDING_REAL_HARDWARE。",
         "Isolated under device_test probe context without affecting real customer orders or reports; hardware readiness remains PENDING_REAL_HARDWARE until real-device verification passes.",

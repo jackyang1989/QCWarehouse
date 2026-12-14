@@ -111,7 +111,7 @@ export function BackupOverviewPanel({ overview }: { overview: ReturnType<typeof 
           {copy("核对最近一次可恢复的快照、独立存储和撤销记录。隔离恢复通过不代表已恢复生产；生产恢复仍需两名不同的超级管理员审批。", "Review the latest recoverable snapshot, separate storage, and revocations. A successful isolated drill does not restore production. Two different super administrators must authorize production recovery.")}
         </p>
         <div className="actions" style={{ marginTop: 8 }}>
-          <Link className="button sm" href="/admin/operations">{copy("前往 Worker 运行池与系统健康 (PAGE-M15) →", "Open worker pools and system health (PAGE-M15) →")}</Link>
+          <Link className="button sm" href="/admin/operations">{copy("前往 Worker 运行池与系统健康 →", "Open worker pools and system health →")}</Link>
         </div>
       </div>
 
@@ -177,7 +177,7 @@ export function BackupOverviewPanel({ overview }: { overview: ReturnType<typeof 
             <p className="muted">{copy("计划时区：", "Schedule time zone: ")}{d.policy?.timezone ?? "—"} · {copy("保存策略不会安装执行器。受控任务必须实际运行且校验成功才会生成恢复凭证。超出保留期的副本不会自动删除。", "Saving the policy does not install a runner. Recovery evidence is available only after a controlled run and verified checks. Copies outside the retention window are not deleted automatically.")}</p>
           </Panel>
           <div className="ops-columns">
-            <Panel title={copy("自动备份策略与独立副本目标（§68.2）", "Scheduled backup policy and separate-copy target (§68.2)")}>
+            <Panel title={copy("自动备份策略与独立副本目标", "Scheduled backup policy and separate-copy target")}>
               <Form
                 label={copy("更新备份策略（需要 MFA）", "Update backup policy (MFA required)")}
                 disabled={writing}
@@ -234,7 +234,7 @@ export function BackupOverviewPanel({ overview }: { overview: ReturnType<typeof 
               </Form>
             </Panel>
 
-            <Panel title={copy("备份登记与防复活墓碑水位（§68.3）", "Backup registration and revocation replay watermarks (§68.3)")}>
+            <Panel title={copy("备份登记与防复活墓碑水位", "Backup registration and revocation replay watermarks")}>
               <Form
                 label={copy("登记待核验备份", "Register a backup pending verification")}
                 disabled={writing}
@@ -265,7 +265,7 @@ export function BackupOverviewPanel({ overview }: { overview: ReturnType<typeof 
             </Panel>
           </div>
 
-          <Panel title={copy("备份清单批次与隔离恢复演练（§68.4）", "Backup manifests and isolated recovery drills (§68.4)")}>
+          <Panel title={copy("备份清单批次与隔离恢复演练", "Backup manifests and isolated recovery drills")}>
             {!(d.backup_runs ?? []).length && <Empty>{copy("暂无备份批次记录。", "No backup runs yet.")}</Empty>}
             {(d.backup_runs ?? []).map((b: Row) => (
               <details className="card" key={b.id}>
@@ -321,7 +321,7 @@ export function BackupOverviewPanel({ overview }: { overview: ReturnType<typeof 
             ))}
           </Panel>
 
-          <Panel title={copy("受控生产恢复双人审批与 Runbook 门禁（§68.5 · 禁止无审批一键覆盖生产）", "Two-person approval and runbook for controlled production recovery (§68.5)")}>
+          <Panel title={copy("受控生产恢复双人审批与 Runbook 门禁（禁止无审批一键覆盖生产）", "Two-person approval and runbook for controlled production recovery")}>
             <div className="ops-columns">
               <div>
                 {receipts.length === 0 ? <Empty>{copy("尚无已复核的隔离恢复凭证。请先在上方核对备份批次并签收受控演练结果。", "No reviewed isolated recovery receipts are available. Review a backup and acknowledge its drill evidence above first.")}</Empty> : <Form

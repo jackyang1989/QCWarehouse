@@ -129,7 +129,7 @@ export function WarehouseReceivingWorkbench({ actor }: { actor: Actor }) {
     <>
       <div className="page-head row">
         <div>
-          <p className="eyebrow">PAGE-H15 / CONTINUOUS RECEIVING DESK</p>
+          <p className="eyebrow">{copy("仓库收货台 / 连续扫码入库", "WAREHOUSE / CONTINUOUS RECEIVING DESK")}</p>
           <h1>{copy("连续收货与外箱查验工作台", "Continuous Receiving & Outer Box Inspection")}</h1>
           <p className="muted">
             {copy(
@@ -700,12 +700,12 @@ function IdentifySelection({ actor, target }: { actor: Actor; target: string | n
     <>
       <div className="page-head row">
         <div>
-          <p className="eyebrow">PAGE-H16 / {t(locale, "h16.eyebrow")}</p>
+          <p className="eyebrow">{t(locale, "h16.eyebrow")}</p>
           <h1>{t(locale, "h16.title")}</h1>
           <p className="muted">{t(locale, "h16.intro")}</p>
         </div>
         <div className="head-actions">
-          <Link className="button" href="/wh/receiving">{t(locale, "h16.back")} (H15)</Link>
+          <Link className="button" href="/wh/receiving">{t(locale, "h16.back")}</Link>
         </div>
       </div>
       {(wbLoad.error || wbLoad.denied) && <>

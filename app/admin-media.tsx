@@ -103,7 +103,7 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
       {mediaLoad.error && <StatusBanner tone="error" title={l("列表加载失败", "Failed to Load List")}>{mediaLoad.error}</StatusBanner>}
 
       <Panel
-        title={l("全局媒体与证据中心 (PAGE-M41)", "Global Media & Evidence Center (PAGE-M41)")}
+        title={l("全局媒体与证据中心", "Global Media & Evidence Center")}
         subtitle={l("原件不可覆盖、时间与责任人真实可信、物理存储字节去重核算与历史兼容迁移对账", "Immutable originals, verified timestamps and ownership, deduplicated physical storage accounting, and legacy migration reconciliation")}
       >
         {stats && (
