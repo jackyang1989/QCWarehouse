@@ -18,11 +18,23 @@ const STATUS_TONE: Record<string, "green" | "yellow" | "blue" | "red" | "gray" |
   retired: "red",
 };
 
-const WORKED_TITLES: Record<string, string> = {
-  ex1_single_l1_m01_m02: "算例 1：1 件 L1 基础 + 5点测量 ($5+$12 = $17)",
-  ex2_batch_50_partial_10m02_5m04: "算例 2：50件基础 + 10件5点 + 5件面料 (50×5+10×12+5×7 = $405)",
-  ex3_compare_3_l1_full: "算例 3：3件比较 + 全项模块 + 比较费 ($35 + 3×29 = $122)",
-  ex4_golden_match_5_l1_same_ref: "算例 4：同一确认样匹配5件 + 基础/5点 ($10 + 5×25 = $135)",
+const WORKED_TITLES: Record<string, [string, string]> = {
+  ex1_single_l1_m01_m02: [
+    "算例 1：1 件 L1 基础 + 5点测量 ($5+$12 = $17)",
+    "Example 1: 1pc L1 Base + 5-point Measurement ($5+$12 = $17)",
+  ],
+  ex2_batch_50_partial_10m02_5m04: [
+    "算例 2：50件基础 + 10件5点 + 5件面料 (50×5+10×12+5×7 = $405)",
+    "Example 2: 50pc Base + 10pc 5-pt + 5pc Fabric (50×5+10×12+5×7 = $405)",
+  ],
+  ex3_compare_3_l1_full: [
+    "算例 3：3件比较 + 全项模块 + 比较费 ($35 + 3×29 = $122)",
+    "Example 3: 3pc Comparison + Full Modules + Compare Fee ($35 + 3×29 = $122)",
+  ],
+  ex4_golden_match_5_l1_same_ref: [
+    "算例 4：同一确认样匹配5件 + 基础/5点 ($10 + 5×25 = $135)",
+    "Example 4: Same Golden Sample 5pc Match + Base/5-pt ($10 + 5×25 = $135)",
+  ],
 };
 
 const TRANSLATOR_ELIGIBLE_ROLES = new Set(["super_admin", "template_admin", "reviewer", "support"]);
@@ -46,6 +58,7 @@ function toDatetimeLocalValue(iso?: string | null): string {
 export function AdminPricingDesk({ actor }: { actor: Actor }) {
   const { locale } = useLocale();
   const zh = locale === "zh-CN";
+  const copy = (cn: string, en: string) => (zh ? cn : en);
   const [deskTab, setDeskTab] = useState<"pricing" | "cost_margin" | "capacity_sla">("pricing");
   const [statusFilter, setStatusFilter] = useState("");
   const [search, setSearch] = useState("");
@@ -189,10 +202,10 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
         note: "Saved via PAGE-M22 Unified Pricing Console",
       });
       resetDrafts();
-      setBanner("已保存统一价格簿修订草稿，等待非作者独立审核后生效");
+      setBanner(copy("已保存统一价格簿修订草稿，等待非作者独立审核后生效", "Unified pricing book revision draft saved; awaiting independent non-author review."));
       reloadAll();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "保存失败");
+      setActionError(err instanceof Error ? err.message : copy("保存失败", "Save failed"));
     }
   }
 
@@ -206,7 +219,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
     for (const lvl of ["L1", "L2", "L3", "L4", "L5"]) {
       const a = sA.complexity_rates?.[lvl]?.unit_cents ?? null;
       const b = sB.complexity_rates?.[lvl]?.unit_cents ?? null;
-      if (a !== b) rows.push({ key: `complexity:${lvl}`, a: a == null ? "人工核价" : fmtMoney(Number(a), String(sA.currency ?? "USD")), b: b == null ? "人工核价" : fmtMoney(Number(b), String(sB.currency ?? "USD")) });
+      if (a !== b) rows.push({ key: `complexity:${lvl}`, a: a == null ? copy("人工核价", "Manual Quote") : fmtMoney(Number(a), String(sA.currency ?? "USD")), b: b == null ? copy("人工核价", "Manual Quote") : fmtMoney(Number(b), String(sB.currency ?? "USD")) });
     }
     const modKeys = new Set([...Object.keys(sA.module_rates ?? {}), ...Object.keys(sB.module_rates ?? {})]);
     for (const mk of modKeys) {
@@ -234,21 +247,21 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
           className={`button sm${deskTab === "pricing" ? " primary" : ""}`}
           onClick={() => setDeskTab("pricing")}
         >
-          统一价格簿与审批（TASK-197）
+          {copy("统一价格簿与审批（TASK-197）", "Unified Pricing Books & Approval (TASK-197)")}
         </button>
         <button
           type="button"
           className={`button sm${deskTab === "cost_margin" ? " primary" : ""}`}
           onClick={() => setDeskTab("cost_margin")}
         >
-          工时统计、成本模型与毛利沙盘（TASK-198）
+          {copy("工时统计、成本模型与毛利沙盘（TASK-198）", "Hours, Cost Model & Margin Sandbox (TASK-198)")}
         </button>
         <button
           type="button"
           className={`button sm${deskTab === "capacity_sla" ? " primary" : ""}`}
           onClick={() => setDeskTab("capacity_sla")}
         >
-          产能与 SLA 计算底座（TASK-199）
+          {copy("产能与 SLA 计算底座（TASK-199）", "Capacity & SLA Engine (TASK-199)")}
         </button>
       </div>
       {deskTab === "capacity_sla" ? (
@@ -258,8 +271,11 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
       ) : (
         <>
       <Panel
-        title="统一商业定价与审批配置中心（PAGE-M22）"
-        subtitle="管理内部复杂度基价（对客严格隐藏）、M01–M11 模块分项定价与依赖/互斥、21 种合法计费单位、Compare/Golden 专项模型、优惠与覆盖规则、批量调价预览与 §43.2 算例核算。"
+        title={copy("统一商业定价与审批配置中心（PAGE-M22）", "Unified Commercial Pricing & Approval Hub (PAGE-M22)")}
+        subtitle={copy(
+          "管理内部复杂度基价（对客严格隐藏）、M01–M11 模块分项定价与依赖/互斥、21 种合法计费单位、Compare/Golden 专项模型、优惠与覆盖规则、批量调价预览与 §43.2 算例核算。",
+          "Manage internal complexity base rates (hidden from customers), M01–M11 module rates & dependencies/exclusions, 21 valid billing units, Compare/Golden fees, overrides & discounts, batch adjustment previews, and §43.2 worked examples.",
+        )}
         badge={
           <div className="actions">
             {canEdit && (
@@ -269,7 +285,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   className="button sm"
                   onClick={() => setShowCreateForm((prev) => !prev)}
                 >
-                  {showCreateForm ? "收起新建表单" : "+ 新建定价簿"}
+                  {showCreateForm ? copy("收起新建表单", "Hide Create Form") : copy("+ 新建定价簿", "+ New Pricing Book")}
                 </button>
                 <Action
                   sm
@@ -277,12 +293,15 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   run={async () => {
                     const res = (await request("/staff/admin/pricing/seed-init", "POST", {})) as Row;
                     setBanner(
-                      `§43.2 定价簿幂等初始化完成（${String(res.seed_version)}）：新增 ${String(res.inserted_counts?.pricing_books ?? 0)} 套，保留既有 ${String(res.skipped_existing_counts?.pricing_books ?? 0)} 套（默认沙盒草稿态，需 TASK-197B 商业签收后方可开放真实生产售卖）。`,
+                      copy(
+                        `§43.2 定价簿幂等初始化完成（${String(res.seed_version)}）：新增 ${String(res.inserted_counts?.pricing_books ?? 0)} 套，保留既有 ${String(res.skipped_existing_counts?.pricing_books ?? 0)} 套（默认沙盒草稿态，需 TASK-197B 商业签收后方可开放真实生产售卖）。`,
+                        `§43.2 pricing books initialized (${String(res.seed_version)}): inserted ${String(res.inserted_counts?.pricing_books ?? 0)}, kept ${String(res.skipped_existing_counts?.pricing_books ?? 0)} (sandbox draft; live production sale requires TASK-197B commercial sign-off).`,
+                      ),
                     );
                     reloadAll();
                   }}
                 >
-                  幂等初始化 §43.2 定价草稿簿
+                  {copy("幂等初始化 §43.2 定价草稿簿", "Initialize §43.2 Draft Books")}
                 </Action>
               </>
             )}
@@ -306,11 +325,11 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
         {showCreateForm && canEdit && (
           <div className="card-soft" style={{ marginBottom: 14 }}>
             <Form
-              label="新建统一商业定价草稿簿（基于现有基线结构创建）"
+              label={copy("新建统一商业定价草稿簿（基于现有基线结构创建）", "Create Unified Commercial Pricing Draft (from existing baseline)")}
               run={async (f) => {
                 const baselineId = text(f, "baseline_id");
                 if (!baselineId) {
-                  throw new Error("请先点击右上角「幂等初始化 §43.2 定价草稿簿」生成基线模板后再新建。");
+                  throw new Error(copy("请先点击右上角「幂等初始化 §43.2 定价草稿簿」生成基线模板后再新建。", "Click 'Initialize §43.2 Draft Books' first to generate a baseline template."));
                 }
                 const baseRes = (await request(`/staff/admin/pricing/books/${baselineId}`)) as Row;
                 const base = baseRes.book as Row;
@@ -342,22 +361,22 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                 setShowCreateForm(false);
                 setSelectedId(String(created.id));
                 resetDrafts();
-                setBanner(`已创建新定价草稿簿 ${String(created.code)}`);
+                setBanner(copy(`已创建新定价草稿簿 ${String(created.code)}`, `Created pricing draft ${String(created.code)}`));
                 reloadAll();
               }}
             >
               <div className="inline-form">
                 <Select
                   name="baseline_id"
-                  label="参考结构基线"
-                  choices={books.map((b) => ({ id: String(b.id), label: `${String(b.code)} · ${String(b.name_zh)}` }))}
+                  label={copy("参考结构基线", "Baseline Structure")}
+                  choices={books.map((b) => ({ id: String(b.id), label: `${String(b.code)} · ${String(zh ? b.name_zh : (b.name_en ?? b.name_zh))}` }))}
                 />
-                <Field name="code" label="唯一编码（小写字母/数字/下划线）" value="apparel_custom_usd" />
-                <Field name="name_zh" label="中文名称" value="定制服装质检定价草稿" />
+                <Field name="code" label={copy("唯一编码（小写字母/数字/下划线）", "Unique Code (lowercase/digits/underscore)")} value="apparel_custom_usd" />
+                <Field name="name_zh" label={copy("中文名称", "Chinese Name")} value={copy("定制服装质检定价草稿", "Custom Apparel Pricing Draft")} />
                 <Field name="name_en" label="English Name" value="Custom Apparel Pricing Schedule" />
                 <Select
                   name="currency"
-                  label="结算币种"
+                  label={copy("结算币种", "Settlement Currency")}
                   choices={[
                     { id: "USD", label: "USD" },
                     { id: "CNY", label: "CNY" },
@@ -366,7 +385,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                     { id: "GBP", label: "GBP" },
                   ]}
                 />
-                <Field name="description_zh" label="中文说明" value="新建模块化定价草稿簿" required={false} />
+                <Field name="description_zh" label={copy("中文说明", "Chinese Description")} value={copy("新建模块化定价草稿簿", "New modular pricing draft (ZH)")} required={false} />
                 <Field name="description_en" label="English Description" value="New modular pricing draft" required={false} />
               </div>
             </Form>
@@ -376,38 +395,41 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
         {overview?.summary && (
           <div className="metric-grid">
             <div className="metric-card">
-              <span className="muted small">统一价格簿</span>
-              <strong>{overview.summary.total_books ?? 0} 套（已发布 {overview.summary.published_books ?? 0}）</strong>
-              <span className="small muted">支持 21 种标准计费单位 · 自动批量折扣默认关闭</span>
+              <span className="muted small">{copy("统一价格簿", "Unified Pricing Books")}</span>
+              <strong>{copy(`${overview.summary.total_books ?? 0} 套（已发布 ${overview.summary.published_books ?? 0}）`, `${overview.summary.total_books ?? 0} books (${overview.summary.published_books ?? 0} published)`)}</strong>
+              <span className="small muted">{copy("支持 21 种标准计费单位 · 自动批量折扣默认关闭", "Supports 21 billing units · Auto volume discount disabled by default")}</span>
             </div>
             <div className="metric-card">
-              <span className="muted small">不可变冻结版本</span>
-              <strong>{overview.summary.versions_total ?? 0} 个历史版本</strong>
-              <span className="small muted">business_approved=false（仅限验收/沙盒测试）</span>
+              <span className="muted small">{copy("不可变冻结版本", "Immutable Frozen Versions")}</span>
+              <strong>{copy(`${overview.summary.versions_total ?? 0} 个历史版本`, `${overview.summary.versions_total ?? 0} versions`)}</strong>
+              <span className="small muted">{copy("business_approved=false（仅限验收/沙盒测试）", "business_approved=false (acceptance/sandbox only)")}</span>
             </div>
             <div className="metric-card">
-              <span className="muted small">已存档服务端正式报价单</span>
-              <strong>{overview.summary.quotes_total ?? 0} 笔有效/锁定报价</strong>
-              <span className="small muted">新价发布自动拦截过期/PRICE_CHANGED（T01/T30）</span>
+              <span className="muted small">{copy("已存档服务端正式报价单", "Archived Server Quotes")}</span>
+              <strong>{copy(`${overview.summary.quotes_total ?? 0} 笔有效/锁定报价`, `${overview.summary.quotes_total ?? 0} active/locked quotes`)}</strong>
+              <span className="small muted">{copy("新价发布自动拦截过期/PRICE_CHANGED（T01/T30）", "New releases block stale/PRICE_CHANGED quotes (T01/T30)")}</span>
             </div>
           </div>
         )}
       </Panel>
 
-      <Panel title="价格簿目录与独立审核状态" subtitle="遵循严格三权分立：财务/超管起草与提审，非作者独立审核人（reviewer/super_admin）批准发布不可变版本。">
+      <Panel
+        title={copy("价格簿目录与独立审核状态", "Pricing Book Catalog & Independent Review")}
+        subtitle={copy("遵循严格三权分立：财务/超管起草与提审，非作者独立审核人（reviewer/super_admin）批准发布不可变版本。", "Strict SoD: finance/super_admin drafts & submits; independent reviewer publishes immutable versions.")}
+      >
         <div className="inline-form" style={{ marginBottom: 12 }}>
           <label>
-            <span>状态筛选</span>
+            <span>{copy("状态筛选", "Status Filter")}</span>
             <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
-              <option value="">全部</option>
-              <option value="draft">草稿 (draft)</option>
-              <option value="in_review">待审核 (in_review)</option>
-              <option value="published">已发布 (published)</option>
-              <option value="retired">已退役 (retired)</option>
+              <option value="">{copy("全部", "All")}</option>
+              <option value="draft">{copy("草稿 (draft)", "Draft (draft)")}</option>
+              <option value="in_review">{copy("待审核 (in_review)", "In Review (in_review)")}</option>
+              <option value="published">{copy("已发布 (published)", "Published (published)")}</option>
+              <option value="retired">{copy("已退役 (retired)", "Retired (retired)")}</option>
             </select>
           </label>
           <label>
-            <span>编码/名称搜索</span>
+            <span>{copy("编码/名称搜索", "Search Code / Name")}</span>
             <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="apparel_modular_usd" />
           </label>
         </div>
@@ -416,7 +438,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
           <div className="card-soft" style={{ marginBottom: 14 }}>
             <Form
               key={String(cloningBook.id)}
-              label={`复制「${String(cloningBook.name_zh)}」为新定价簿`}
+              label={copy(`复制「${String(cloningBook.name_zh)}」为新定价簿`, `Clone "${String(cloningBook.name_en ?? cloningBook.name_zh)}" as New Book`)}
               run={async (f) => {
                 const created = (await request(`/staff/admin/pricing/books/${cloningBook.id}/clone`, "POST", {
                   code: text(f, "code").toLowerCase(),
@@ -425,16 +447,16 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                 })) as Row;
                 setSelectedId(String(created.id));
                 resetDrafts();
-                setBanner(`已复制定价簿 ${String(created.code)} 为新草稿`);
+                setBanner(copy(`已复制定价簿 ${String(created.code)} 为新草稿`, `Cloned pricing book ${String(created.code)} as new draft`));
                 reloadAll();
               }}
             >
               <div className="inline-form">
-                <Field name="code" label="新编码" value={`${String(cloningBook.code)}_v2`} />
-                <Field name="name_zh" label="中文名称" value={`${String(cloningBook.name_zh)}（副本）`} />
+                <Field name="code" label={copy("新编码", "New Code")} value={`${String(cloningBook.code)}_v2`} />
+                <Field name="name_zh" label={copy("中文名称", "Chinese Name")} value={`${String(cloningBook.name_zh)}${copy("（副本）", " (Clone)")}`} />
                 <Field name="name_en" label="English Name" value={`${String(cloningBook.name_en)} (Clone)`} />
                 <button type="button" className="button sm" onClick={() => setCloningBook(null)}>
-                  取消复制
+                  {copy("取消复制", "Cancel Clone")}
                 </button>
               </div>
             </Form>
@@ -442,23 +464,29 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
         )}
 
         <Table
-          headers={["编码", "名称 / 范围", "币种与自动折扣", "状态 / 版本", "操作"]}
+          headers={[
+            copy("编码", "Code"),
+            copy("名称 / 范围", "Name / Scope"),
+            copy("币种与自动折扣", "Currency & Auto Discount"),
+            copy("状态 / 版本", "Status / Version"),
+            copy("操作", "Actions"),
+          ]}
           rows={books.map((b) => {
             const isAuthor = b.created_by === actor.id || b.submitted_by === actor.id;
             const cur = String(b.currency ?? "USD");
             return [
               <span key="c" className="code">{String(b.code)}</span>,
               <div key="n" className="cell-stack">
-                <strong>{String(b.name_zh)}</strong>
-                <small className="muted">{liveBookId === b.id ? "正式价表已启用" : `候选范围：${String(b.publication_scope)}`}</small>
+                <strong>{String(zh ? b.name_zh : (b.name_en ?? b.name_zh))}</strong>
+                <small className="muted">{liveBookId === b.id ? copy("正式价表已启用", "Production schedule active") : copy(`候选范围：${String(b.publication_scope)}`, `Scope: ${String(b.publication_scope)}`)}</small>
               </div>,
               <div key="cur" className="cell-stack small">
-                <span>{cur} · 最低消费 {fmtMoney(Number(b.minimum_order_cents ?? 0), cur)}</span>
-                <span className="muted">自动数量折扣：{b.auto_volume_discount_enabled ? "开启（有工时依据）" : "关闭（默认）"}</span>
+                <span>{cur} · {copy("最低消费", "Min order")} {fmtMoney(Number(b.minimum_order_cents ?? 0), cur)}</span>
+                <span className="muted">{copy("自动数量折扣：", "Auto volume discount: ")}{b.auto_volume_discount_enabled ? copy("开启（有工时依据）", "On (labor-justified)") : copy("关闭（默认）", "Off (default)")}</span>
               </div>,
               <div key="st" className="cell-stack">
                 <Tag tone={STATUS_TONE[String(b.status)] ?? "gray"}>{String(b.status)}</Tag>
-                <small className="muted">草稿 d{String(b.current_draft_version)} {b.published_version ? `· 已发布 v${String(b.published_version)}` : ""}</small>
+                <small className="muted">{copy("草稿", "Draft")} d{String(b.current_draft_version)} {b.published_version ? `· ${copy("已发布", "Published")} v${String(b.published_version)}` : ""}</small>
               </div>,
               <div key="op" className="row flexwrap" style={{ gap: 6 }}>
                 <button
@@ -469,11 +497,11 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                     resetDrafts();
                   }}
                 >
-                  可视化配置与算例
+                  {copy("可视化配置与算例", "Configure & Examples")}
                 </button>
                 {canEdit && (
                   <button type="button" className="button sm" onClick={() => setCloningBook(b)}>
-                    复制
+                    {copy("复制", "Clone")}
                   </button>
                 )}
                 {canEdit && (
@@ -485,7 +513,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                       setExportSnapshot(snap);
                     }}
                   >
-                    导出快照
+                    {copy("导出快照", "Export Snapshot")}
                   </Action>
                 )}
                 {canEdit && b.status === "draft" && (
@@ -494,11 +522,11 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                     run={async () => {
                       await request(`/staff/admin/pricing/books/${b.id}/submit`, "POST", {});
                       resetDrafts();
-                      setBanner(`价格簿 ${String(b.code)} 已提交独立审核`);
+                      setBanner(copy(`价格簿 ${String(b.code)} 已提交独立审核`, `Pricing book ${String(b.code)} submitted for independent review`));
                       reloadAll();
                     }}
                   >
-                    提审
+                    {copy("提审", "Submit")}
                   </Action>
                 )}
                 {canReview && (b.status === "draft" || b.status === "in_review") && !isAuthor && (
@@ -508,27 +536,27 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                     run={async () => {
                       await request(`/staff/admin/pricing/books/${b.id}/publish`, "POST", { publication_scope: "sandbox_acceptance", note: "Independent review publish (sandbox)" });
                       resetDrafts();
-                      setBanner(`已独立审核并冻结发布价格簿 ${String(b.code)}`);
+                      setBanner(copy(`已独立审核并冻结发布价格簿 ${String(b.code)}`, `Independently reviewed & published ${String(b.code)}`));
                       reloadAll();
                     }}
                   >
-                    独立发布
+                    {copy("独立发布", "Publish (SoD)")}
                   </Action>
                 )}
                 {canReview && (b.status === "draft" || b.status === "in_review") && !isAuthor && (
                   <Action sm run={async () => {
                     await request(`/staff/admin/pricing/books/${b.id}/publish`, "POST", { publication_scope: "production_pending_197b" });
                     resetDrafts();
-                    setBanner("已冻结正式候选价表，待商业批准与 TASK-243 签收");
+                    setBanner(copy("已冻结正式候选价表，待商业批准与 TASK-243 签收", "Production candidate frozen pending commercial approval & TASK-243 sign-off"));
                     reloadAll();
-                  }}>冻结正式候选</Action>
+                  }}>{copy("冻结正式候选", "Freeze Production Candidate")}</Action>
                 )}
                 {actor.roles.includes("super_admin") && b.publication_scope === "production_pending_197b" && b.latest_published_version_id && (
                   <Action sm run={async () => {
                     await request(`/staff/admin/pricing/books/${b.id}/publish`, "POST", { publication_scope: "production" });
-                    setBanner("已启用签收对应的正式价表与 SLA");
+                    setBanner(copy("已启用签收对应的正式价表与 SLA", "Activated signed-off production pricing book & SLA"));
                     reloadAll();
-                  }}>启用已签收的价表与 SLA</Action>
+                  }}>{copy("启用已签收的价表与 SLA", "Activate Signed-Off Schedule & SLA")}</Action>
                 )}
                 {canEdit && b.status === "published" && (
                   <Action
@@ -536,25 +564,25 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                     run={async () => {
                       await request(`/staff/admin/pricing/books/${b.id}/retire`, "POST", {});
                       resetDrafts();
-                      setBanner(`已下线退役价格簿 ${String(b.code)}`);
+                      setBanner(copy(`已下线退役价格簿 ${String(b.code)}`, `Retired pricing book ${String(b.code)}`));
                       reloadAll();
                     }}
                   >
-                    退役
+                    {copy("退役", "Retire")}
                   </Action>
                 )}
               </div>,
             ];
           })}
-          empty="尚未初始化定价簿，请点击上方按钮初始化 §43.2 服装模块化定价草稿。"
+          empty={copy("尚未初始化定价簿，请点击上方按钮初始化 §43.2 服装模块化定价草稿。", "No pricing books yet; click Initialize above to seed §43.2 apparel modular drafts.")}
         />
 
         {exportSnapshot && (
           <div className="card-soft" style={{ marginTop: 12 }}>
             <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
-              <strong>快照导出：{String(exportSnapshot.book?.code ?? "")}（{String(exportSnapshot.exported_at ?? "")}）</strong>
+              <strong>{copy("快照导出：", "Snapshot Export: ")}{String(exportSnapshot.book?.code ?? "")}（{String(exportSnapshot.exported_at ?? "")}）</strong>
               <button type="button" className="button sm" onClick={() => setExportSnapshot(null)}>
-                关闭导出预览
+                {copy("关闭导出预览", "Close Export Preview")}
               </button>
             </div>
             <pre className="small" style={{ maxHeight: 240, overflow: "auto", margin: 0 }}>
@@ -567,26 +595,26 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
       {selectedId && book && (
         <>
           <Panel
-            title={`可视化定价矩阵编辑器：${String(draftMeta?.name_zh ?? book.name_zh)} (${String(book.code)})`}
-            subtitle="禁止散落硬编码，全部费率使用整数最小货币单位，支持所见即所得调整后一键运行 §43.2 四组算例检验。"
+            title={`${copy("可视化定价矩阵编辑器：", "Visual Pricing Matrix Editor: ")}${String(zh ? (draftMeta?.name_zh ?? book.name_zh) : (draftMeta?.name_en ?? book.name_en ?? book.name_zh))} (${String(book.code)})`}
+            subtitle={copy("禁止散落硬编码，全部费率使用整数最小货币单位，支持所见即所得调整后一键运行 §43.2 四组算例检验。", "All rates stored in integer minor units; supports live adjustments and one-click §43.2 worked-example verification.")}
             badge={
               canEdit && hasUnsaved ? (
                 <div className="actions">
                   <Action sm primary run={saveBookDraft}>
-                    保存全部价格改动为新草稿
+                    {copy("保存全部价格改动为新草稿", "Save All Changes as Draft")}
                   </Action>
                   <button type="button" className="button sm" onClick={() => resetDrafts(false)}>
-                    放弃未保存改动
+                    {copy("放弃未保存改动", "Discard Unsaved Changes")}
                   </button>
                 </div>
               ) : null
             }
           >
             <div className="card-soft" style={{ marginBottom: 14 }}>
-              <strong>0. 价格簿基础信息、币种与排期设置</strong>
+              <strong>{copy("0. 价格簿基础信息、币种与排期设置", "0. Pricing Book Metadata, Currency & Schedule")}</strong>
               <div className="inline-form" style={{ marginTop: 8 }}>
                 <label>
-                  <span>中文名称</span>
+                  <span>{copy("中文名称", "Chinese Name")}</span>
                   <input
                     disabled={!canEdit}
                     value={String(draftMeta?.name_zh ?? book.name_zh ?? "")}
@@ -602,7 +630,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   />
                 </label>
                 <label>
-                  <span>结算币种</span>
+                  <span>{copy("结算币种", "Currency")}</span>
                   <select
                     disabled={!canEdit}
                     value={activeCurrency}
@@ -614,19 +642,19 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   </select>
                 </label>
                 <label>
-                  <span>取整模式</span>
+                  <span>{copy("取整模式", "Rounding Mode")}</span>
                   <select
                     disabled={!canEdit}
                     value={String(draftOrderRules?.rounding_mode ?? book.rounding_mode ?? "ceil")}
                     onChange={(e) => setDraftOrderRules({ ...(draftOrderRules ?? {}), rounding_mode: e.target.value })}
                   >
-                    <option value="ceil">向上取整 (ceil)</option>
-                    <option value="round">四舍五入 (round)</option>
-                    <option value="floor">向下取整 (floor)</option>
+                    <option value="ceil">{copy("向上取整 (ceil)", "Ceiling (ceil)")}</option>
+                    <option value="round">{copy("四舍五入 (round)", "Round half up (round)")}</option>
+                    <option value="floor">{copy("向下取整 (floor)", "Floor (floor)")}</option>
                   </select>
                 </label>
                 <label>
-                  <span>中文说明</span>
+                  <span>{copy("中文说明", "Chinese Description")}</span>
                   <input
                     disabled={!canEdit}
                     value={String(draftMeta?.description_zh ?? book.description_zh ?? "")}
@@ -642,7 +670,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   />
                 </label>
                 <label>
-                  <span>定时生效时间（effective_from，留空则发布即刻生效）</span>
+                  <span>{copy("定时生效时间（effective_from，留空则发布即刻生效）", "Scheduled Effective Time (effective_from, blank = immediate)")}</span>
                   <input
                     type="datetime-local"
                     disabled={!canEdit}
@@ -659,16 +687,16 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
             </div>
 
             <div className="card-soft" style={{ marginBottom: 14 }}>
-              <strong>1. 内部复杂度基价（L1–L5 · 对客户端及公开目录严格隐藏）</strong>
+              <strong>{copy("1. 内部复杂度基价（L1–L5 · 对客户端及公开目录严格隐藏）", "1. Internal Complexity Base Rates (L1–L5 · strictly hidden from customers)")}</strong>
               <Table
-                headers={["等级编码（内部）", "说明", "单件基价（最小货币单位）", "折算金额", "计价模式"]}
+                headers={[copy("等级编码（内部）", "Tier Code (Internal)"), copy("说明", "Label"), copy("单件基价（最小货币单位）", "Unit Rate (minor units)"), copy("折算金额", "Formatted"), copy("计价模式", "Billing Unit")]}
                 rows={["L1", "L2", "L3", "L4", "L5"].map((lvl) => {
                   const def = activeComplexity[lvl] ?? {};
                   return [
                     <span key="l" className="code">{lvl}</span>,
-                    <span key="n" className="small">{String(def.name_zh ?? lvl)}</span>,
+                    <span key="n" className="small">{String(zh ? (def.name_zh ?? lvl) : (def.name_en ?? def.name_zh ?? lvl))}</span>,
                     lvl === "L5" ? (
-                      <span key="c" className="muted small">人工专员核价</span>
+                      <span key="c" className="muted small">{copy("人工专员核价", "Manual specialist quote")}</span>
                     ) : (
                       <input
                         key="c"
@@ -690,16 +718,16 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
             </div>
 
             <div className="card-soft" style={{ marginBottom: 14 }}>
-              <strong>2. 服务模块费用、依赖与互斥配置（M01–M11）</strong>
+              <strong>{copy("2. 服务模块费用、依赖与互斥配置（M01–M11）", "2. Service Module Rates, Prerequisites & Exclusions (M01–M11)")}</strong>
               <Table
-                headers={["模块", "模块名称与选项", "计费单位", "前置依赖 (requires)", "互斥模块 (mutually_exclusive_with)", "单价（cents）", "金额"]}
+                headers={[copy("模块", "Module"), copy("模块名称与选项", "Module Name & Option"), copy("计费单位", "Billing Unit"), copy("前置依赖 (requires)", "Requires"), copy("互斥模块 (mutually_exclusive_with)", "Mutually Exclusive With"), copy("单价（cents）", "Rate (cents)"), copy("金额", "Formatted")]}
                 rows={Object.entries(activeModules).flatMap(([mCode, mod]) => {
                   const modObj = mod as Row;
                   return Object.entries(modObj.options ?? {}).map(([optKey, opt]: [string, any]) => [
                     <span key="m" className="code">{mCode}:{optKey}</span>,
                     <div key="n" className="cell-stack small">
-                      <strong>{String(modObj.name_zh)}</strong>
-                      <span className="muted">{String(opt.label_zh)}</span>
+                      <strong>{String(zh ? modObj.name_zh : (modObj.name_en ?? modObj.name_zh))}</strong>
+                      <span className="muted">{String(zh ? opt.label_zh : (opt.label_en ?? opt.label_zh))}</span>
                     </div>,
                     <span key="u" className="code small">{String(opt.billing_unit ?? modObj.billing_unit)}</span>,
                     <input
@@ -720,7 +748,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                       key="ex"
                       disabled={!canEdit || mCode === "M01"}
                       value={(modObj.mutually_exclusive_with ?? []).join(",")}
-                      placeholder="无"
+                      placeholder={copy("无", "None")}
                       onChange={(e) => {
                         const next = structuredClone(activeModules);
                         next[mCode].mutually_exclusive_with = e.target.value
@@ -741,7 +769,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                         setDraftModules(next);
                       }}
                     />,
-                    <strong key="usd">{opt.manual_quote ? "人工报价" : fmtMoney(Number(opt.unit_cents ?? 0), activeCurrency)}</strong>,
+                    <strong key="usd">{opt.manual_quote ? copy("人工报价", "Manual Quote") : fmtMoney(Number(opt.unit_cents ?? 0), activeCurrency)}</strong>,
                   ]);
                 })}
               />
@@ -817,10 +845,10 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
               </fieldset>
             </div>
             <div className="card-soft" style={{ marginBottom: 14 }}>
-              <strong>3. 样品比较、确认样匹配、自动数量折扣政策与订单/风险阈值（§07–§08 / §43.2）</strong>
+              <strong>{copy("3. 样品比较、确认样匹配、自动数量折扣政策与订单/风险阈值（§07–§08 / §43.2）", "3. Comparison, Golden Match, Auto Volume Discount & Order/Risk Caps (§07–§08 / §43.2)")}</strong>
               <div className="inline-form" style={{ marginTop: 8 }}>
                 <label>
-                  <span>两件比较费 (cents)</span>
+                  <span>{copy("两件比较费 (cents)", "2-Item Compare Fee (cents)")}</span>
                   <input
                     type="number"
                     disabled={!canEdit}
@@ -829,7 +857,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   />
                 </label>
                 <label>
-                  <span>三件比较费 (cents)</span>
+                  <span>{copy("三件比较费 (cents)", "3-Item Compare Fee (cents)")}</span>
                   <input
                     type="number"
                     disabled={!canEdit}
@@ -838,7 +866,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   />
                 </label>
                 <label>
-                  <span>超3件每增加1件 (cents)</span>
+                  <span>{copy("超3件每增加1件 (cents)", "Extra Item Over 3 (cents)")}</span>
                   <input
                     type="number"
                     disabled={!canEdit}
@@ -847,7 +875,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   />
                 </label>
                 <label>
-                  <span>确认样建档封存 (cents)</span>
+                  <span>{copy("确认样建档封存 (cents)", "Golden Seal Fee (cents)")}</span>
                   <input
                     type="number"
                     disabled={!canEdit}
@@ -856,7 +884,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   />
                 </label>
                 <label>
-                  <span>单批次调用确认样 (cents)</span>
+                  <span>{copy("单批次调用确认样 (cents)", "Golden Callout Batch Fee (cents)")}</span>
                   <input
                     type="number"
                     disabled={!canEdit}
@@ -865,7 +893,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   />
                 </label>
                 <label>
-                  <span>单件确认样匹配费 (cents)</span>
+                  <span>{copy("单件确认样匹配费 (cents)", "Golden Match Per Item (cents)")}</span>
                   <input
                     type="number"
                     disabled={!canEdit}
@@ -874,7 +902,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   />
                 </label>
                 <label>
-                  <span>订单固定受理费 (cents)</span>
+                  <span>{copy("订单固定受理费 (cents)", "Fixed Order Fee (cents)")}</span>
                   <input
                     type="number"
                     disabled={!canEdit}
@@ -885,7 +913,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   />
                 </label>
                 <label>
-                  <span>最低订单金额 (cents, 0=不设)</span>
+                  <span>{copy("最低订单金额 (cents, 0=不设)", "Min Order Total (cents, 0=none)")}</span>
                   <input
                     type="number"
                     disabled={!canEdit}
@@ -896,7 +924,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   />
                 </label>
                 <label>
-                  <span>在线自动报价数量上限</span>
+                  <span>{copy("在线自动报价数量上限", "Max Online Auto-Quote Qty")}</span>
                   <input
                     type="number"
                     disabled={!canEdit}
@@ -907,7 +935,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   />
                 </label>
                 <label>
-                  <span>在线自动报价总额上限 (cents)</span>
+                  <span>{copy("在线自动报价总额上限 (cents)", "Max Online Total (cents)")}</span>
                   <input
                     type="number"
                     disabled={!canEdit}
@@ -918,7 +946,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   />
                 </label>
                 <label>
-                  <span>报价有效期（小时）</span>
+                  <span>{copy("报价有效期（小时）", "Quote Validity (hours)")}</span>
                   <input
                     type="number"
                     disabled={!canEdit}
@@ -929,7 +957,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   />
                 </label>
                 <label>
-                  <span>启用自动数量折扣（须填工时效率依据）</span>
+                  <span>{copy("启用自动数量折扣（须填工时效率依据）", "Enable Auto Volume Discount (requires labor justification)")}</span>
                   <input
                     type="checkbox"
                     disabled={!canEdit}
@@ -940,7 +968,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   />
                 </label>
                 <label>
-                  <span>工时效率依据说明（开启批量折扣必填）</span>
+                  <span>{copy("工时效率依据说明（开启批量折扣必填）", "Labor Efficiency Justification (required if enabled)")}</span>
                   <input
                     disabled={!canEdit}
                     value={String(
@@ -948,7 +976,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                         ? (draftOrderRules.volume_discount_justification ?? "")
                         : (book.volume_discount_justification ?? ""),
                     )}
-                    placeholder="如：同款连续测量可复用量尺基准节约20%工时"
+                    placeholder={copy("如：同款连续测量可复用量尺基准节约20%工时", "e.g. Same-SKU setup reuses gauge baseline, saving 20% labor")}
                     onChange={(e) =>
                       setDraftOrderRules({ ...(draftOrderRules ?? {}), volume_discount_justification: e.target.value || null })
                     }
@@ -958,7 +986,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
             </div>
 
             <div className="card-soft" style={{ marginBottom: 14 }}>
-              <strong>4. 品类特化覆盖价、优惠券/促销规则与批量效率阶梯</strong>
+              <strong>{copy("4. 品类特化覆盖价、优惠券/促销规则与批量效率阶梯", "4. Product Overrides, Promo Discounts & Volume Efficiency Tiers")}</strong>
               {conditionalProduct && canEdit && <div className="stack-sm">
                 <label className="field">
                   {zh ? "条件报价商品" : "Product for conditional pricing"}
@@ -1003,7 +1031,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
               </div>}
               <div style={{ marginTop: 8 }}>
                 <Table
-                  headers={["品类编码 (product_type)", "覆盖单价 (cents)", "转人工核价", "备注", "操作"]}
+                  headers={[copy("品类编码 (product_type)", "Product Type Code"), copy("覆盖单价 (cents)", "Override Rate (cents)"), copy("转人工核价", "Quote Mode"), copy("备注", "Notes"), copy("操作", "Action")]}
                   rows={Object.entries(activePtOverrides).map(([ptCode, cfg]: [string, any]) => [
                     <span key="c" className="code">{ptCode}</span>,
                     <input
@@ -1032,15 +1060,15 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                           setDraftPtOverrides(next);
                         }}
                       >
-                        移除
+                        {copy("移除", "Remove")}
                       </button>
                     ) : null,
                   ])}
-                  empty="暂无品类覆盖特价（默认遵循 L1–L4 复杂度基价）"
+                  empty={copy("暂无品类覆盖特价（默认遵循 L1–L4 复杂度基价）", "No product overrides (uses L1–L4 complexity base rates)")}
                 />
                 {canEdit && (
                   <Form
-                    label="新增品类特价覆盖"
+                    label={copy("新增品类特价覆盖", "Add Product Type Override")}
                     run={async (f) => {
                       const code = text(f, "pt_code").toLowerCase();
                       if (!code) return;
@@ -1055,10 +1083,10 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                     }}
                   >
                     <div className="inline-form">
-                      <Field name="pt_code" label="品类编码" value="denim_jacket" />
-                      <Field name="unit_cents" label="单价 (cents)" value="1500" />
-                      <Select name="manual_quote" label="人工核价" choices={[{ id: "no", label: "否" }, { id: "yes", label: "是" }]} />
-                      <Field name="note" label="说明" value="" required={false} />
+                      <Field name="pt_code" label={copy("品类编码", "Product Type")} value="denim_jacket" />
+                      <Field name="unit_cents" label={copy("单价 (cents)", "Unit Rate (cents)")} value="1500" />
+                      <Select name="manual_quote" label={copy("人工核价", "Manual Quote")} choices={[{ id: "no", label: copy("否", "No") }, { id: "yes", label: copy("是", "Yes") }]} />
+                      <Field name="note" label={copy("说明", "Notes")} value="" required={false} />
                     </div>
                   </Form>
                 )}
@@ -1066,13 +1094,13 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
 
               <div style={{ marginTop: 12 }}>
                 <Table
-                  headers={["优惠码", "名称", "类型 / 幅度", "可叠加 / 门槛", "状态", "操作"]}
+                  headers={[copy("优惠码", "Promo Code"), copy("名称", "Label"), copy("类型 / 幅度", "Type / Value"), copy("可叠加 / 门槛", "Stackable / Threshold"), copy("状态", "Status"), copy("操作", "Actions")]}
                   rows={activeDiscountRules.map((r, idx) => [
                     <span key="c" className="code">{String(r.code)}</span>,
                     <span key="n" className="small">{String(r.label_zh)} / {String(r.label_en)}</span>,
                     <span key="v" className="small">{r.kind === "percent_off" ? `${String(r.value)}% OFF` : fmtMoney(Number(r.value), activeCurrency)}</span>,
-                    <span key="s" className="small muted">{r.stackable ? "可叠加" : "互斥不可叠加"} · 门槛 {fmtMoney(Number(r.min_subtotal_cents ?? 0), activeCurrency)}</span>,
-                    <Tag key="a" tone={r.active ? "green" : "gray"}>{r.active ? "启用" : "停用"}</Tag>,
+                    <span key="s" className="small muted">{r.stackable ? copy("可叠加", "Stackable") : copy("互斥不可叠加", "Exclusive")} · {copy("门槛", "Min")} {fmtMoney(Number(r.min_subtotal_cents ?? 0), activeCurrency)}</span>,
+                    <Tag key="a" tone={r.active ? "green" : "gray"}>{r.active ? copy("启用", "Active") : copy("停用", "Inactive")}</Tag>,
                     canEdit ? (
                       <div key="op" className="row" style={{ gap: 6 }}>
                         <button
@@ -1084,23 +1112,23 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                             setDraftDiscountRules(next);
                           }}
                         >
-                          {r.active ? "停用" : "启用"}
+                          {r.active ? copy("停用", "Disable") : copy("启用", "Enable")}
                         </button>
                         <button
                           type="button"
                           className="button sm"
                           onClick={() => setDraftDiscountRules(activeDiscountRules.filter((_, i) => i !== idx))}
                         >
-                          删除
+                          {copy("删除", "Delete")}
                         </button>
                       </div>
                     ) : null,
                   ])}
-                  empty="暂无优惠券/促销规则"
+                  empty={copy("暂无优惠券/促销规则", "No promo/discount rules")}
                 />
                 {canEdit && (
                   <Form
-                    label="新增优惠券/折扣规则"
+                    label={copy("新增优惠券/折扣规则", "Add Promo / Discount Rule")}
                     run={async (f) => {
                       const code = text(f, "code").toUpperCase();
                       if (!code) return;
@@ -1119,13 +1147,13 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                     }}
                   >
                     <div className="inline-form">
-                      <Field name="code" label="优惠码" value="WELCOME10" />
-                      <Field name="label_zh" label="中文说明" value="新客立减" />
+                      <Field name="code" label={copy("优惠码", "Code")} value="WELCOME10" />
+                      <Field name="label_zh" label={copy("中文说明", "Chinese Label")} value={copy("新客立减", "New Client Credit")} />
                       <Field name="label_en" label="English Label" value="New Client Credit" />
-                      <Select name="kind" label="折扣类型" choices={[{ id: "fixed_cents", label: "固定减免 (cents)" }, { id: "percent_off", label: "百分比 (% , 1-100)" }]} />
-                      <Field name="value" label="优惠幅度" value="500" />
-                      <Select name="stackable" label="可叠加" choices={[{ id: "no", label: "不可叠加" }, { id: "yes", label: "允许叠加" }]} />
-                      <Field name="min_subtotal_cents" label="最低小计门槛 (cents)" value="2000" />
+                      <Select name="kind" label={copy("折扣类型", "Kind")} choices={[{ id: "fixed_cents", label: copy("固定减免 (cents)", "Fixed (cents)") }, { id: "percent_off", label: copy("百分比 (% , 1-100)", "Percent (%, 1-100)") }]} />
+                      <Field name="value" label={copy("优惠幅度", "Amount / %")} value="500" />
+                      <Select name="stackable" label={copy("可叠加", "Stackable")} choices={[{ id: "no", label: copy("不可叠加", "Exclusive") }, { id: "yes", label: copy("允许叠加", "Stackable") }]} />
+                      <Field name="min_subtotal_cents" label={copy("最低小计门槛 (cents)", "Min Subtotal (cents)")} value="2000" />
                     </div>
                   </Form>
                 )}
@@ -1133,9 +1161,9 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
 
               <div style={{ marginTop: 12 }}>
                 <Table
-                  headers={["最小件数门槛 (min_qty)", "折扣比例 (%)", "操作"]}
+                  headers={[copy("最小件数门槛 (min_qty)", "Min Qty Threshold (min_qty)"), copy("折扣比例 (%)", "Discount (%)"), copy("操作", "Actions")]}
                   rows={activeVolumeTiers.map((t, idx) => [
-                    <span key="q" className="code">{String(t.min_qty)} 件+</span>,
+                    <span key="q" className="code">{copy(`${String(t.min_qty)} 件+`, `${String(t.min_qty)}+ pcs`)}</span>,
                     <strong key="p">{String(t.percent_off)}% OFF</strong>,
                     canEdit ? (
                       <button
@@ -1144,15 +1172,15 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                         className="button sm"
                         onClick={() => setDraftVolumeTiers(activeVolumeTiers.filter((_, i) => i !== idx))}
                       >
-                        删除
+                        {copy("删除", "Delete")}
                       </button>
                     ) : null,
                   ])}
-                  empty="暂无批量效率阶梯（默认关闭自动数量折扣）"
+                  empty={copy("暂无批量效率阶梯（默认关闭自动数量折扣）", "No volume efficiency tiers (auto volume discount disabled)")}
                 />
                 {canEdit && (
                   <Form
-                    label="新增批量效率折扣阶梯（仅在开启自动折扣并填写工时依据后生效）"
+                    label={copy("新增批量效率折扣阶梯（仅在开启自动折扣并填写工时依据后生效）", "Add Volume Efficiency Tier (active only when auto discount + labor proof enabled)")}
                     run={async (f) => {
                       const minQty = Number(text(f, "min_qty") || 50);
                       const pct = Number(text(f, "percent_off") || 5);
@@ -1163,8 +1191,8 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                     }}
                   >
                     <div className="inline-form">
-                      <Field name="min_qty" label="件数门槛 (min_qty >= 2)" value="50" />
-                      <Field name="percent_off" label="折扣比例 (1-50%)" value="5" />
+                      <Field name="min_qty" label={copy("件数门槛 (min_qty >= 2)", "Qty Threshold (min_qty >= 2)")} value="50" />
+                      <Field name="percent_off" label={copy("折扣比例 (1-50%)", "Discount (1-50%)")} value="5" />
                     </div>
                   </Form>
                 )}
@@ -1174,7 +1202,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
             {canEdit && (
               <div className="card-soft" style={{ marginBottom: 14 }}>
                 <Form
-                  label="5. 批量调价预演（必先生成差异预览，再确认写入草稿）"
+                  label={copy("5. 批量调价预演（必先生成差异预览，再确认写入草稿）", "5. Batch Rate Adjustment Preview (preview diffs before writing to draft)")}
                   run={async (f) => {
                     const payload = {
                       scope: text(f, "scope") || "module_rates",
@@ -1190,36 +1218,36 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   <div className="inline-form">
                     <Select
                       name="scope"
-                      label="调整范围"
+                      label={copy("调整范围", "Adjustment Scope")}
                       choices={[
-                        { id: "module_rates", label: "M01–M11 模块费率" },
-                        { id: "complexity_rates", label: "L1–L4 复杂度基价" },
-                        { id: "service_rules", label: "Compare / Golden 专项费率" },
-                        { id: "product_type_overrides", label: "品类特价覆盖项" },
-                        { id: "all", label: "全部标准费率" },
+                        { id: "module_rates", label: copy("M01–M11 模块费率", "M01–M11 Module Rates") },
+                        { id: "complexity_rates", label: copy("L1–L4 复杂度基价", "L1–L4 Complexity Base Rates") },
+                        { id: "service_rules", label: copy("Compare / Golden 专项费率", "Compare / Golden Fees") },
+                        { id: "product_type_overrides", label: copy("品类特价覆盖项", "Product Type Overrides") },
+                        { id: "all", label: copy("全部标准费率", "All Standard Rates") },
                       ]}
                     />
                     <Select
                       name="operation"
-                      label="调价方式"
+                      label={copy("调价方式", "Operation")}
                       choices={[
-                        { id: "percent", label: "按百分比 (%)" },
-                        { id: "fixed_cents", label: "固定增减最小货币单位 (cents)" },
+                        { id: "percent", label: copy("按百分比 (%)", "Percentage (%)") },
+                        { id: "fixed_cents", label: copy("固定增减最小货币单位 (cents)", "Fixed Delta (cents)") },
                       ]}
                     />
-                    <Field name="delta_value" label="调整幅度（支持负数）" value="10" />
+                    <Field name="delta_value" label={copy("调整幅度（支持负数）", "Delta Value (negatives allowed)")} value="10" />
                   </div>
                 </Form>
                 {batchDiffs && (
                   <div style={{ marginTop: 10 }}>
                     <Table
-                      headers={["目标项", "调整前", "调整后"]}
+                      headers={[copy("目标项", "Target"), copy("调整前", "Before"), copy("调整后", "After")]}
                       rows={batchDiffs.map((d) => [
                         <span key="t" className="code">{String(d.target)}</span>,
                         <span key="b">{fmtMoney(Number(d.before_cents), activeCurrency)}</span>,
                         <strong key="a">{fmtMoney(Number(d.after_cents), activeCurrency)}</strong>,
                       ])}
-                      empty="无费率发生变化"
+                      empty={copy("无费率发生变化", "No rate changes")}
                     />
                     {batchPayload && batchDiffs.length > 0 && (
                       <div className="actions" style={{ marginTop: 8 }}>
@@ -1229,11 +1257,11 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                           run={async () => {
                             await request(`/staff/admin/pricing/books/${book.id}/batch-adjust`, "POST", batchPayload);
                             resetDrafts(false);
-                            setBanner("批量调价已写入草稿，请重新核算算例并提交独立审核");
+                            setBanner(copy("批量调价已写入草稿，请重新核算算例并提交独立审核", "Batch adjustment written to draft; re-verify examples & submit for SoD review"));
                             reloadAll();
                           }}
                         >
-                          确认应用以上 {batchDiffs.length} 项调价到草稿
+                          {copy(`确认应用以上 ${batchDiffs.length} 项调价到草稿`, `Apply ${batchDiffs.length} Rate Change(s) to Draft`)}
                         </Action>
                       </div>
                     )}
@@ -1244,32 +1272,32 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
           </Panel>
 
           <Panel
-            title="§43.2 四组强制算例自动核算与沙盒报价模拟器"
-            subtitle="验证四组逐项金额、计费单位与编译任务数；测试草稿即使发布也不代表真实营业批准（TASK-197B）。"
+            title={copy("§43.2 四组强制算例自动核算与沙盒报价模拟器", "§43.2 Mandatory Worked Examples & Sandbox Simulator")}
+            subtitle={copy("验证四组逐项金额、计费单位与编译任务数；测试草稿即使发布也不代表真实营业批准（TASK-197B）。", "Verifies all four worked examples, units & compiled tasks; sandbox publish never grants live commercial approval (TASK-197B).")}
           >
             <Table
-              headers={["算例场景", "标准预期", "引擎实算总额", "明细分项", "编译任务覆盖", "结论"]}
+              headers={[copy("算例场景", "Scenario"), copy("标准预期", "Expected"), copy("引擎实算总额", "Calculated"), copy("明细分项", "Line Items"), copy("编译任务覆盖", "Compiled Tasks"), copy("结论", "Verdict")]}
               rows={workedExamples.map((ex) => {
                 const res = ex.result as Row;
                 return [
-                  <strong key="k" className="small">{WORKED_TITLES[String(ex.key)] ?? String(ex.key)}</strong>,
+                  <strong key="k" className="small">{WORKED_TITLES[String(ex.key)] ? copy(...WORKED_TITLES[String(ex.key)]) : String(ex.key)}</strong>,
                   <span key="e" className="code">{fmtMoney(Number(ex.expected_cents), activeCurrency)}</span>,
                   <strong key="a" className="code">{fmtMoney(Number(res.total_cents), activeCurrency)}</strong>,
                   <span key="l" className="small">
                     {(res.line_items ?? []).map((li: Row) => `${String(li.code)}:${fmtMoney(Number(li.amount_cents), activeCurrency)}`).join(" + ")}
                   </span>,
                   <span key="t" className="small">
-                    基础 {String(res.compiled_task_plan?.base_task_count)} · {(res.compiled_task_plan?.module_coverages ?? []).map((mc: Row) => `${String(mc.module_code)}×${String(mc.task_count)}`).join(", ")}
+                    {copy("基础", "Base")} {String(res.compiled_task_plan?.base_task_count)} · {(res.compiled_task_plan?.module_coverages ?? []).map((mc: Row) => `${String(mc.module_code)}×${String(mc.task_count)}`).join(", ")}
                   </span>,
                   <Tag key="m" tone={ex.matched ? "green" : "red"}>{ex.matched ? "PASS" : "MISMATCH"}</Tag>,
                 ];
               })}
-              empty="暂无算例"
+              empty={copy("暂无算例", "No worked examples")}
             />
 
             <div className="card-soft" style={{ marginTop: 14 }}>
               <Form
-                label="自定义沙盒报价模拟（支持按比例覆盖取整验证）"
+                label={copy("自定义沙盒报价模拟（支持按比例覆盖取整验证）", "Custom Sandbox Quote Simulator (verifies percentage coverage rounding)")}
                 run={async (f) => {
                   const qty = Number(text(f, "base_qty") || 10);
                   const pct = Number(text(f, "m02_pct") || 0);
@@ -1290,22 +1318,22 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                 <div className="inline-form">
                   <Select
                     name="service_type"
-                    label="服务类型"
+                    label={copy("服务类型", "Service Type")}
                     choices={[
                       { id: "inspection", label: "Product Inspection" },
                       { id: "compare", label: "Sample Comparison" },
                       { id: "reference_match", label: "Golden Sample Matching" },
                     ]}
                   />
-                  <Field name="product_type_code" label="服装品类编码" value="t_shirt" />
-                  <Field name="base_qty" label="委托数量" value="7" />
-                  <Field name="m02_pct" label="M02 抽检比例 (% , 0=不选)" value="20" />
+                  <Field name="product_type_code" label={copy("服装品类编码", "Product Type Code")} value="t_shirt" />
+                  <Field name="base_qty" label={copy("委托数量", "Quantity")} value="7" />
+                  <Field name="m02_pct" label={copy("M02 抽检比例 (% , 0=不选)", "M02 Coverage % (0=omit)")} value="20" />
                 </div>
               </Form>
               {simResult && (
                 <div className="notice" style={{ marginTop: 10 }}>
-                  <strong>模拟总计：{fmtMoney(Number(simResult.total_cents), String(simResult.currency ?? activeCurrency))}</strong> · 人工报价触发：{simResult.manual_quote_required ? "是" : "否"} ·{" "}
-                  {(simResult.line_items ?? []).map((l: Row) => `${String(l.label_zh)}(${String(l.quantity)}×${fmtMoney(Number(l.unit_cents), String(simResult.currency ?? activeCurrency))}=${fmtMoney(Number(l.amount_cents), String(simResult.currency ?? activeCurrency))})`).join(" | ")}
+                  <strong>{copy("模拟总计：", "Simulated Total: ")}{fmtMoney(Number(simResult.total_cents), String(simResult.currency ?? activeCurrency))}</strong> · {copy("人工报价触发：", "Manual Quote: ")}{simResult.manual_quote_required ? copy("是", "Yes") : copy("否", "No")} ·{" "}
+                  {(simResult.line_items ?? []).map((l: Row) => `${String(zh ? l.label_zh : (l.label_en ?? l.label_zh))}(${String(l.quantity)}×${fmtMoney(Number(l.unit_cents), String(simResult.currency ?? activeCurrency))}=${fmtMoney(Number(l.amount_cents), String(simResult.currency ?? activeCurrency))})`).join(" | ")}
                 </div>
               )}
             </div>
@@ -1316,24 +1344,27 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   key={String(book.id)}
                   entityType="pricing_book"
                   entityId={String(book.id)}
-                  entityLabel={`价格簿双语显示说明：${String(book.name_zh)}（严禁翻译更改货币/数值）`}
+                  entityLabel={`${copy("价格簿双语显示说明：", "Pricing Book Bilingual Copy: ")}${String(zh ? book.name_zh : (book.name_en ?? book.name_zh))}${copy("（严禁翻译更改货币/数值）", " (translations must preserve currency & numbers)")}`}
                   actor={actor}
                   fields={[
-                    { field_key: "name", label: "价格簿标题 (Name)", source_text: String(book.name_zh), source_revision: Number(book.current_draft_version ?? 1) },
-                    { field_key: "description", label: "价格政策与范围说明 (Description)", source_text: String(book.description_zh ?? ""), source_revision: Number(book.current_draft_version ?? 1) },
+                    { field_key: "name", label: copy("价格簿标题 (Name)", "Schedule Name"), source_text: String(book.name_zh), source_revision: Number(book.current_draft_version ?? 1) },
+                    { field_key: "description", label: copy("价格政策与范围说明 (Description)", "Policy & Scope Description"), source_text: String(book.description_zh ?? ""), source_revision: Number(book.current_draft_version ?? 1) },
                   ]}
                 />
               ) : (
                 <div className="card-soft small muted">
-                  当前账号仅持财务/定价编辑权限，已保存的基础中英文名称与说明会直接随版本冻结；如需维护公开目录的 AI 润色双语覆盖译文，请由具备翻译权限的管理员（super_admin / reviewer / template_admin）在双语工作台发布。
+                  {copy(
+                    "当前账号仅持财务/定价编辑权限，已保存的基础中英文名称与说明会直接随版本冻结；如需维护公开目录的 AI 润色双语覆盖译文，请由具备翻译权限的管理员（super_admin / reviewer / template_admin）在双语工作台发布。",
+                    "Current account holds finance/pricing edit access only; saved base EN/ZH names & notes freeze with the version. Publish bilingual catalog overrides via a translation-eligible role (super_admin / reviewer / template_admin).",
+                  )}
                 </div>
               )}
             </div>
 
             <div className="card-soft" style={{ marginTop: 14 }}>
-              <strong>不可变定价发布历史、定时生效撤销与版本对比</strong>
+              <strong>{copy("不可变定价发布历史、定时生效撤销与版本对比", "Immutable Publication History, Revocation & Version Diff")}</strong>
               <Table
-                headers={["版本", "状态", "生效时间 (effective_from)", "范围 / 商业终批", "哈希", "发布时间", "操作"]}
+                headers={[copy("版本", "Version"), copy("状态", "Status"), copy("生效时间 (effective_from)", "Effective At (effective_from)"), copy("范围 / 商业终批", "Scope / Commercial Sign-off"), copy("哈希", "Hash"), copy("发布时间", "Published At"), copy("操作", "Actions")]}
                 rows={versions.map((v) => {
                   const isFutureScheduled = v.state === "PUBLISHED" && v.effective_from && new Date(String(v.effective_from)).getTime() > Date.now();
                   return [
@@ -1342,7 +1373,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                       {isFutureScheduled ? "SCHEDULED" : String(v.state)}
                     </Tag>,
                     <span key="ef" className="small muted">{String(v.effective_from ?? v.published_at)}</span>,
-                    <span key="p" className="small">{String(v.publication_scope)} · {v.business_approved ? "已商业审批" : "沙盒验收态"}</span>,
+                    <span key="p" className="small">{String(v.publication_scope)} · {v.business_approved ? copy("已商业审批", "Business approved") : copy("沙盒验收态", "Sandbox only")}</span>,
                     <code key="h" className="code">{String(v.content_hash).slice(0, 12)}…</code>,
                     <span key="t" className="small muted">{String(v.published_at)}</span>,
                     canEdit ? (
@@ -1352,11 +1383,11 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                           run={async () => {
                             await request(`/staff/admin/pricing/books/${book.id}/rollback`, "POST", { target_version: Number(v.version) });
                             resetDrafts();
-                            setBanner(`已从 v${String(v.version)} 回滚生成新草稿，等待独立复核发布`);
+                            setBanner(copy(`已从 v${String(v.version)} 回滚生成新草稿，等待独立复核发布`, `Rolled back from v${String(v.version)} to new draft; awaiting SoD review`));
                             reloadAll();
                           }}
                         >
-                          回滚至 v{String(v.version)} 为草稿
+                          {copy(`回滚至 v${String(v.version)} 为草稿`, `Roll back to v${String(v.version)} Draft`)}
                         </Action>
                         {isFutureScheduled && (
                           <Action
@@ -1364,36 +1395,36 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                             run={async () => {
                               await request(`/staff/admin/pricing/books/${book.id}/versions/${v.version}/revoke`, "POST", { note: "Revoked before effective_from via PAGE-M22" });
                               resetDrafts();
-                              setBanner(`已撤销尚未生效的定时版本 v${String(v.version)}`);
+                              setBanner(copy(`已撤销尚未生效的定时版本 v${String(v.version)}`, `Revoked scheduled version v${String(v.version)}`));
                               reloadAll();
                             }}
                           >
-                            撤销未生效排期
+                            {copy("撤销未生效排期", "Revoke Schedule")}
                           </Action>
                         )}
                       </div>
                     ) : null,
                   ];
                 })}
-                empty="尚未发布冻结版本"
+                empty={copy("尚未发布冻结版本", "No published frozen versions yet")}
               />
 
               {versions.length >= 2 && (
                 <div style={{ marginTop: 12 }}>
                   <div className="inline-form">
                     <label>
-                      <span>版本差异对比基准</span>
+                      <span>{copy("版本差异对比基准", "Base Version")}</span>
                       <select value={diffBaseVer} onChange={(e) => setDiffBaseVer(e.target.value)}>
-                        <option value="">选择版本 A…</option>
+                        <option value="">{copy("选择版本 A…", "Select version A…")}</option>
                         {versions.map((v) => (
                           <option key={String(v.version)} value={String(v.version)}>v{String(v.version)} ({String(v.state)})</option>
                         ))}
                       </select>
                     </label>
                     <label>
-                      <span>对比目标版本</span>
+                      <span>{copy("对比目标版本", "Target Version")}</span>
                       <select value={diffTargetVer} onChange={(e) => setDiffTargetVer(e.target.value)}>
-                        <option value="">选择版本 B…</option>
+                        <option value="">{copy("选择版本 B…", "Select version B…")}</option>
                         {versions.map((v) => (
                           <option key={String(v.version)} value={String(v.version)}>v{String(v.version)} ({String(v.state)})</option>
                         ))}
@@ -1403,13 +1434,13 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   {verA && verB && (
                     <div style={{ marginTop: 8 }}>
                       <Table
-                        headers={["变更字段", `v${String(verA.version)}`, `v${String(verB.version)}`]}
+                        headers={[copy("变更字段", "Changed Field"), `v${String(verA.version)}`, `v${String(verB.version)}`]}
                         rows={versionDiffRows.map((d) => [
                           <span key="k" className="code">{d.key}</span>,
                           <span key="a">{d.a}</span>,
                           <strong key="b">{d.b}</strong>,
                         ])}
-                        empty="所选两版本费率与规则完全一致"
+                        empty={copy("所选两版本费率与规则完全一致", "Selected versions have identical rates and rules")}
                       />
                     </div>
                   )}

@@ -5,8 +5,10 @@ import { useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { Action, checked, CodeButton, Empty, ErrorBlock, Field, Form, MediaButton, Panel, request, Select, StaffObjectDrawer, type StaffObjectTarget, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
 import { BusinessReportQaDetail, BusinessReportQueue, ReportFactsPanel, useQaLabels } from "./report-facts-panel";
+import { useLocale } from "./locale-context";
 
 export function ReportDesk({actor}:{actor?:Row}={}) {
+  useLocale();
   const {say,states,display}=useQaLabels();
   const query=useSearchParams().get("order")?.trim().toUpperCase()??"";
   const [stateFilter,setStateFilter]=useState<"all"|"submitted"|"qa_approved"|"published"|"draft">("all");
@@ -389,7 +391,7 @@ export function StaffReport({id,actor,pin}:{id:string;actor:Row;pin?:Row}) {
                 </label>
               </div>}
               {annList.length>0&&<div>
-                <strong className="small">{say("Defect labels in English (","瑕疵图片框选英文标注 (")}{annList.length} {say(")","处)")}</strong>
+                <strong className="small">{say(`Defect labels in English (${annList.length})`, `瑕疵图片框选英文标注 (${annList.length} 处)`)}</strong>
                 {annList.map((ann:Row,ai:number)=><div key={ai} style={{marginTop:4}}>
                   <small className="muted">{say("Annotation #","框选 #")}{ai+1} {say("Original label: ","中文原标：")}{ann.label_zh??ann.label??"—"}</small>
                   <input

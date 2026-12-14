@@ -33,33 +33,37 @@ import { StatusBanner } from "./admin-labels";
 import { WarehouseSamplingSection } from "./warehouse-sampling";
 import type { Actor } from "../packages/core/common";
 
-const STATE_LABEL_ZH: Record<string, string> = {
-  checked_in: "已实收",
-  unmatched: "无主隔离待认领",
-  quarantined: "已隔离",
-  pending: "待拆包",
-  in_progress: "拆包进行中",
-  contents_mapped: "已拆包建档",
-  received: "在库待核身",
-  stored: "在库",
-  identified: "已核身",
-  mismatch: "实物不符",
-  uncommissioned: "已归属待委托",
-  assigned_to_order: "已绑定委托",
-  extra_overage: "多收未委托",
-  wrong_item_hold: "错货暂扣",
-  unmatched_isolated: "无主隔离",
-  open: "待处理",
-  waiting_customer: "待客户确认",
-  resolved: "已解决",
+const STATE_LABELS: Record<string, [string, string]> = {
+  checked_in: ["已实收", "Checked in"],
+  unmatched: ["无主隔离待认领", "Unmatched hold"],
+  quarantined: ["已隔离", "Quarantined"],
+  pending: ["待拆包", "Pending unpack"],
+  in_progress: ["拆包进行中", "Unpacking"],
+  contents_mapped: ["已拆包建档", "Contents mapped"],
+  received: ["在库待核身", "Received, awaiting ID"],
+  stored: ["在库", "In storage"],
+  identified: ["已核身", "Identified"],
+  mismatch: ["实物不符", "Mismatch"],
+  uncommissioned: ["已归属待委托", "Matched, awaiting order"],
+  assigned_to_order: ["已绑定委托", "Assigned to order"],
+  extra_overage: ["多收未委托", "Overage, unordered"],
+  wrong_item_hold: ["错货暂扣", "Wrong item hold"],
+  unmatched_isolated: ["无主隔离", "Unmatched isolated"],
+  open: ["待处理", "Open"],
+  waiting_customer: ["待客户确认", "Awaiting customer"],
+  resolved: ["已解决", "Resolved"],
 };
 
-function labelZh(s?: string | null): string {
+function labelState(s: string | null | undefined, zh: boolean): string {
   if (!s) return "—";
-  return STATE_LABEL_ZH[s] ?? s;
+  const pair = STATE_LABELS[s];
+  return pair ? (zh ? pair[0] : pair[1]) : s;
 }
 
 export function WarehouseReceivingWorkbench({ actor }: { actor: Actor }) {
+  const { locale } = useLocale();
+  const zh = locale === "zh-CN";
+  const copy = (cn: string, en: string) => (zh ? cn : en);
   const { data, error, reload } = useLoad("/staff/receiving/workbench");
   const carriers = useLoad("/carriers");
   const [scanResult, setScanResult] = useState<Row | null>(null);
@@ -87,11 +91,11 @@ export function WarehouseReceivingWorkbench({ actor }: { actor: Actor }) {
   }, [selectedWhId, warehouses]);
 
   if (error) return <ErrorBlock error={error} />;
-  if (!wb) return <p role="status">正在加载连续收货工作台…</p>;
+  if (!wb) return <p role="status">{copy("正在加载连续收货工作台…", "Loading continuous receiving workbench…")}</p>;
 
   const carrierChoices = ((carriers.data as Row | undefined)?.carriers ?? []).map((c: Row) => ({
     id: String(c.code),
-    label: String(c.labels?.["zh-CN"] ?? c.labels?.en ?? c.code),
+    label: String(zh ? (c.labels?.["zh-CN"] ?? c.labels?.en ?? c.code) : (c.labels?.en ?? c.labels?.["zh-CN"] ?? c.code)),
   }));
   const receivingLocs = locations
     .filter(
@@ -126,65 +130,74 @@ export function WarehouseReceivingWorkbench({ actor }: { actor: Actor }) {
       <div className="page-head row">
         <div>
           <p className="eyebrow">PAGE-H15 / CONTINUOUS RECEIVING DESK</p>
-          <h1>连续收货与外箱查验工作台</h1>
+          <h1>{copy("连续收货与外箱查验工作台", "Continuous Receiving & Outer Box Inspection")}</h1>
           <p className="muted">
-            连续扫运单→匹配预报/服务组→外箱四态查验与物流称重（不冒充收费质检称重）→未知包裹强制隔离→自动打印内部包裹签。
+            {copy(
+              "连续扫运单→匹配预报/服务组→外箱四态查验与物流称重（不冒充收费质检称重）→未知包裹强制隔离→自动打印内部包裹签。",
+              "Scan waybills continuously -> match forecasts/groups -> inspect outer carton & carrier weight -> quarantine unmatched parcels -> auto-print parcel labels.",
+            )}
           </p>
         </div>
         <div className="head-actions">
           <Link className="button" href="/wh/identify">
-            前往拆包核身工作台 (H16)
+            {copy("前往拆包核身工作台 (H16)", "Open Unpack & ID Desk (H16)")}
           </Link>
           <Link className="button" href="/wh/scan">
-            全局扫码查询
+            {copy("全局扫码查询", "Global Barcode Scan")}
           </Link>
         </div>
       </div>
 
       {!canWrite && (
-        <StatusBanner tone="warning" title="只读监督模式">
-          当前账号仅限查看收货队列与异常记录；连续扫码建包、外箱拍照与入库确认仅限收货员（receiver）或仓库主管（warehouse_admin）操作。
+        <StatusBanner tone="warning" title={copy("只读监督模式", "Read-only Supervisory Mode")}>
+          {copy(
+            "当前账号仅限查看收货队列与异常记录；连续扫码建包、外箱拍照与入库确认仅限收货员（receiver）或仓库主管（warehouse_admin）操作。",
+            "Current account can view queues and exceptions only; scanning, outer-box photos, and check-in require receiver or warehouse_admin.",
+          )}
         </StatusBanner>
       )}
 
       <Panel
-        title="1. 连续扫码会话状态"
+        title={copy("1. 连续扫码会话状态", "1. Continuous Scan Session")}
         subtitle={
           activeSession
-            ? `会话运行中 · 仓库 ${activeSession.warehouse_code ?? "默认仓"} · 开启于 ${stamp(activeSession.started_at)}`
-            : "尚未开启连续扫码会话"
+            ? copy(
+                `会话运行中 · 仓库 ${activeSession.warehouse_code ?? "默认仓"} · 开启于 ${stamp(activeSession.started_at, true)}`,
+                `Session active · Warehouse ${activeSession.warehouse_code ?? "Default"} · Started ${stamp(activeSession.started_at, false)}`,
+              )
+            : copy("尚未开启连续扫码会话", "No active scan session")
         }
       >
         <div className="stats" style={{ marginBottom: 12 }}>
           <div className="stat">
-            <span className="label">累计扫码</span>
+            <span className="label">{copy("累计扫码", "Total Scans")}</span>
             <strong className="value">{activeSession?.scanned_count ?? 0}</strong>
-            <small className="detail">含重复与拦截审计</small>
+            <small className="detail">{copy("含重复与拦截审计", "Includes duplicates & blocked")}</small>
           </div>
           <div className="stat">
-            <span className="label">实收建包</span>
+            <span className="label">{copy("实收建包", "Checked In")}</span>
             <strong className="value">{activeSession?.checked_in_count ?? 0}</strong>
-            <small className="detail">唯一物理包裹码</small>
+            <small className="detail">{copy("唯一物理包裹码", "Unique parcel codes")}</small>
           </div>
           <div className="stat">
-            <span className="label">无主隔离</span>
+            <span className="label">{copy("无主隔离", "Unmatched Holds")}</span>
             <strong className="value">{activeSession?.unmatched_count ?? 0}</strong>
-            <small className="detail">禁止自动归属客户</small>
+            <small className="detail">{copy("禁止自动归属客户", "Never auto-assigned")}</small>
           </div>
           <div className="stat">
-            <span className="label">重复扫拦截</span>
+            <span className="label">{copy("重复扫拦截", "Duplicates Blocked")}</span>
             <strong className="value">{activeSession?.duplicate_blocked_count ?? 0}</strong>
-            <small className="detail">防重扫/并发建包</small>
+            <small className="detail">{copy("防重扫/并发建包", "Prevents double intake")}</small>
           </div>
         </div>
         {canWrite && (
           <div className="actions flexwrap" style={{ gap: 10 }}>
             <label>
-              收货仓库
+              {copy("收货仓库", "Receiving Warehouse")}
               <select value={selectedWhId} onChange={(e) => setSelectedWhId(e.target.value)}>
                 {warehouses.map((w) => (
                   <option key={w.id} value={String(w.id)}>
-                    {w.warehouse_code} · {w.name_zh}
+                    {w.warehouse_code} · {zh ? w.name_zh : (w.name_en ?? w.name_zh)}
                   </option>
                 ))}
               </select>
@@ -200,7 +213,7 @@ export function WarehouseReceivingWorkbench({ actor }: { actor: Actor }) {
                   reload();
                 }}
               >
-                开启连续收货会话
+                {copy("开启连续收货会话", "Start Receiving Session")}
               </Action>
             ) : (
               <Action
@@ -209,7 +222,7 @@ export function WarehouseReceivingWorkbench({ actor }: { actor: Actor }) {
                   reload();
                 }}
               >
-                结束当前会话
+                {copy("结束当前会话", "Close Session")}
               </Action>
             )}
           </div>
@@ -217,13 +230,16 @@ export function WarehouseReceivingWorkbench({ actor }: { actor: Actor }) {
       </Panel>
 
       {canWrite && (
-        <Panel title="2. 连续扫描运单 / 包裹 / 实物条码" subtitle="严禁 TEST-* 测试条码进入正式收货流；无效条码自动清空前序上下文。">
+        <Panel
+          title={copy("2. 连续扫描运单 / 包裹 / 实物条码", "2. Scan Waybill, Parcel, or Sample Code")}
+          subtitle={copy("严禁 TEST-* 测试条码进入正式收货流；无效条码自动清空前序上下文。", "TEST-* codes are blocked from production receiving; invalid scans clear prior context.")}
+        >
           <Form
             inline
-            label="连续扫码定位"
+            label={copy("连续扫码定位", "Scan & Locate")}
             run={async () => {
               const codeToScan = scanInput.trim();
-              if (!codeToScan) throw new Error("请扫入或输入运单号 / 包裹码 / 实物码。");
+              if (!codeToScan) throw new Error(copy("请扫入或输入运单号 / 包裹码 / 实物码。", "Scan or enter a waybill, parcel code, or item code."));
               setScanError("");
               setCheckInMsg("");
               try {
@@ -233,7 +249,7 @@ export function WarehouseReceivingWorkbench({ actor }: { actor: Actor }) {
                 })) as Row;
                 if (res.clear_previous_context) {
                   setScanResult(null);
-                  setScanError(String(res.message ?? "无效条码，已自动清空前序上下文。"));
+                  setScanError(String(res.message ?? copy("无效条码，已自动清空前序上下文。", "Invalid barcode; previous context cleared.")));
                 } else {
                   setScanResult(res);
                 }
@@ -241,56 +257,62 @@ export function WarehouseReceivingWorkbench({ actor }: { actor: Actor }) {
                 reload();
               } catch (err) {
                 setScanResult(null);
-                setScanError(err instanceof Error ? err.message : "扫码校验失败");
+                setScanError(err instanceof Error ? err.message : copy("扫码校验失败", "Barcode check failed"));
               }
             }}
           >
             <label>
-              扫码枪输入区（支持回车自动提交）
+              {copy("扫码枪输入区（支持回车自动提交）", "Scanner Input (press Enter to submit)")}
               <input
                 name="raw_code"
                 value={scanInput}
                 onChange={(e) => setScanInput(e.target.value)}
-                placeholder="扫入卖家运单号 / P... 包裹码 / S... 实物码"
+                placeholder={copy("扫入卖家运单号 / P... 包裹码 / S... 实物码", "Scan seller waybill / P... parcel / S... sample")}
                 autoComplete="off"
               />
             </label>
           </Form>
 
           {scanError && (
-            <StatusBanner tone="error" title="扫码已拦截并清空上下文">
+            <StatusBanner tone="error" title={copy("扫码已拦截并清空上下文", "Scan Blocked & Context Cleared")}>
               {scanError}
             </StatusBanner>
           )}
 
           {scanResult?.duplicate_detected && scanResult.package && (
-            <StatusBanner tone="warning" title="重复运单扫描预警 — 已阻止重复建包">
-              运单 <span className="code">{scanResult.tracking_no}</span> 已实收入仓（包裹{" "}
+            <StatusBanner tone="warning" title={copy("重复运单扫描预警 — 已阻止重复建包", "Duplicate Waybill Alert — Repeat Intake Blocked")}>
+              {copy("运单 ", "Waybill ")}<span className="code">{scanResult.tracking_no}</span>{copy(" 已实收入仓（包裹 ", " already checked in (parcel ")}
               <Link className="code" href={`/wh/identify?package=${scanResult.package.id}`}>
                 {scanResult.package.code}
               </Link>
-              ，已登记 {scanResult.package.received_quantity} 件）。
+              {copy(`，已登记 ${scanResult.package.received_quantity} 件）。`, `, ${scanResult.package.received_quantity} unit(s) logged).`)}
             </StatusBanner>
           )}
 
           {scanResult && scanResult.detected_kind === "package" && scanResult.package && (
-            <StatusBanner tone="info" title="已识别物理包裹编码">
-              包裹 <Link className="code" href={`/wh/packages/${encodeURIComponent(scanResult.package.code)}`}>{scanResult.package.code}</Link>
-              （状态：{labelZh(scanResult.package.state)} / 拆包：{labelZh(scanResult.package.unpack_status)} / 已登记 {scanResult.package.received_quantity ?? 0} 件）
+            <StatusBanner tone="info" title={copy("已识别物理包裹编码", "Physical Parcel Recognized")}>
+              {copy("包裹 ", "Parcel ")}<Link className="code" href={`/wh/packages/${encodeURIComponent(scanResult.package.code)}`}>{scanResult.package.code}</Link>
+              {copy(
+                `（状态：${labelState(scanResult.package.state, true)} / 拆包：${labelState(scanResult.package.unpack_status, true)} / 已登记 ${scanResult.package.received_quantity ?? 0} 件）`,
+                ` (Status: ${labelState(scanResult.package.state, false)} / Unpack: ${labelState(scanResult.package.unpack_status, false)} / ${scanResult.package.received_quantity ?? 0} units)`,
+              )}
               {" · "}
               <Link className="button sm primary" href={`/wh/identify?package=${scanResult.package.id}`}>
-                打开拆包核身 (H16)
+                {copy("打开拆包核身 (H16)", "Open Unpack & ID (H16)")}
               </Link>
             </StatusBanner>
           )}
 
           {scanResult && scanResult.detected_kind === "item" && scanResult.item && (
-            <StatusBanner tone="info" title="已识别实物样品编码">
-              实物 <Link className="code" href={`/wh/samples/${encodeURIComponent(scanResult.item.code)}`}>{scanResult.item.code}</Link>
-              （核身：{labelZh(scanResult.item.identity_state)} / 委托：{labelZh(scanResult.item.commission_state)}）
+            <StatusBanner tone="info" title={copy("已识别实物样品编码", "Sample Item Recognized")}>
+              {copy("实物 ", "Sample ")}<Link className="code" href={`/wh/samples/${encodeURIComponent(scanResult.item.code)}`}>{scanResult.item.code}</Link>
+              {copy(
+                `（核身：${labelState(scanResult.item.identity_state, true)} / 委托：${labelState(scanResult.item.commission_state, true)}）`,
+                ` (ID: ${labelState(scanResult.item.identity_state, false)} / Commission: ${labelState(scanResult.item.commission_state, false)})`,
+              )}
               {" · "}
               <Link className="button sm" href={`/wh/identify?package=${scanResult.item.package_id}`}>
-                定位所属包裹
+                {copy("定位所属包裹", "Locate Parcel")}
               </Link>
             </StatusBanner>
           )}
@@ -299,16 +321,16 @@ export function WarehouseReceivingWorkbench({ actor }: { actor: Actor }) {
             <div className="card" style={{ marginTop: 12 }}>
               <div className="row flexwrap" style={{ marginBottom: 8 }}>
                 <strong>
-                  运单 <span className="code">{scanResult.tracking_no}</span> · 匹配状态：
+                  {copy("运单 ", "Waybill ")}<span className="code">{scanResult.tracking_no}</span> · {copy("匹配状态：", "Match: ")}
                   <Tag tone={scanResult.outcome === "matched" ? "green" : scanResult.outcome === "unmatched" ? "red" : "yellow"}>
                     {scanResult.outcome}
                   </Tag>
                 </strong>
-                {scanResult.receiving_code && <span className="code">专属收件码：{scanResult.receiving_code}</span>}
+                {scanResult.receiving_code && <span className="code">{copy("专属收件码：", "Receiving Code: ")}{scanResult.receiving_code}</span>}
               </div>
               {scanResult.group_bindings?.length > 0 && (
                 <Table
-                  headers={["服务组短码", "组名称", "预计入库件数", "购买质检件数", "供应商 / 备注"]}
+                  headers={[copy("服务组短码", "Group Code"), copy("组名称", "Group Name"), copy("预计入库件数", "Expected Units"), copy("购买质检件数", "Purchased QC Units"), copy("供应商 / 备注", "Supplier / Notes")]}
                   rows={scanResult.group_bindings.map((gb: Row) => [
                     <span key="sc" className="code">{gb.group_short_code ?? "—"}</span>,
                     gb.group_label ?? "—",
@@ -320,12 +342,12 @@ export function WarehouseReceivingWorkbench({ actor }: { actor: Actor }) {
               )}
 
               <Form
-                label="确认外箱查验与实物入仓"
+                label={copy("确认外箱查验与实物入仓", "Confirm Outer Inspection & Check-In")}
                 run={async (f) => {
                   const outerCond = text(f, "outer_condition") || "intact";
                   const condNote = text(f, "condition_note").trim();
                   if ((scanResult.outcome === "unmatched" || outerCond !== "intact") && condNote.length < 4) {
-                    throw new Error("未知包裹或外箱破损压扁水渍时，须填写不少于 4 个字的外箱及认领特征说明。");
+                    throw new Error(copy("未知包裹或外箱破损压扁水渍时，须填写不少于 4 个字的外箱及认领特征说明。", "Provide at least 4 characters describing box condition or claim details for unmatched/damaged parcels."));
                   }
                   const sessId = await ensureSessionId();
                   const photoId = await upload(f.get("outer_photo"), "intake_outer");
@@ -347,28 +369,33 @@ export function WarehouseReceivingWorkbench({ actor }: { actor: Actor }) {
                   })) as Row;
                   setCheckInMsg(
                     created.duplicate_detected
-                      ? `运单已存在实收包裹 ${created.code}（已拦截重复建包）。`
-                      : `已建档入库包裹 ${created.code}（状态：${labelZh(created.state)}）${created.print_job ? "，并已生成热敏包裹签任务 " + created.print_job.job_no : ""}。`,
+                      ? copy(`运单已存在实收包裹 ${created.code}（已拦截重复建包）。`, `Parcel ${created.code} already recorded (duplicate blocked).`)
+                      : copy(
+                          `已建档入库包裹 ${created.code}（状态：${labelState(created.state, true)}）${created.print_job ? "，并已生成热敏包裹签任务 " + created.print_job.job_no : ""}。`,
+                          `Checked in parcel ${created.code} (${labelState(created.state, false)})${created.print_job ? `; print job ${created.print_job.job_no} queued` : ""}.`,
+                        ),
                   );
                   setScanResult(null);
                   reload();
                 }}
               >
                 <div className="fields three">
-                  <Select name="outer_condition" label="外箱四态查验" value="intact" choices={[
-                    { id: "intact", label: "完好 (intact)" },
-                    { id: "crushed", label: "压扁变形 (crushed)" },
-                    { id: "torn", label: "破损开裂 (torn)" },
-                    { id: "wet", label: "水渍受潮 (wet)" },
+                  <Select name="outer_condition" label={copy("外箱四态查验", "Outer Condition")} value="intact" choices={[
+                    { id: "intact", label: copy("完好 (intact)", "Intact") },
+                    { id: "crushed", label: copy("压扁变形 (crushed)", "Crushed") },
+                    { id: "torn", label: copy("破损开裂 (torn)", "Torn") },
+                    { id: "wet", label: copy("水渍受潮 (wet)", "Wet") },
                   ]} />
-                  <Field name="weight_g" label="包裹物流实重（克，非质检收费称重）" type="number" min={1} required={false} />
-                  <Select name="carrier_code" label="快递承运商" choices={carrierChoices} required={false} />
+                  <Field name="weight_g" label={copy("包裹物流实重（克，非质检收费称重）", "Parcel Weight (g, logistics only)")} type="number" min={1} required={false} />
+                  <Select name="carrier_code" label={copy("快递承运商", "Carrier")} choices={carrierChoices} required={false} />
                 </div>
                 <div className="fields two">
-                  <Select name="location_id" label="入仓暂存库位（留空则按归属自动分配）" choices={receivingLocs} required={false} />
+                  <Select name="location_id" label={copy("入仓暂存库位（留空则按归属自动分配）", "Staging Location (blank = auto)")} choices={receivingLocs} required={false} />
                   <Field
                     name="condition_note"
-                    label={scanResult.outcome === "unmatched" ? "无主隔离备注（必填 ≥4 字）" : "外箱异常说明（异常时必填 ≥4 字）"}
+                    label={scanResult.outcome === "unmatched"
+                      ? copy("无主隔离备注（必填 ≥4 字）", "Unmatched Hold Note (min 4 chars)")
+                      : copy("外箱异常说明（异常时必填 ≥4 字）", "Condition Note (required ≥4 chars if damaged)")}
                     required={scanResult.outcome === "unmatched"}
                   />
                 </div>
@@ -378,88 +405,91 @@ export function WarehouseReceivingWorkbench({ actor }: { actor: Actor }) {
                     checked={autoPrintParcelLabel}
                     onChange={(e) => setAutoPrintParcelLabel(e.target.checked)}
                   />
-                  入仓同时自动下发标准内部包裹标签（80×50mm）打印任务
+                  {copy("入仓同时自动下发标准内部包裹标签（80×50mm）打印任务", "Auto-print internal parcel label (80×50mm) on check-in")}
                 </label>
-                <Photo name="outer_photo" label="包裹外箱照片（含快递面单及外箱四面特征）" />
+                <Photo name="outer_photo" label={copy("包裹外箱照片（含快递面单及外箱四面特征）", "Outer Parcel Photo (label & all sides)")} />
               </Form>
             </div>
           )}
 
           {checkInMsg && (
-            <StatusBanner tone="success" title="收货登记完成">
+            <StatusBanner tone="success" title={copy("收货登记完成", "Check-In Recorded")}>
               {checkInMsg}
             </StatusBanner>
           )}
         </Panel>
       )}
 
-      <Panel title="3. 仓库收货队列与异常追踪">
+      <Panel title={copy("3. 仓库收货队列与异常追踪", "3. Receiving Queue & Exceptions")}>
         <div className="actions flexwrap" style={{ marginBottom: 12 }}>
           <button type="button" className={queueTab === "all" ? "button primary sm" : "button sm"} onClick={() => setQueueTab("all")}>
-            全部近期包裹 ({packages.length})
+            {copy("全部近期包裹", "All Recent Parcels")} ({packages.length})
           </button>
           <button type="button" className={queueTab === "unpack" ? "button primary sm" : "button sm"} onClick={() => setQueueTab("unpack")}>
-            待拆包 / 拆包中 ({packages.filter((p) => p.unpack_status === "pending" || p.unpack_status === "in_progress").length})
+            {copy("待拆包 / 拆包中", "Unpack Queue")} ({packages.filter((p) => p.unpack_status === "pending" || p.unpack_status === "in_progress").length})
           </button>
           <button type="button" className={queueTab === "unmatched" ? "button primary sm" : "button sm"} onClick={() => setQueueTab("unmatched")}>
-            无主隔离区 ({packages.filter((p) => p.state === "unmatched").length})
+            {copy("无主隔离区", "Unmatched Hold")} ({packages.filter((p) => p.state === "unmatched").length})
           </button>
           <button type="button" className={queueTab === "quarantined" ? "button primary sm" : "button sm"} onClick={() => setQueueTab("quarantined")}>
-            已隔离异常包 ({packages.filter((p) => p.state === "quarantined").length})
+            {copy("已隔离异常包", "Quarantined")} ({packages.filter((p) => p.state === "quarantined").length})
           </button>
           <button type="button" className={queueTab === "exceptions" ? "button primary sm" : "button sm"} onClick={() => setQueueTab("exceptions")}>
-            待处理 WH-02 异常 ({openExceptions.length})
+            {copy("待处理 WH-02 异常", "Open WH-02 Exceptions")} ({openExceptions.length})
           </button>
         </div>
 
         {queueTab === "exceptions" ? (
           <Table
-            headers={["时间", "包裹", "异常类型", "层级", "状态", "关联工单", "摘要"]}
+            headers={[copy("时间", "Time"), copy("包裹", "Parcel"), copy("异常类型", "Exception"), copy("层级", "Scope"), copy("状态", "Status"), copy("关联工单", "Ticket"), copy("摘要", "Summary")]}
             rows={openExceptions.map((ex) => [
-              stamp(ex.created_at),
+              stamp(ex.created_at, zh),
               <Link key="pkg" className="code" href={`/wh/identify?package=${ex.package_id}`}>{ex.package_code}</Link>,
               ex.exception_type,
               ex.scope_level,
-              <Tag key="st" tone={ex.status === "waiting_customer" ? "yellow" : "red"}>{labelZh(ex.status)}</Tag>,
+              <Tag key="st" tone={ex.status === "waiting_customer" ? "yellow" : "red"}>{labelState(ex.status, zh)}</Tag>,
               <span key="tk" className="code">{ex.ticket_no ?? "—"}</span>,
               ex.observed_summary,
             ])}
-            empty="当前无待处理的 WH-02 收货异常。"
+            empty={copy("当前无待处理的 WH-02 收货异常。", "No open WH-02 receiving exceptions.")}
           />
         ) : (
           <Table
-            headers={["包裹码", "运单 / 客户码", "外箱 / 状态", "拆包进度 / 实物件数", "异常数", "下一步"]}
+            headers={[copy("包裹码", "Parcel Code"), copy("运单 / 客户码", "Waybill / Customer"), copy("外箱 / 状态", "Condition / Status"), copy("拆包进度 / 实物件数", "Unpack / Unit Counts"), copy("异常数", "Exceptions"), copy("下一步", "Next")]}
             rows={filteredPackages.map((p) => [
               <Link key="c" className="code" href={`/wh/packages/${encodeURIComponent(p.code)}`}>{p.code}</Link>,
               <div key="tr" className="cell-stack">
                 <span className="code">{p.tracking_norm ?? "—"}</span>
-                <small className="code">{p.receiving_code ?? "无主隔离"}</small>
+                <small className="code">{p.receiving_code ?? copy("无主隔离", "Unmatched")}</small>
               </div>,
               <div key="st" className="cell-stack">
-                <Tag tone={p.state === "unmatched" || p.state === "quarantined" ? "red" : "green"}>{labelZh(p.state)}</Tag>
-                <small>{labelZh(p.outer_condition)}</small>
+                <Tag tone={p.state === "unmatched" || p.state === "quarantined" ? "red" : "green"}>{labelState(p.state, zh)}</Tag>
+                <small>{labelState(p.outer_condition, zh)}</small>
               </div>,
               <div key="up" className="cell-stack">
-                <span>{labelZh(p.unpack_status)}</span>
-                <small>主件 {p.physical_unit_count ?? p.received_quantity} / 组件 {p.component_count ?? 0} / 待核身 {p.unidentified_count ?? 0}</small>
+                <span>{labelState(p.unpack_status, zh)}</span>
+                <small>{copy(
+                  `主件 ${p.physical_unit_count ?? p.received_quantity} / 组件 ${p.component_count ?? 0} / 待核身 ${p.unidentified_count ?? 0}`,
+                  `Units ${p.physical_unit_count ?? p.received_quantity} / Parts ${p.component_count ?? 0} / UnID ${p.unidentified_count ?? 0}`,
+                )}</small>
               </div>,
               Number(p.open_exception_count ?? 0) > 0 ? <Tag key="ex" tone="red">{p.open_exception_count}</Tag> : 0,
               <div key="act" className="actions">
-                <Link className="button sm primary" href={`/wh/identify?package=${p.id}`}>拆包核身</Link>
-                <Link className="button sm" href={`/wh/packages/${encodeURIComponent(p.code)}`}>包裹详情</Link>
+                <Link className="button sm primary" href={`/wh/identify?package=${p.id}`}>{copy("拆包核身", "Unpack & ID")}</Link>
+                <Link className="button sm" href={`/wh/packages/${encodeURIComponent(p.code)}`}>{copy("包裹详情", "Details")}</Link>
               </div>,
             ])}
-            empty="暂无符合筛选条件的包裹。"
+            empty={copy("暂无符合筛选条件的包裹。", "No parcels match this filter.")}
           />
         )}
       </Panel>
 
       {recentScans.length > 0 && (
-        <Panel title="近期扫码流水（只追加不可篡改）">
+        <Panel title={copy("近期扫码流水（只追加不可篡改）", "Recent Scan Log (append-only)")}>
           <Table
-            headers={["时间", "原始条码", "识别类别", "扫描结果"]}
+            headers={[copy("时间", "Time"), copy("原始条码", "Scanned Code"), copy("识别类别", "Detected Kind"), copy("扫描结果", "Outcome")]}
             rows={recentScans.map((s) => [
-              stamp(s.created_at),
+              stamp(s.created_at, zh),
               <span key="rc" className="code">{s.normalized_code}</span>,
               s.detected_kind,
               <Tag key="oc" tone={s.outcome === "blocked_test_label" || s.outcome === "invalid_code" ? "red" : s.outcome === "duplicate_waybill" ? "yellow" : "green"}>{s.outcome}</Tag>,

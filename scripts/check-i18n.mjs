@@ -100,6 +100,11 @@ const GUARDED_BILINGUAL_PAGES = [
   { path: "app/public-estimator.tsx", contract: "useLocale" },
   { path: "app/ticket-desk.tsx", contract: "useLocale" },
   { path: "app/capture-browser-photo.tsx", contract: "useLocale" },
+  { path: "app/admin-pricing.tsx", contract: "useLocale" },
+  { path: "app/admin-finance.tsx", contract: "useLocale" },
+  { path: "app/warehouse-receiving.tsx", contract: "useLocale" },
+  { path: "app/report-desk.tsx", contract: "useLocale" },
+  { path: "app/public-manual-quote.tsx", contract: "useLocale" },
 ];
 
 function stripCommentsPreserveLines(source) {

@@ -40,6 +40,11 @@ import { AdminGoldenDesk } from "../app/admin-golden-desk";
 import { PublicShippingCalculator } from "../app/public-shipping-calculator";
 import { CustomerCase } from "../app/ticket-desk";
 import { InternalWorkspaceFooter, SiteFooter, WorkspaceNavigation } from "../app/chrome";
+import { AdminPricingDesk } from "../app/admin-pricing";
+import { AdminFinanceAnalytics, AdminRefundsWorkbench } from "../app/admin-finance";
+import { WarehouseReceivingWorkbench } from "../app/warehouse-receiving";
+import { StaffReport } from "../app/report-desk";
+import { PublicManualQuotePage } from "../app/public-manual-quote";
 
 const TEST_ACTOR = {
   id: "00000000-0000-0000-0000-000000000001",
@@ -77,7 +82,7 @@ function visibleText(html: string): string {
     .trim();
 }
 
-const CASES: Array<{ name: string; build: () => ReactElement }> = [
+const CASES: Array<{ name: string; build: (locale: "en-US" | "zh-CN") => ReactElement }> = [
   { name: "OrderRefundDesk (admin-orders)", build: () => createElement(OrderRefundDesk, { number: "QW-2026-0001" }) },
   { name: "StorageLocations (storage-desk)", build: () => createElement(StorageLocations, { warehouseLinks: [] }) },
   { name: "OverdueDisposalDesk (storage-desk)", build: () => createElement(OverdueDisposalDesk) },
@@ -117,12 +122,18 @@ const CASES: Array<{ name: string; build: () => ReactElement }> = [
   { name: "SiteFooter (chrome)", build: () => createElement(SiteFooter) },
   { name: "InternalWorkspaceFooter (chrome)", build: () => createElement(InternalWorkspaceFooter, { area: "admin" }) },
   { name: "WorkspaceNavigation (chrome)", build: () => createElement(WorkspaceNavigation, { area: "warehouse", title: "Warehouse", links: [["/wh/execute", "Execute"]], path: "/wh/execute" }) },
+  { name: "AdminPricingDesk (admin-pricing)", build: () => createElement(AdminPricingDesk, { actor: TEST_ACTOR }) },
+  { name: "AdminRefundsWorkbench (admin-finance)", build: () => createElement(AdminRefundsWorkbench) },
+  { name: "AdminFinanceAnalytics (admin-finance)", build: () => createElement(AdminFinanceAnalytics, { demo: false, actor: TEST_ACTOR }) },
+  { name: "WarehouseReceivingWorkbench (warehouse-receiving)", build: () => createElement(WarehouseReceivingWorkbench, { actor: TEST_ACTOR }) },
+  { name: "StaffReport (report-desk)", build: () => createElement(StaffReport, { id: "00000000-0000-0000-0000-000000000001", actor: TEST_ACTOR }) },
+  { name: "PublicManualQuotePage (public-manual-quote)", build: (locale) => createElement(PublicManualQuotePage, { token: "test-token", locale }) },
 ];
 
 for (const entry of CASES) {
   test(`SSR bilingual rendering: ${entry.name} renders cleanly in en-US and zh-CN`, () => {
-    const enHtml = renderInLocale("en-US", entry.build());
-    const zhHtml = renderInLocale("zh-CN", entry.build());
+    const enHtml = renderInLocale("en-US", entry.build("en-US"));
+    const zhHtml = renderInLocale("zh-CN", entry.build("zh-CN"));
     const enText = visibleText(enHtml);
     const zhText = visibleText(zhHtml);
 

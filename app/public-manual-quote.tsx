@@ -4,6 +4,7 @@ import type { SpecialInspectionCheck } from "../packages/core/special-inspection
 import Link from "next/link";
 import { useState } from "react";
 import { localizePublicPath, type EnabledLocale } from "../packages/core/locale-contract";
+import { useLocale } from "./locale-context";
 import { ErrorBlock, Panel, request, Tag, useLoad } from "./ui";
 
 type ManualQuoteLine = {
@@ -126,8 +127,10 @@ export function quoteTurnaround(days: number | null, isZh: boolean, pending: boo
 }
 
 export function PublicManualQuotePage({ token, locale }: { token: string; locale: EnabledLocale }) {
-  const isZh = locale === "zh-CN";
-  const hrefFor = (base: string) => localizePublicPath(base, locale);
+  const { locale: ctxLocale } = useLocale();
+  const activeLocale = locale ?? ctxLocale;
+  const isZh = activeLocale === "zh-CN";
+  const hrefFor = (base: string) => localizePublicPath(base, activeLocale);
   const { data, error, reload } = useLoad(`/public/manual-quotes/${encodeURIComponent(token)}`);
   const quote = data as PublicManualQuotePayload | undefined;
 
@@ -248,24 +251,24 @@ export function PublicManualQuotePage({ token, locale }: { token: string; locale
             <div className="line-note" style={{ marginBottom: 16 }}>
               <strong>
                 {quote.status === "expired"
-                  ? isZh
+                  ? (isZh
                     ? "该报价单已过正式有效期，不可继续操作；如需检验请重新询价。"
-                    : "This quote has passed its formal validity deadline. Submit a new inquiry if you need updated pricing."
+                    : "This quote has passed its formal validity deadline. Submit a new inquiry if you need updated pricing.")
                   : quote.status === "superseded"
-                    ? isZh
+                    ? (isZh
                       ? "该报价版本已被运营团队发布的新版本替代，旧版本已自动失效。"
-                      : "This quote version has been superseded by a newer revision from our team."
+                      : "This quote version has been superseded by a newer revision from our team.")
                     : quote.status === "declined"
-                      ? isZh
+                      ? (isZh
                         ? `该报价单已拒绝${quote.declined_reason ? `（原因：${quote.declined_reason}）` : ""}。`
-                        : `This quote was declined${quote.declined_reason ? ` (Reason: ${quote.declined_reason})` : ""}.`
+                        : `This quote was declined${quote.declined_reason ? ` (Reason: ${quote.declined_reason})` : ""}.`)
                       : quote.status === "withdrawn"
-                        ? isZh
+                        ? (isZh
                           ? "该报价单已被运营团队撤回，不再有效。"
-                          : "This quote has been withdrawn by our operations team."
-                        : isZh
+                          : "This quote has been withdrawn by our operations team.")
+                        : (isZh
                           ? "该报价单已进入后续认领流程。"
-                          : "This quote has already progressed."}
+                          : "This quote has already progressed.")}
               </strong>
             </div>
           )}
@@ -335,12 +338,8 @@ export function PublicManualQuotePage({ token, locale }: { token: string; locale
                     }
                   >
                     {quote.status === "sent"
-                      ? isZh
-                        ? "登录后核对报价"
-                        : "Sign in to review quote"
-                      : isZh
-                        ? "登录客户工作区"
-                        : "Sign In to Workspace"}
+                      ? (isZh ? "登录后核对报价" : "Sign in to review quote")
+                      : (isZh ? "登录客户工作区" : "Sign In to Workspace")}
                   </Link>
                   <Link className="button sm" href={hrefFor("/contact")}>
                     {isZh ? "联系客服调整范围" : "Contact Support to Adjust"}
