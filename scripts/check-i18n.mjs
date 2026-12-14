@@ -31,6 +31,37 @@ const GUARDED_BILINGUAL_PAGES = [
   { path: "app/admin-label-templates.tsx", contract: "useLocale" },
   { path: "app/admin-cost-margin.tsx", contract: "useLocale" },
   { path: "app/admin-capture-channels.tsx", contract: "useLocale" },
+  { path: "app/storage-desk.tsx", contract: "useLocale" },
+  { path: "app/operations-desk.tsx", contract: "useLocale" },
+  { path: "app/admin-receivables-billing.tsx", contract: "useLocale" },
+  { path: "app/admin-media.tsx", contract: "useLocale" },
+  { path: "app/admin-exceptions.tsx", contract: "useLocale" },
+  { path: "app/admin-backups.tsx", contract: "useLocale" },
+  { path: "app/admin-monitoring.tsx", contract: "useLocale" },
+  { path: "app/admin-privacy-desk.tsx", contract: "useLocale" },
+  { path: "app/admin/setup/desk.tsx", contract: "useLocale" },
+  { path: "app/ai-reservation-review.tsx", contract: "useLocale" },
+  { path: "app/bilingual-editor.tsx", contract: "useLocale" },
+  { path: "app/category-localization.tsx", contract: "useLocale" },
+  { path: "app/customer-billing-obligations.tsx", contract: "useLocale" },
+  { path: "app/customer-instructions.tsx", contract: "useLocale" },
+  { path: "app/customer-order-exception.tsx", contract: "useLocale" },
+  { path: "app/customer-shipment-receipt.tsx", contract: "copyProp" },
+  { path: "app/customer-shipments.tsx", contract: "useLocale" },
+  { path: "app/evidence-photo-editor.tsx", contract: "useLocale" },
+  { path: "app/mobile-barcode-camera.tsx", contract: "useLocale" },
+  { path: "app/operation-notes.tsx", contract: "useLocale" },
+  { path: "app/pc-capture-console.tsx", contract: "useLocale" },
+  { path: "app/pickup-appointments.tsx", contract: "useLocale" },
+  { path: "app/pre-report-exits.tsx", contract: "useLocale" },
+  { path: "app/public-contact-widget.tsx", contract: "useLocale" },
+  { path: "app/public-pay-client.tsx", contract: "useLocale" },
+  { path: "app/report-verify-client.tsx", contract: "useLocale" },
+  { path: "app/send-items-bindings.tsx", contract: "useLocale" },
+  { path: "app/structure-questions.tsx", contract: "useLocale" },
+  { path: "app/warehouse-paid-scope-recovery.tsx", contract: "useLocale" },
+  { path: "app/warehouse-pickup.tsx", contract: "useLocale" },
+  { path: "app/waybill-correction.tsx", contract: "useLocale" },
 ];
 
 function stripCommentsPreserveLines(source) {
@@ -259,6 +290,17 @@ function scanGuardedBilingualPage(relPath, contract) {
     const valEnd = skipStringOrTemplate(stripped, valStart);
     const windowAfter = stripped.slice(valEnd, Math.min(stripped.length, valEnd + 240));
     if (new RegExp(`\\b${enKey}\\s*:\\s*["'\`]`).test(windowAfter)) {
+      localizedSpans.push([valStart, valEnd]);
+    }
+  }
+
+  // 3b. BizTagEntry object pairs: label: "..." with labelEn: "..."
+  const bizLabelRe = /\blabel\s*:\s*(["'`])/g;
+  for (const match of stripped.matchAll(bizLabelRe)) {
+    const valStart = match.index + match[0].length - 1;
+    const valEnd = skipStringOrTemplate(stripped, valStart);
+    const windowAfter = stripped.slice(valEnd, Math.min(stripped.length, valEnd + 240));
+    if (/\blabelEn\s*:\s*["'`]/.test(windowAfter)) {
       localizedSpans.push([valStart, valEnd]);
     }
   }

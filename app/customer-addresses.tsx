@@ -454,7 +454,7 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
 
               <label style={{ borderColor: lowConfidence.has("detail_address") ? "#d97706" : undefined }}>
                 {copy("Street / Building / Detail Address (Chinese original preserved)","详细地址（保留中文原文）")}
-                <input required value={detailAddress} onChange={(e) => setDetailAddress(e.target.value)} placeholder="福海大道88号A栋 (入库码CW8899)" style={{ width: "100%" }} />
+                <input required value={detailAddress} onChange={(e) => setDetailAddress(e.target.value)} placeholder={copy("e.g. Bldg A, 88 Fuhai Ave (Code CW8899)", "福海大道88号A栋 (入库码CW8899)")} style={{ width: "100%" }} />
               </label>
 
               <div className="grid cols2">
@@ -464,7 +464,7 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
                 </label>
                 <label>
                   {copy("Forwarder / Receiving Note (Optional)","收件备注（选填）")}
-                  <input value={deliveryNote} onChange={(e) => setDeliveryNote(e.target.value)} placeholder="入库请扫条码" style={{ width: "100%" }} />
+                  <input value={deliveryNote} onChange={(e) => setDeliveryNote(e.target.value)} placeholder={copy("e.g. Scan barcode upon warehouse intake", "入库请扫条码")} style={{ width: "100%" }} />
                 </label>
               </div>
 

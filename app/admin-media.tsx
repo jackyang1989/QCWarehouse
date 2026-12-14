@@ -9,25 +9,25 @@ import { AdminCaptureVerificationPanel } from "./admin-capture-verification";
 import { AdminCaptureChannelsPanel } from "./admin-capture-channels";
 import type { Actor } from "../packages/core/common";
 
-const TRUST_TONE: Record<string, { label: string; tone: "green" | "blue" | "yellow" | "red" | "gray" }> = {
-  system_captured: { label: "系统直采可信", tone: "green" },
-  offline_synced: { label: "离线回传可信", tone: "blue" },
-  device_clock_skewed: { label: "设备时钟偏差", tone: "yellow" },
-  exif_only: { label: "EXIF元数据推断", tone: "yellow" },
-  user_declared: { label: "用户/员工自报", tone: "yellow" },
-  legacy_unknown: { label: "历史未知来源", tone: "gray" },
-  device_test: { label: "设备测试样张", tone: "gray" },
+const TRUST_TONE: Record<string, { label_zh: string; label_en: string; tone: "green" | "blue" | "yellow" | "red" | "gray" }> = {
+  system_captured: { label_zh: "系统直采可信", label_en: "System Captured", tone: "green" },
+  offline_synced: { label_zh: "离线回传可信", label_en: "Offline Synced", tone: "blue" },
+  device_clock_skewed: { label_zh: "设备时钟偏差", label_en: "Clock Skewed", tone: "yellow" },
+  exif_only: { label_zh: "EXIF元数据推断", label_en: "EXIF Inferred", tone: "yellow" },
+  user_declared: { label_zh: "用户/员工自报", label_en: "User / Staff Declared", tone: "yellow" },
+  legacy_unknown: { label_zh: "历史未知来源", label_en: "Legacy Unknown", tone: "gray" },
+  device_test: { label_zh: "设备测试样张", label_en: "Device Test Shot", tone: "gray" },
 };
 
-const STATE_TONE: Record<string, { label: string; tone: "green" | "blue" | "yellow" | "red" | "gray" }> = {
-  ready: { label: "可用就绪", tone: "green" },
-  awaiting_upload: { label: "待上传", tone: "yellow" },
-  uploaded_unverified: { label: "待校验", tone: "blue" },
-  scanning: { label: "扫描中", tone: "blue" },
-  processing: { label: "派生处理中", tone: "blue" },
-  quarantined: { label: "已隔离待复核", tone: "red" },
-  failed: { label: "处理失败", tone: "red" },
-  cancelled: { label: "已受控删除/作废", tone: "gray" },
+const STATE_TONE: Record<string, { label_zh: string; label_en: string; tone: "green" | "blue" | "yellow" | "red" | "gray" }> = {
+  ready: { label_zh: "可用就绪", label_en: "Ready", tone: "green" },
+  awaiting_upload: { label_zh: "待上传", label_en: "Awaiting Upload", tone: "yellow" },
+  uploaded_unverified: { label_zh: "待校验", label_en: "Uploaded Unverified", tone: "blue" },
+  scanning: { label_zh: "扫描中", label_en: "Scanning", tone: "blue" },
+  processing: { label_zh: "派生处理中", label_en: "Processing", tone: "blue" },
+  quarantined: { label_zh: "已隔离待复核", label_en: "Quarantined", tone: "red" },
+  failed: { label_zh: "处理失败", label_en: "Failed", tone: "red" },
+  cancelled: { label_zh: "已受控删除/作废", label_en: "Deleted / Voided", tone: "gray" },
 };
 
 function formatBytes(raw: unknown): string {
@@ -40,6 +40,9 @@ function formatBytes(raw: unknown): string {
 }
 
 export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
+  const { locale } = useLocale();
+  const isZh = locale === "zh-CN";
+  const l = (zh: string, en: string) => (isZh ? zh : en);
   const isSuperAdmin = actor.roles.includes("super_admin");
   const isWarehouseAdmin = actor.roles.includes("warehouse_admin") || isSuperAdmin;
   const canAccessCaptureSpike = actor.roles.some((r) => ["super_admin", "warehouse_admin", "reviewer"].includes(r));
@@ -81,7 +84,7 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
   const stats = statsLoad.data;
 
   function onErr(e: unknown) {
-    setActionError(e instanceof RequestError || e instanceof Error ? e.message : "操作失败");
+    setActionError(e instanceof RequestError || e instanceof Error ? e.message : l("操作失败", "Operation failed"));
   }
 
   function reloadAll() {
@@ -95,55 +98,66 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
 
   return (
     <div className="stack">
-      {notice && <StatusBanner tone={notice.tone} title="媒体与证据中心">{notice.text}</StatusBanner>}
-      {actionError && <StatusBanner tone="error" title="操作受阻">{actionError}</StatusBanner>}
-      {mediaLoad.error && <StatusBanner tone="error" title="列表加载失败">{mediaLoad.error}</StatusBanner>}
+      {notice && <StatusBanner tone={notice.tone} title={l("媒体与证据中心", "Media & Evidence Center")}>{notice.text}</StatusBanner>}
+      {actionError && <StatusBanner tone="error" title={l("操作受阻", "Action Blocked")}>{actionError}</StatusBanner>}
+      {mediaLoad.error && <StatusBanner tone="error" title={l("列表加载失败", "Failed to Load List")}>{mediaLoad.error}</StatusBanner>}
 
       <Panel
-        title="全局媒体与证据中心 (PAGE-M41)"
-        subtitle="原件不可覆盖、时间与责任人真实可信、物理存储字节去重核算与历史兼容迁移对账"
+        title={l("全局媒体与证据中心 (PAGE-M41)", "Global Media & Evidence Center (PAGE-M41)")}
+        subtitle={l("原件不可覆盖、时间与责任人真实可信、物理存储字节去重核算与历史兼容迁移对账", "Immutable originals, verified timestamps and ownership, deduplicated physical storage accounting, and legacy migration reconciliation")}
       >
         {stats && (
           <div className="split-grid" style={{ marginBottom: 14 }}>
             <div className="panel" style={{ padding: 12 }}>
-              <strong>真实采集与逻辑引用统计</strong>
+              <strong>{l("真实采集与逻辑引用统计", "Verified Capture & Logical Link Stats")}</strong>
               <p className="small muted">
-                业务直采 {stats.counts?.business_captures_count ?? 0} ·
-                导入 {stats.counts?.imported_count ?? 0} ·
-                客户附件 {stats.counts?.customer_attachment_count ?? 0} ·
-                历史未知 {stats.counts?.legacy_unknown_count ?? 0} ·
-                报告引用/选用 {stats.counts?.qa_selected_or_cited_count ?? 0} ·
-                逻辑引用总数 {stats.counts?.logical_entity_links_count ?? 0}
+                {l("业务直采", "Business captures")} {stats.counts?.business_captures_count ?? 0} ·
+                {" "}{l("导入", "Imported")} {stats.counts?.imported_count ?? 0} ·
+                {" "}{l("客户附件", "Customer attachments")} {stats.counts?.customer_attachment_count ?? 0} ·
+                {" "}{l("历史未知", "Legacy unknown")} {stats.counts?.legacy_unknown_count ?? 0} ·
+                {" "}{l("报告引用/选用", "QA selected/cited")} {stats.counts?.qa_selected_or_cited_count ?? 0} ·
+                {" "}{l("逻辑引用总数", "Logical entity links")} {stats.counts?.logical_entity_links_count ?? 0}
               </p>
               <p className="small muted">
-                去重物理对象：原件 {stats.counts?.unique_original_objects_count ?? 0} / 派生 {stats.counts?.unique_variant_objects_count ?? 0}（同一原图多报告引用不重复计费）
+                {l(
+                  `去重物理对象：原件 ${stats.counts?.unique_original_objects_count ?? 0} / 派生 ${stats.counts?.unique_variant_objects_count ?? 0}（同一原图多报告引用不重复计费）`,
+                  `Deduplicated physical objects: Originals ${stats.counts?.unique_original_objects_count ?? 0} / Variants ${stats.counts?.unique_variant_objects_count ?? 0} (reused photos billed once)`,
+                )}
               </p>
             </div>
             <div className="panel" style={{ padding: 12 }}>
-              <strong>物理字节与真实成本口径</strong>
+              <strong>{l("物理字节与真实成本口径", "Physical Bytes & Cost Accounting")}</strong>
               <p className="small muted">
-                原件 {formatBytes(stats.physical_bytes?.originals_bytes)} ·
-                派生 {formatBytes(stats.physical_bytes?.variants_bytes)} ·
-                隔离 {formatBytes(stats.physical_bytes?.quarantined_bytes)} ·
-                归档 {formatBytes(stats.physical_bytes?.archived_bytes)} ·
-                存量未清库 {formatBytes(stats.physical_bytes?.legacy_private_files_bytes)}
+                {l("原件", "Originals")} {formatBytes(stats.physical_bytes?.originals_bytes)} ·
+                {" "}{l("派生", "Variants")} {formatBytes(stats.physical_bytes?.variants_bytes)} ·
+                {" "}{l("隔离", "Quarantined")} {formatBytes(stats.physical_bytes?.quarantined_bytes)} ·
+                {" "}{l("归档", "Archived")} {formatBytes(stats.physical_bytes?.archived_bytes)} ·
+                {" "}{l("存量未清库", "Legacy private_files")} {formatBytes(stats.physical_bytes?.legacy_private_files_bytes)}
               </p>
               <p className="small muted">
-                成本口径：<strong>{stats.cost_accounting?.cost_basis === "estimated_rate_card" ? `费率估算 (${stats.cost_accounting.currency} ${(Number(stats.cost_accounting.estimated_monthly_cost_cents ?? 0) / 100).toFixed(2)}/月)` : "未知（未配置批准费率/真实账单，不以 0 冒充）"}</strong>
+                {l("成本口径：", "Cost basis: ")}
+                <strong>
+                  {stats.cost_accounting?.cost_basis === "estimated_rate_card"
+                    ? l(
+                        `费率估算 (${stats.cost_accounting.currency} ${(Number(stats.cost_accounting.estimated_monthly_cost_cents ?? 0) / 100).toFixed(2)}/月)`,
+                        `Rate card estimate (${stats.cost_accounting.currency} ${(Number(stats.cost_accounting.estimated_monthly_cost_cents ?? 0) / 100).toFixed(2)}/mo)`,
+                      )
+                    : l("未知（未配置批准费率/真实账单，不以 0 冒充）", "Unknown (no approved rate card / live invoice configured; never masked as 0)")}
+                </strong>
               </p>
             </div>
           </div>
         )}
 
         <div className="actions" style={{ marginBottom: 12 }}>
-          <Action sm run={async () => setTab("media")}>{tab === "media" ? "● 媒体列表" : "媒体列表"}</Action>
-          <Action sm run={async () => setTab("exports")}>{tab === "exports" ? "● 私有导出任务" : "私有导出任务"}</Action>
-          <Action sm run={async () => setTab("retention")}>{tab === "retention" ? "● 保留与删除审批" : "保留与删除审批"}</Action>
-          <Action sm run={async () => setTab("reconcile")}>{tab === "reconcile" ? "● 守恒对账与恢复" : "守恒对账与恢复"}</Action>
+          <Action sm run={async () => setTab("media")}>{tab === "media" ? l("● 媒体列表", "● Media Library") : l("媒体列表", "Media Library")}</Action>
+          <Action sm run={async () => setTab("exports")}>{tab === "exports" ? l("● 私有导出任务", "● Private Exports") : l("私有导出任务", "Private Exports")}</Action>
+          <Action sm run={async () => setTab("retention")}>{tab === "retention" ? l("● 保留与删除审批", "● Retention & Deletion SoD") : l("保留与删除审批", "Retention & Deletion SoD")}</Action>
+          <Action sm run={async () => setTab("reconcile")}>{tab === "reconcile" ? l("● 守恒对账与恢复", "● Recon & Recovery") : l("守恒对账与恢复", "Recon & Recovery")}</Action>
           {canAccessCaptureSpike && (
             <>
-              <Action sm run={async () => setTab("capture_spike")}>{tab === "capture_spike" ? "● 早期摄影探针 (189A)" : "早期摄影探针 (189A)"}</Action>
-              <Action sm run={async () => setTab("capture_channels")}>{tab === "capture_channels" ? "● 无线三通道协议 (189)" : "无线三通道协议 (189)"}</Action>
+              <Action sm run={async () => setTab("capture_spike")}>{tab === "capture_spike" ? l("● 早期摄影探针 (189A)", "● Capture Probe (189A)") : l("早期摄影探针 (189A)", "Capture Probe (189A)")}</Action>
+              <Action sm run={async () => setTab("capture_channels")}>{tab === "capture_channels" ? l("● 无线三通道协议 (189)", "● 3-Channel Wireless (189)") : l("无线三通道协议 (189)", "3-Channel Wireless (189)")}</Action>
             </>
           )}
         </div>
@@ -153,7 +167,7 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
             <div className="panel" style={{ padding: 12, marginBottom: 12 }}>
               <div className="actions" style={{ flexWrap: "wrap", gap: 8 }}>
                 <label className="small">
-                  时间维度{" "}
+                  {l("时间维度", "Date Basis")}{" "}
                   <select
                     value={filters.date_basis}
                     onChange={(e) => {
@@ -161,12 +175,12 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
                       setPage(1);
                     }}
                   >
-                    <option value="uploaded_at">按服务端上传时间</option>
-                    <option value="captured_at">按实际拍摄时间（未知时间不塞入）</option>
+                    <option value="uploaded_at">{l("按服务端上传时间", "Server received time")}</option>
+                    <option value="captured_at">{l("按实际拍摄时间（未知时间不塞入）", "Actual captured time (excludes unknown)")}</option>
                   </select>
                 </label>
                 <label className="small">
-                  开始日期{" "}
+                  {l("开始日期", "From")}{" "}
                   <input
                     type="date"
                     value={filters.date_from}
@@ -177,7 +191,7 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
                   />
                 </label>
                 <label className="small">
-                  结束日期{" "}
+                  {l("结束日期", "To")}{" "}
                   <input
                     type="date"
                     value={filters.date_to}
@@ -188,7 +202,7 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
                   />
                 </label>
                 <label className="small">
-                  类型{" "}
+                  {l("类型", "Kind")}{" "}
                   <select
                     value={filters.media_kind}
                     onChange={(e) => {
@@ -196,14 +210,14 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
                       setPage(1);
                     }}
                   >
-                    <option value="">全部</option>
-                    <option value="photo">照片</option>
-                    <option value="video">视频</option>
-                    <option value="document">文档</option>
+                    <option value="">{l("全部", "All")}</option>
+                    <option value="photo">{l("照片", "Photo")}</option>
+                    <option value="video">{l("视频", "Video")}</option>
+                    <option value="document">{l("文档", "Document")}</option>
                   </select>
                 </label>
                 <label className="small">
-                  可信度{" "}
+                  {l("可信度", "Trust Level")}{" "}
                   <select
                     value={filters.source_trust_level}
                     onChange={(e) => {
@@ -211,17 +225,17 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
                       setPage(1);
                     }}
                   >
-                    <option value="">全部</option>
-                    <option value="system_captured">系统直采</option>
-                    <option value="offline_synced">离线同步</option>
-                    <option value="device_clock_skewed">时钟偏差</option>
-                    <option value="exif_only">EXIF推断</option>
-                    <option value="user_declared">用户声明</option>
-                    <option value="legacy_unknown">历史未知</option>
+                    <option value="">{l("全部", "All")}</option>
+                    <option value="system_captured">{l("系统直采", "System captured")}</option>
+                    <option value="offline_synced">{l("离线同步", "Offline synced")}</option>
+                    <option value="device_clock_skewed">{l("时钟偏差", "Clock skewed")}</option>
+                    <option value="exif_only">{l("EXIF推断", "EXIF inferred")}</option>
+                    <option value="user_declared">{l("用户声明", "User declared")}</option>
+                    <option value="legacy_unknown">{l("历史未知", "Legacy unknown")}</option>
                   </select>
                 </label>
                 <label className="small">
-                  状态{" "}
+                  {l("状态", "State")}{" "}
                   <select
                     value={filters.processing_state}
                     onChange={(e) => {
@@ -229,18 +243,18 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
                       setPage(1);
                     }}
                   >
-                    <option value="">全部</option>
-                    <option value="ready">就绪</option>
-                    <option value="quarantined">隔离</option>
-                    <option value="awaiting_upload">待传</option>
-                    <option value="failed">失败</option>
-                    <option value="cancelled">已删除/作废</option>
+                    <option value="">{l("全部", "All")}</option>
+                    <option value="ready">{l("就绪", "Ready")}</option>
+                    <option value="quarantined">{l("隔离", "Quarantined")}</option>
+                    <option value="awaiting_upload">{l("待传", "Awaiting upload")}</option>
+                    <option value="failed">{l("失败", "Failed")}</option>
+                    <option value="cancelled">{l("已删除/作废", "Deleted / voided")}</option>
                   </select>
                 </label>
                 <label className="small">
-                  关键词{" "}
+                  {l("关键词", "Keyword")}{" "}
                   <input
-                    placeholder="订单号 / 实物码 / SHA256"
+                    placeholder={l("订单号 / 实物码 / SHA256", "Order # / Item Code / SHA256")}
                     value={filters.q}
                     onChange={(e) => {
                       setFilters({ ...filters, q: e.target.value });
@@ -249,65 +263,74 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
                   />
                 </label>
                 <Action sm run={async () => setViewMode(viewMode === "table" ? "gallery" : "table")}>
-                  {viewMode === "table" ? "切换图库视图" : "切换表格视图"}
+                  {viewMode === "table" ? l("切换图库视图", "Gallery View") : l("切换表格视图", "Table View")}
                 </Action>
               </div>
               <p className="small muted" style={{ marginTop: 6 }}>
-                共 {total} 条证据（第 {page} 页，严格按 RBAC 作用域分页，列表不预载高清原件与视频流；{mediaLoad.data?.disclaimers?.employee_count ?? ""}）
+                {l(
+                  `共 ${total} 条证据（第 ${page} 页，严格按 RBAC 作用域分页，列表不预载高清原件与视频流；${mediaLoad.data?.disclaimers?.employee_count ?? ""}）`,
+                  `${total} evidence record(s) (Page ${page}, RBAC-scoped pagination; HD originals & video streams are not preloaded in list view; ${mediaLoad.data?.disclaimers?.employee_count ?? ""})`,
+                )}
               </p>
             </div>
 
             {viewMode === "table" ? (
               <Table
-                headers={["媒体与来源", "时间真实性", "设备与责任人员", "业务关联", "状态 / 规格", "详情"]}
+                headers={[l("媒体与来源", "Media & Source"), l("时间真实性", "Time Provenance"), l("设备与责任人员", "Device & Owner"), l("业务关联", "Linked Entities"), l("状态 / 规格", "State / Spec"), l("详情", "Detail")]}
                 rows={items.map((item) => {
-                  const tr = TRUST_TONE[item.source_trust_level] ?? { label: item.source_trust_level, tone: "gray" as const };
-                  const st = STATE_TONE[item.processing_state] ?? { label: item.processing_state, tone: "gray" as const };
+                  const trEntry = TRUST_TONE[item.source_trust_level];
+                  const stEntry = STATE_TONE[item.processing_state];
+                  const trLabel = trEntry ? (isZh ? trEntry.label_zh : trEntry.label_en) : item.source_trust_level;
+                  const trTone = trEntry?.tone ?? ("gray" as const);
+                  const stLabel = stEntry ? (isZh ? stEntry.label_zh : stEntry.label_en) : item.processing_state;
+                  const stTone = stEntry?.tone ?? ("gray" as const);
                   return [
                     <div key="id" className="cell-stack">
                       <code className="code">{item.capture_key}</code>
-                      <Tag tone={tr.tone}>{tr.label}</Tag>
+                      <Tag tone={trTone}>{trLabel}</Tag>
                       <small className="muted">{item.source_type} · {item.evidence_purpose}</small>
                     </div>,
                     <div key="t" className="cell-stack">
-                      <span>拍摄：{item.actual_captured_at ? stamp(item.actual_captured_at) : `未知 (${item.time_unknown_reason ?? "legacy"})`}</span>
-                      <small className="muted">上传：{stamp(item.server_received_at)} · 来源：{item.time_source}</small>
+                      <span>{l("拍摄：", "Captured: ")}{item.actual_captured_at ? stamp(item.actual_captured_at) : l(`未知 (${item.time_unknown_reason ?? "legacy"})`, `Unknown (${item.time_unknown_reason ?? "legacy"})`)}</span>
+                      <small className="muted">{l("上传：", "Uploaded: ")}{stamp(item.server_received_at)} · {l("来源：", "Source: ")}{item.time_source}</small>
                     </div>,
                     <div key="who" className="cell-stack">
-                      <span>设备：{item.device_code ?? "未知/非直采"}</span>
+                      <span>{l("设备：", "Device: ")}{item.device_code ?? l("未知/非直采", "Unknown / Non-direct")}</span>
                       <small className="muted">
-                        拍摄责任：{item.capture_author_name ?? "未知"} · 上传：{item.uploader_name ?? item.uploader_user_id}
+                        {l("拍摄责任：", "Author: ")}{item.capture_author_name ?? l("未知", "Unknown")} · {l("上传：", "Uploader: ")}{item.uploader_name ?? item.uploader_user_id}
                       </small>
                     </div>,
                     <div key="links" className="cell-stack">
                       {(item.links ?? []).length === 0 ? (
-                        <small className="muted">未关联业务对象</small>
+                        <small className="muted">{l("未关联业务对象", "Unlinked")}</small>
                       ) : (
-                        (item.links ?? []).slice(0, 3).map((l: Row, idx: number) => (
+                        (item.links ?? []).slice(0, 3).map((lnk: Row, idx: number) => (
                           <small key={idx} className="code">
-                            {l.entity_type}: {l.order_no ?? l.item_code ?? l.package_code ?? l.entity_id.slice(0, 8)}
+                            {lnk.entity_type}: {lnk.order_no ?? lnk.item_code ?? lnk.package_code ?? lnk.entity_id.slice(0, 8)}
                           </small>
                         ))
                       )}
                     </div>,
                     <div key="st" className="cell-stack">
-                      <Tag tone={st.tone}>{st.label}</Tag>
-                      {item.legal_hold && <Tag tone="red">争议冻结</Tag>}
+                      <Tag tone={stTone}>{stLabel}</Tag>
+                      {item.legal_hold && <Tag tone="red">{l("争议冻结", "Legal Hold")}</Tag>}
                       <small className="muted">{item.original_mime} · {formatBytes(item.original_size_bytes)}</small>
                     </div>,
-                    <Link key="go" className="button small" href={item.detail_path}>查看详情</Link>,
+                    <Link key="go" className="button small" href={item.detail_path}>{l("查看详情", "Open Detail")}</Link>,
                   ];
                 })}
               />
             ) : (
               <div className="split-grid">
                 {items.map((item) => {
-                  const st = STATE_TONE[item.processing_state] ?? { label: item.processing_state, tone: "gray" as const };
+                  const stEntry = STATE_TONE[item.processing_state];
+                  const stLabel = stEntry ? (isZh ? stEntry.label_zh : stEntry.label_en) : item.processing_state;
+                  const stTone = stEntry?.tone ?? ("gray" as const);
                   return (
                     <div key={item.id} className="panel" style={{ padding: 12 }}>
                       <div className="actions" style={{ justifyContent: "space-between" }}>
                         <strong>{item.media_kind.toUpperCase()}</strong>
-                        <Tag tone={st.tone}>{st.label}</Tag>
+                        <Tag tone={stTone}>{stLabel}</Tag>
                       </div>
                       <code className="code">{item.capture_key}</code>
                       {!item.deleted && (item.thumbnail_variant_id || item.poster_variant_id) ? (
@@ -320,12 +343,12 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
                           />
                         </div>
                       ) : (
-                        <p className="small muted">{item.deleted ? "已受控删除不可播放" : "无缩略图 / 仅查看详情"}</p>
+                        <p className="small muted">{item.deleted ? l("已受控删除不可播放", "Controlled deleted; unplayable") : l("无缩略图 / 仅查看详情", "No thumbnail / view details")}</p>
                       )}
                       <p className="small muted">
-                        拍摄：{item.actual_captured_at ? stamp(item.actual_captured_at) : "未知"} · {formatBytes(item.original_size_bytes)}
+                        {l("拍摄：", "Captured: ")}{item.actual_captured_at ? stamp(item.actual_captured_at) : l("未知", "Unknown")} · {formatBytes(item.original_size_bytes)}
                       </p>
-                      <Link className="button small" href={item.detail_path}>进入证据详情</Link>
+                      <Link className="button small" href={item.detail_path}>{l("进入证据详情", "Open Evidence Detail")}</Link>
                     </div>
                   );
                 })}
@@ -333,9 +356,9 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
             )}
 
             <div className="actions" style={{ marginTop: 12 }}>
-              <Action sm disabled={page <= 1} run={async () => setPage(Math.max(1, page - 1))}>上一页</Action>
-              <span className="small muted">第 {page} 页 / 共 {Math.max(1, Math.ceil(total / 24))} 页</span>
-              <Action sm disabled={page * 24 >= total} run={async () => setPage(page + 1)}>下一页</Action>
+              <Action sm disabled={page <= 1} run={async () => setPage(Math.max(1, page - 1))}>{l("上一页", "Previous")}</Action>
+              <span className="small muted">{l(`第 ${page} 页 / 共 ${Math.max(1, Math.ceil(total / 24))} 页`, `Page ${page} of ${Math.max(1, Math.ceil(total / 24))}`)}</span>
+              <Action sm disabled={page * 24 >= total} run={async () => setPage(page + 1)}>{l("下一页", "Next")}</Action>
             </div>
           </>
         )}
@@ -344,7 +367,7 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
           <div className="stack">
             {caps.can_export && (
               <Form
-                label="创建私有受控导出清单"
+                label={l("创建私有受控导出清单", "Create Private Controlled Export Manifest")}
                 run={async (f) => {
                   setActionError(undefined);
                   try {
@@ -353,7 +376,13 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
                       max_items: Number(text(f, "max_items") || 100),
                       include_originals: false,
                     });
-                    setNotice({ tone: "success", text: `导出任务已生成：${res.job?.job_key}（SHA256 ${res.job?.manifest_sha256?.slice(0, 12)}…）` });
+                    setNotice({
+                      tone: "success",
+                      text: l(
+                        `导出任务已生成：${res.job?.job_key}（SHA256 ${res.job?.manifest_sha256?.slice(0, 12)}…）`,
+                        `Export job created: ${res.job?.job_key} (SHA256 ${res.job?.manifest_sha256?.slice(0, 12)}...)`,
+                      ),
+                    });
                     reloadAll();
                   } catch (e) {
                     onErr(e);
@@ -362,23 +391,23 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
               >
                 <div className="filters-grid">
                   <label>
-                    导出原因与合规用途（必填）
-                    <input type="text" name="purpose_reason" required minLength={4} placeholder="例如：QA合规模板归档审计" />
+                    {l("导出原因与合规用途（必填）", "Export Reason & Compliance Purpose (Required)")}
+                    <input type="text" name="purpose_reason" required minLength={4} placeholder={l("例如：QA合规模板归档审计", "e.g. QA compliance audit archive")} />
                   </label>
                   <label>
-                    最大条数（1–500）
+                    {l("最大条数（1–500）", "Max Items (1–500)")}
                     <input type="number" name="max_items" defaultValue="100" min={1} max={500} required />
                   </label>
                 </div>
               </Form>
             )}
             <Table
-              headers={["任务号", "申请原因", "包含原件", "条数/字节", "清单哈希", "状态", "操作"]}
+              headers={[l("任务号", "Job #"), l("申请原因", "Purpose"), l("包含原件", "Originals"), l("条数/字节", "Count / Bytes"), l("清单哈希", "Manifest SHA"), l("状态", "State"), l("操作", "Action")]}
               rows={(exportsLoad.data?.exports ?? []).map((ex: Row) => [
                 <code key="k" className="code">{ex.job_key}</code>,
                 <span key="r">{ex.purpose_reason}</span>,
-                <Tag key="o" tone={ex.include_originals ? "red" : "green"}>{ex.include_originals ? "含原件引用" : "仅清单摘要"}</Tag>,
-                <span key="c">{ex.exported_count} 条 · {formatBytes(ex.total_bytes)}</span>,
+                <Tag key="o" tone={ex.include_originals ? "red" : "green"}>{ex.include_originals ? l("含原件引用", "Includes Originals") : l("仅清单摘要", "Manifest Only")}</Tag>,
+                <span key="c">{l(`${ex.exported_count} 条`, `${ex.exported_count} item(s)`)} · {formatBytes(ex.total_bytes)}</span>,
                 <code key="h" className="code">{ex.manifest_sha256 ? `${ex.manifest_sha256.slice(0, 14)}…` : "-"}</code>,
                 <Tag key="s" tone={ex.status === "completed" ? "green" : ex.status === "cancelled" ? "gray" : "yellow"}>{ex.status}</Tag>,
                 ex.status === "completed" ? (
@@ -394,7 +423,7 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
                       }
                     }}
                   >
-                    撤销导出
+                    {l("撤销导出", "Revoke Export")}
                   </Action>
                 ) : (
                   <span key="n" className="small muted">-</span>
@@ -406,11 +435,11 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
 
         {tab === "retention" && (
           <Table
-            headers={["证据", "动作", "申请人 / 原因", "影响范围快照", "状态", "审批 (SoD)"]}
+            headers={[l("证据", "Evidence"), l("动作", "Action"), l("申请人 / 原因", "Requester / Reason"), l("影响范围快照", "Impact Snapshot"), l("状态", "State"), l("审批 (SoD)", "Approval (SoD)")]}
             rows={(retentionLoad.data?.requests ?? []).map((rr: Row) => [
               <div key="ev" className="cell-stack">
                 <code className="code">{rr.capture_key}</code>
-                <Link className="small" href={`/admin/media/${rr.evidence_id}`}>查看证据</Link>
+                <Link className="small" href={`/admin/media/${rr.evidence_id}`}>{l("查看证据", "Open Evidence")}</Link>
               </div>,
               <Tag key="act" tone={rr.action_type === "controlled_delete" ? "red" : "blue"}>{rr.action_type}</Tag>,
               <div key="why" className="cell-stack">
@@ -432,20 +461,20 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
                       }
                     }}
                   >
-                    批准执行
+                    {l("批准执行", "Approve")}
                   </Action>
                   <Action
                     sm
                     run={async () => {
                       try {
-                        await request(`/staff/admin/media/retention-requests/${rr.id}/decide`, "POST", { decision: "reject", note: "管理员驳回" });
+                        await request(`/staff/admin/media/retention-requests/${rr.id}/decide`, "POST", { decision: "reject", note: l("管理员驳回", "Rejected by admin") });
                         reloadAll();
                       } catch (e) {
                         onErr(e);
                       }
                     }}
                   >
-                    驳回
+                    {l("驳回", "Reject")}
                   </Action>
                 </div>
               ) : (
@@ -463,14 +492,17 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
                   run={async () => {
                     try {
                       const res = await request("/staff/admin/media/reconcile", "POST", {});
-                      setNotice({ tone: "info", text: `守恒对账完成：发现 ${res.anomalies_detected} 项异常。` });
+                      setNotice({
+                        tone: "info",
+                        text: l(`守恒对账完成：发现 ${res.anomalies_detected} 项异常。`, `Reconciliation finished: ${res.anomalies_detected} anomaly(ies) detected.`),
+                      });
                       reloadAll();
                     } catch (e) {
                       onErr(e);
                     }
                   }}
                 >
-                  运行证据守恒对账
+                  {l("运行证据守恒对账", "Run Evidence Conservation Recon")}
                 </Action>
               )}
               {isSuperAdmin && (
@@ -480,7 +512,10 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
                       const res = await request("/staff/admin/media/recovery/replay-tombstones", "POST", {});
                       setNotice({
                         tone: "success",
-                        text: `已重放 ${res.replayed_tombstones} 条撤销墓碑（阻断旧设备 ${res.devices_enforced} 台）。`,
+                        text: l(
+                          `已重放 ${res.replayed_tombstones} 条撤销墓碑（阻断旧设备 ${res.devices_enforced} 台）。`,
+                          `Replayed ${res.replayed_tombstones} revocation tombstone(s) (enforced across ${res.devices_enforced} device(s)).`,
+                        ),
                       });
                       reloadAll();
                     } catch (e) {
@@ -488,13 +523,13 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
                     }
                   }}
                 >
-                  恢复后重放撤销墓碑 (MFA)
+                  {l("恢复后重放撤销墓碑 (MFA)", "Replay Revocation Tombstones Post-Restore (MFA)")}
                 </Action>
               )}
             </div>
 
             <Table
-              headers={["异常类型", "严重度", "详情", "状态", "操作"]}
+              headers={[l("异常类型", "Anomaly Type"), l("严重度", "Severity"), l("详情", "Details"), l("状态", "State"), l("操作", "Action")]}
               rows={(reconcileLoad.data?.anomalies ?? []).map((a: Row) => [
                 <code key="t" className="code">{a.anomaly_type}</code>,
                 <Tag key="sev" tone={a.severity === "critical" || a.severity === "high" ? "red" : "yellow"}>{a.severity}</Tag>,
@@ -506,14 +541,14 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
                     sm
                     run={async () => {
                       try {
-                        await request(`/staff/admin/media/reconcile/anomalies/${a.id}/resolve`, "POST", { note: "管理员核查确认已解决" });
+                        await request(`/staff/admin/media/reconcile/anomalies/${a.id}/resolve`, "POST", { note: l("管理员核查确认已解决", "Admin verified resolution") });
                         reloadAll();
                       } catch (e) {
                         onErr(e);
                       }
                     }}
                   >
-                    标记已核销
+                    {l("标记已核销", "Mark Resolved")}
                   </Action>
                 ) : (
                   <span key="done" className="small muted">{a.resolution_note ?? "-"}</span>
@@ -575,8 +610,8 @@ export function AdminMediaDetailDesk({ id, actor }: { id: string; actor: Actor }
 
   return (
     <div className="stack">
-      {notice && <StatusBanner tone={notice.tone} title="媒体详情操作">{notice.text}</StatusBanner>}
-      {actionError && <StatusBanner tone="error" title="操作受阻">{actionError}</StatusBanner>}
+      {notice && <StatusBanner tone={notice.tone} title={l("媒体详情操作", "Media Action")}>{notice.text}</StatusBanner>}
+      {actionError && <StatusBanner tone="error" title={l("操作受阻", "Action Blocked")}>{actionError}</StatusBanner>}
 
       <Panel
         title={<span style={{overflowWrap:"anywhere"}}>{l("媒体证据详情 · ","Evidence details · ")}{record.capture_key}</span>}
@@ -585,7 +620,7 @@ export function AdminMediaDetailDesk({ id, actor }: { id: string; actor: Actor }
         <div className="actions" style={{ marginBottom: 12 }}>
           <Link className="button small" href="/admin/media">{l("返回媒体中心","Back to media")}</Link>
           <Tag tone={record.deleted ? "red" : STATE_TONE[record.processing_state]?.tone ?? "gray"}>
-            {record.deleted ? l("已受控删除/作废","Deleted or voided") : l(STATE_TONE[record.processing_state]?.label ?? record.processing_state,record.processing_state.replaceAll("_"," "))}
+            {record.deleted ? l("已受控删除/作废","Deleted or voided") : l(STATE_TONE[record.processing_state]?.label_zh ?? record.processing_state, STATE_TONE[record.processing_state]?.label_en ?? record.processing_state.replaceAll("_"," "))}
           </Tag>
           {record.legal_hold && <Tag tone="red">{l("争议法律保全锁定","Legal hold")}</Tag>}
         </div>
@@ -627,7 +662,7 @@ export function AdminMediaDetailDesk({ id, actor }: { id: string; actor: Actor }
           <div className="panel" style={{ padding: 12 }}>
             <strong>{l("溯源、时间真实性与责任快照","Provenance, timing and responsibility")}</strong>
             <p className="small">{l("来源类型：","Source: ")}{record.source_type}{l("（可信度："," (trust: ")}{record.source_trust_level}{l("）",")")}</p>
-            <p className="small">{l("实际采集时间：","Captured: ")}{record.actual_captured_at ? stamp(record.actual_captured_at) : l(l("未知","Unknown"),"Unknown")+" ("+(record.time_unknown_reason??"-")+")"}</p>
+            <p className="small">{l("实际采集时间：","Captured: ")}{record.actual_captured_at ? stamp(record.actual_captured_at) : l("未知","Unknown")+" ("+(record.time_unknown_reason??"-")+")"}</p>
             <p className="small">{l("时间来源：","Time source: ")}{record.time_source}{l(" · 时钟偏差告警："," · Clock alert: ")}{record.clock_skew_flagged ? l("是","Yes") : l("否","No")}</p>
             <p className="small">{l("服务端接收：","Received: ")}{stamp(record.server_received_at)}{l(" · 校验完成："," · Verified: ")}{record.server_verified_at ? stamp(record.server_verified_at) : "-"}</p>
             <p className="small">{l("设备：","Device: ")}{record.device_code ?? l("未知","Unknown")}{l("（当前状态 "," (current status ")}{record.device_approval_status ?? "-"}{l(" / 授权世代 "," / access generation ")}{record.device_auth_generation ?? "-"}{l("）",")")}</p>

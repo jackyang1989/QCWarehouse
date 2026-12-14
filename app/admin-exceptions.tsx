@@ -69,7 +69,10 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
     setErr(undefined);
     try {
       const res = await request(`/staff/admin/exceptions/${encodeURIComponent(dedupKey)}/triage`, "POST", body);
-      setNotice(`${label}已完成（${dedupKey}，当前状态：${res.assignment?.triage_status}，业务源：${res.live_source_status}）。`);
+      setNotice(copy(
+        `${label} completed (${dedupKey}, triage: ${res.assignment?.triage_status}, live source: ${res.live_source_status}).`,
+        `${label}已完成（${dedupKey}，当前状态：${res.assignment?.triage_status}，业务源：${res.live_source_status}）。`,
+      ));
       excLoad.reload();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -81,15 +84,21 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
   return (
     <>
       <div className="page-head">
-        <h1>统一异常运营中心与真实经营利润分析（PAGE-M30 · TASK-239）</h1>
+        <h1>{copy("Unified Exception Operations & True Profit Analytics (PAGE-M30 · TASK-239)", "统一异常运营中心与真实经营利润分析（PAGE-M30 · TASK-239）")}</h1>
         <p className="muted">
-          聚合十类真实业务源异常（严格剔除客户商品缺陷），禁止手工伪关闭；多币种 USD/CNY 收入与人工/包材/实付运费/AI/通知/去重物理存储字节分开核算，未知成本绝不伪装 0，商业审批归口 TASK-197B。
+          {copy(
+            "Aggregates 10 real operational exception domains (excluding customer product defects) with no manual fake closure; separates multi-currency USD/CNY revenue from labor, packing, actual shipping, AI, notifications, and deduplicated physical storage costs without masking unknown costs as zero. Commercial approval belongs to TASK-197B.",
+            "聚合十类真实业务源异常（严格剔除客户商品缺陷），禁止手工伪关闭；多币种 USD/CNY 收入与人工/包材/实付运费/AI/通知/去重物理存储字节分开核算，未知成本绝不伪装 0，商业审批归口 TASK-197B。",
+          )}
         </p>
       </div>
 
       {!canProfit && (
         <p className="notice" role="status">
-          当前角色无财务利润明细查看权（成本与贡献毛利已脱敏，仅财务或超级管理员可见）；运营异常队列按当前岗位及仓库权限范围展示。
+          {copy(
+            "Your role cannot view financial profit metrics (costs and contribution margins are redacted; finance or super admin only). Exception items are scoped by your warehouse/role permissions.",
+            "当前角色无财务利润明细查看权（成本与贡献毛利已脱敏，仅财务或超级管理员可见）；运营异常队列按当前岗位及仓库权限范围展示。",
+          )}
         </p>
       )}
       {excLoad.error && <ErrorBlock error={excLoad.error} />}
@@ -99,27 +108,27 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
       {notice && <p className="notice" role="status">{notice}</p>}
 
       {exc && (
-        <Panel title={`统一异常队列（匹配 ${exc.total_matching ?? 0} 项 · 状态由真实业务源驱动）`}>
+        <Panel title={copy(`Unified Exceptions Queue (${exc.total_matching ?? 0} matching · driven by live source state)`, `统一异常队列（匹配 ${exc.total_matching ?? 0} 项 · 状态由真实业务源驱动）`)}>
           <p className="muted">{exc.excluded_customer_product_defects_note}</p>
           <div className="grid three" style={{ marginBottom: "12px" }}>
-            <label>来源域筛选
+            <label>{copy("Source Domain", "来源域筛选")}
               <select value={domainFilter} onChange={(e) => setDomainFilter(e.target.value)}>
-                <option value="">全部授权来源域（十类）</option>
-                <option value="receiving_exception">receiving_exception（入库异常）</option>
-                <option value="incident_case">incident_case（库存事故）</option>
-                <option value="inspection_exception">inspection_exception（质检作业异常）</option>
-                <option value="media_anomaly">media_anomaly（媒体完整性异常）</option>
-                <option value="reconciliation_discrepancy">reconciliation_discrepancy（六维对账差异）</option>
-                <option value="monitoring_alert">monitoring_alert（系统监控告警）</option>
-                <option value="billing_dispute">billing_dispute（二次账单拒付争议）</option>
-                <option value="payment_dispute">payment_dispute（主支付渠道争议）</option>
-                <option value="outbox_dead_letter">outbox_dead_letter（异步死信/未知结果）</option>
-                <option value="storage_overdue">storage_overdue（超期仓储人工复核）</option>
+                <option value="">{copy("All authorized domains (10)", "全部授权来源域（十类）")}</option>
+                <option value="receiving_exception">{copy("receiving_exception (Intake Exception)", "receiving_exception（入库异常）")}</option>
+                <option value="incident_case">{copy("incident_case (Warehouse Incident)", "incident_case（库存事故）")}</option>
+                <option value="inspection_exception">{copy("inspection_exception (QC Ops Exception)", "inspection_exception（质检作业异常）")}</option>
+                <option value="media_anomaly">{copy("media_anomaly (Media Integrity Anomaly)", "media_anomaly（媒体完整性异常）")}</option>
+                <option value="reconciliation_discrepancy">{copy("reconciliation_discrepancy (6-Dim Discrepancy)", "reconciliation_discrepancy（六维对账差异）")}</option>
+                <option value="monitoring_alert">{copy("monitoring_alert (System Alert)", "monitoring_alert（系统监控告警）")}</option>
+                <option value="billing_dispute">{copy("billing_dispute (Secondary Billing Dispute)", "billing_dispute（二次账单拒付争议）")}</option>
+                <option value="payment_dispute">{copy("payment_dispute (Primary Payment Dispute)", "payment_dispute（主支付渠道争议）")}</option>
+                <option value="outbox_dead_letter">{copy("outbox_dead_letter (Dead Letter / Unknown)", "outbox_dead_letter（异步死信/未知结果）")}</option>
+                <option value="storage_overdue">{copy("storage_overdue (Overdue Storage Review)", "storage_overdue（超期仓储人工复核）")}</option>
               </select>
             </label>
-            <label>严重度筛选
+            <label>{copy("Severity", "严重度筛选")}
               <select value={severityFilter} onChange={(e) => setSeverityFilter(e.target.value)}>
-                <option value="">全部严重度</option>
+                <option value="">{copy("All severities", "全部严重度")}</option>
                 <option value="critical">critical</option>
                 <option value="high">high</option>
                 <option value="medium">medium</option>
@@ -128,11 +137,20 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
             </label>
             <label style={{ display: "flex", alignItems: "center", gap: "8px" }}>
               <input type="checkbox" checked={includeClosed} onChange={(e) => setIncludeClosed(e.target.checked)} />
-              包含已由业务源核验关闭记录
+              {copy("Include records verified closed by source", "包含已由业务源核验关闭记录")}
             </label>
           </div>
           <Table
-            headers={["去重键", "来源域", "严重度", "标题与影响", "责任方/分派", "处置态", "对象跳转", ...(canTriage ? ["治理动作"] : [])]}
+            headers={[
+              copy("Dedup Key", "去重键"),
+              copy("Domain", "来源域"),
+              copy("Severity", "严重度"),
+              copy("Title & Summary", "标题与影响"),
+              copy("Owner / Assignee", "责任方/分派"),
+              copy("Triage State", "处置态"),
+              copy("Link", "对象跳转"),
+              ...(canTriage ? [copy("Governance Actions", "治理动作")] : []),
+            ]}
             rows={(exc.items ?? []).map((item: Row) => {
               const cells = [
                 <span key={item.dedup_key} className="code">{item.dedup_key}</span>,
@@ -144,7 +162,7 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
                 </div>,
                 `${item.responsibility_party}${item.escalation_level > 0 ? ` (L${item.escalation_level})` : ""}`,
                 <Tag key="st" tone={item.triage_status === "escalated" ? "red" : "blue"}>{item.triage_status}</Tag>,
-                <Link key="link" href={String(item.deep_link || "/admin")} className="link">前往处理</Link>,
+                <Link key="link" href={String(item.deep_link || "/admin")} className="link">{copy("Open", "前往处理")}</Link>,
               ];
               if (canTriage) {
                 const busy = busyKey === item.dedup_key;
@@ -154,34 +172,34 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
                       type="button"
                       className="button sm"
                       disabled={busy}
-                      onClick={() => runTriage(String(item.dedup_key), { action: "claim" }, "认领异常")}
+                      onClick={() => runTriage(String(item.dedup_key), { action: "claim" }, copy("Claim exception", "认领异常"))}
                     >
-                      认领
+                      {copy("Claim", "认领")}
                     </button>
                     <button
                       type="button"
                       className="button sm"
                       disabled={busy}
-                      onClick={() => runTriage(String(item.dedup_key), { action: "escalate" }, "升级异常")}
+                      onClick={() => runTriage(String(item.dedup_key), { action: "escalate" }, copy("Escalate exception", "升级异常"))}
                     >
-                      升级
+                      {copy("Escalate", "升级")}
                     </button>
                     <button
                       type="button"
                       className="button sm"
                       disabled={busy}
-                      onClick={() => runTriage(String(item.dedup_key), { action: "verify_source_closed" }, "核验源关闭")}
+                      onClick={() => runTriage(String(item.dedup_key), { action: "verify_source_closed" }, copy("Verify source closed", "核验源关闭"))}
                     >
-                      核验源关闭
+                      {copy("Verify Closed", "核验源关闭")}
                     </button>
                     {(item.triage_status === "verified_closed_by_source" || item.triage_status === "escalated") && (
                       <button
                         type="button"
                         className="button sm"
                         disabled={busy}
-                        onClick={() => runTriage(String(item.dedup_key), { action: "reopen" }, "重开异常")}
+                        onClick={() => runTriage(String(item.dedup_key), { action: "reopen" }, copy("Reopen exception", "重开异常"))}
                       >
-                        重开
+                        {copy("Reopen", "重开")}
                       </button>
                     )}
                   </div>,
@@ -189,15 +207,15 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
               }
               return cells;
             })}
-            empty="当前权限范围内暂无活跃运营异常。"
+            empty={copy("No active operational exceptions within your access scope.", "当前权限范围内暂无活跃运营异常。")}
           />
         </Panel>
       )}
 
       {canTriage && (
-        <Panel title="异常转派与补录处理备注">
+        <Panel title={copy("Exception Reassignment & Triage Note", "异常转派与补录处理备注")}>
           <Form
-            label="提交治理动作"
+            label={copy("Submit Triage Action", "提交治理动作")}
             run={async (f) => {
               const key = text(f, "dedup_key").trim();
               const action = text(f, "action") || "note";
@@ -208,23 +226,23 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
               if (resp) body.responsibility_party = resp;
               const note = text(f, "note").trim();
               if (note) body.note = note;
-              await runTriage(key, body, action === "reassign" ? "转派异常" : "追加备注");
+              await runTriage(key, body, action === "reassign" ? copy("Reassign exception", "转派异常") : copy("Append note", "追加备注"));
             }}
           >
             <div className="grid two">
-              <label>异常去重键<input name="dedup_key" placeholder="如 recv_exc:<uuid>" required /></label>
-              <label>治理动作
+              <label>{copy("Exception Dedup Key", "异常去重键")}<input name="dedup_key" placeholder={copy("e.g. recv_exc:<uuid>", "如 recv_exc:<uuid>")} required /></label>
+              <label>{copy("Action", "治理动作")}
                 <select name="action" defaultValue="note">
-                  <option value="note">note（追加处置备注）</option>
-                  <option value="reassign">reassign（转派至指定在职员工）</option>
+                  <option value="note">{copy("note (append triage note)", "note（追加处置备注）")}</option>
+                  <option value="reassign">{copy("reassign (assign to active staff)", "reassign（转派至指定在职员工）")}</option>
                 </select>
               </label>
             </div>
             <div className="grid two">
-              <label>目标员工 UUID（转派必填）<input name="assigned_to" /></label>
-              <label>责任方
+              <label>{copy("Target Staff UUID (required for reassign)", "目标员工 UUID（转派必填）")}<input name="assigned_to" /></label>
+              <label>{copy("Responsibility Party", "责任方")}
                 <select name="responsibility_party" defaultValue="">
-                  <option value="">保持不变</option>
+                  <option value="">{copy("Keep unchanged", "保持不变")}</option>
                   <option value="warehouse_ops">warehouse_ops</option>
                   <option value="qa_team">qa_team</option>
                   <option value="customer_support">customer_support</option>
@@ -235,21 +253,21 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
                 </select>
               </label>
             </div>
-            <label>备注内容<input name="note" placeholder="记录真实核验事实或转派原因" /></label>
+            <label>{copy("Note Content", "备注内容")}<input name="note" placeholder={copy("Record verified facts or reassignment rationale", "记录真实核验事实或转派原因")} /></label>
           </Form>
         </Panel>
       )}
 
       {storage && (
-        <Panel title="对象存储物理字节与逻辑引用去重核算（R10）">
+        <Panel title={copy("Object Storage Physical Bytes & Deduplicated Logical Links (R10)", "对象存储物理字节与逻辑引用去重核算（R10）")}>
           <div className="metric-strip">
             <div className="metric">
-              <span>原件物理字节（去重）</span>
+              <span>{copy("Originals Physical Bytes (Deduped)", "原件物理字节（去重）")}</span>
               <strong>{fmtBytes(storage.physical_bytes?.originals)}</strong>
-              <small>按唯一 object_key 核算，不随多报告重复计费</small>
+              <small>{copy("Billed by unique object_key, never duplicated across reports", "按唯一 object_key 核算，不随多报告重复计费")}</small>
             </div>
             <div className="metric">
-              <span>派生/PDF/导出物理字节</span>
+              <span>{copy("Variants / PDFs / Exports Bytes", "派生/PDF/导出物理字节")}</span>
               <strong>
                 {fmtBytes(
                   (storage.physical_bytes?.derivatives ?? 0) +
@@ -257,68 +275,76 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
                     (storage.physical_bytes?.exports ?? 0),
                 )}
               </strong>
-              <small>隔离 {fmtBytes(storage.physical_bytes?.quarantined)} · 暂存 {fmtBytes(storage.physical_bytes?.staging_incomplete)}</small>
+              <small>{copy(
+                `Quarantined ${fmtBytes(storage.physical_bytes?.quarantined)} · Staging ${fmtBytes(storage.physical_bytes?.staging_incomplete)}`,
+                `隔离 ${fmtBytes(storage.physical_bytes?.quarantined)} · 暂存 ${fmtBytes(storage.physical_bytes?.staging_incomplete)}`,
+              )}</small>
             </div>
             <div className="metric">
-              <span>逻辑引用量 / 共享去重节省</span>
+              <span>{copy("Logical Refs / Shared Dedup Savings", "逻辑引用量 / 共享去重节省")}</span>
               <strong>{fmtBytes(storage.logical_references?.logical_reference_bytes)}</strong>
-              <small>共享节省 {fmtBytes(storage.logical_references?.shared_dedup_savings_bytes)}</small>
+              <small>{copy("Dedup savings ", "共享节省 ")}{fmtBytes(storage.logical_references?.shared_dedup_savings_bytes)}</small>
             </div>
             <div className="metric">
-              <span>月度存储成本口径</span>
+              <span>{copy("Monthly Storage Cost Basis", "月度存储成本口径")}</span>
               <strong>
                 {storage.cost_estimate?.redacted
-                  ? "已脱敏"
+                  ? copy("Redacted", "已脱敏")
                   : storage.cost_estimate?.cost_basis === "unknown"
                     ? "unknown"
                     : `${storage.cost_estimate?.currency} ${(Number(storage.cost_estimate?.estimated_monthly_storage_cents ?? 0) / 100).toFixed(2)}`}
               </strong>
-              <small>口径：{storage.cost_estimate?.redacted ? "仅财务/超管可见" : storage.cost_estimate?.cost_basis}</small>
+              <small>{copy("Basis: ", "口径：")}{storage.cost_estimate?.redacted ? copy("Finance / Super Admin only", "仅财务/超管可见") : storage.cost_estimate?.cost_basis}</small>
             </div>
           </div>
         </Panel>
       )}
 
       {canProfit && (
-        <Panel title="财务期间（UTC）">
-          <Form label="应用期间" run={async (fields) => {
+        <Panel title={copy("Financial Period (UTC)", "财务期间（UTC）")}>
+          <Form label={copy("Apply Period", "应用期间")} run={async (fields) => {
             const params = new URLSearchParams();
             const from = text(fields, "from");
             const to = text(fields, "to");
-            if (from && to && from > to) throw new Error("结束日期不能早于开始日期。");
+            if (from && to && from > to) throw new Error(copy("End date cannot precede start date.", "结束日期不能早于开始日期。"));
             if (from) params.set("from", from);
             if (to) params.set("to", to);
             setFinanceQuery(params.size ? `?${params}` : "");
           }}>
-            <Field name="from" label="开始日期" type="date" required={false} />
-            <Field name="to" label="结束日期" type="date" required={false} />
+            <Field name="from" label={copy("Start Date", "开始日期")} type="date" required={false} />
+            <Field name="to" label={copy("End Date", "结束日期")} type="date" required={false} />
           </Form>
         </Panel>
       )}
 
       {canProfit && profit && (
         <>
-          <Panel title="真实经营利润分析（默认剔除测试单 · 多币种分离 · 估算/真实/未知明确）">
+          <Panel title={copy("True Operating Profit Analytics (Test Orders Excluded · Multi-Currency Separated · Estimated vs Actual vs Unknown Explicit)", "真实经营利润分析（默认剔除测试单 · 多币种分离 · 估算/真实/未知明确）")}>
             <div className="metric-strip">
               <div className="metric">
-                <span>净收入（分币种）</span>
+                <span>{copy("Net Revenue (by Currency)", "净收入（分币种）")}</span>
                 <strong>{fmtMoneyMap(profit.revenue?.net_by_currency)}</strong>
-                <small>已剔除测试单：{profit.test_orders_excluded_count ?? 0} 单 · 日期未知资金及减免记录：{profit.revenue?.undated_event_count ?? 0}</small>
+                <small>{copy(
+                  `Excluded test orders: ${profit.test_orders_excluded_count ?? 0} · Undated financial events: ${profit.revenue?.undated_event_count ?? 0}`,
+                  `已剔除测试单：${profit.test_orders_excluded_count ?? 0} 单 · 日期未知资金及减免记录：${profit.revenue?.undated_event_count ?? 0}`,
+                )}</small>
               </div>
               <div className="metric">
-                <span>期末应收（分币种）</span>
+                <span>{copy("Ending Receivables (by Currency)", "期末应收（分币种）")}</span>
                 <strong>{fmtMoneyMap(profit.receivables?.outstanding_by_currency)}</strong>
-                <small>缺历史依据：{profit.receivables?.unknown_obligation_count ?? 0} 笔</small>
+                <small>{copy(`Missing historical basis: ${profit.receivables?.unknown_obligation_count ?? 0}`, `缺历史依据：${profit.receivables?.unknown_obligation_count ?? 0} 笔`)}</small>
               </div>
               <div className="metric">
-                <span>实付运费 / 包材（CNY）</span>
+                <span>{copy("Actual Shipping / Packing (CNY)", "实付运费 / 包材（CNY）")}</span>
                 <strong>
                   ¥{((profit.direct_variable_costs?.outbound_shipping_cny?.actual_cny_cents ?? 0) / 100).toFixed(2)} / ¥
                   {((profit.direct_variable_costs?.packing_materials_cny?.actual_cny_cents ?? 0) / 100).toFixed(2)}
                 </strong>
                 <small>
-                  未知运费箱 {profit.direct_variable_costs?.outbound_shipping_cny?.unknown_cartons ?? 0} · 未知包材箱{" "}
-                  {profit.direct_variable_costs?.packing_materials_cny?.unknown_cartons ?? 0}
+                  {copy(
+                    `Unknown shipping cartons: ${profit.direct_variable_costs?.outbound_shipping_cny?.unknown_cartons ?? 0} · Unknown packing cartons: ${profit.direct_variable_costs?.packing_materials_cny?.unknown_cartons ?? 0}`,
+                    `未知运费箱 ${profit.direct_variable_costs?.outbound_shipping_cny?.unknown_cartons ?? 0} · 未知包材箱 ${profit.direct_variable_costs?.packing_materials_cny?.unknown_cartons ?? 0}`,
+                  )}
                 </small>
               </div>
               {aiExpenses && typeof aiExpenses.unknown_reservation_count === "number" && (
@@ -346,31 +372,31 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
                 </div>
               )}
               <div className="metric">
-                <span>利润核算完整度</span>
+                <span>{copy("Profit Accounting Completeness", "利润核算完整度")}</span>
                 <strong>
                   <Tag tone={profit.profitability?.has_unknown_costs || profit.profitability?.has_unassigned_cash ? "red" : "green"}>
                     {profit.profitability?.status}
                   </Tag>
                 </strong>
-                <small>汇率来源：{profit.fx?.fx_source ?? "unknown"}</small>
+                <small>{copy("FX Source: ", "汇率来源：")}{profit.fx?.fx_source ?? "unknown"}</small>
               </div>
               <div className="metric">
-                <span>贡献利润（USD）</span>
+                <span>{copy("Contribution Margin (USD)", "贡献利润（USD）")}</span>
                 <strong>
                   {profit.profitability?.contribution_margin_usd_cents === null
-                    ? "待补齐核算证据"
+                    ? copy("Accounting Evidence Pending", "待补齐核算证据")
                     : `$${(profit.profitability.contribution_margin_usd_cents / 100).toFixed(2)}`}
                 </strong>
                 <small>
-                  <a href={`/api/v1/staff/admin/finance/orders.csv${financeQuery}`} className="link">导出订单明细 CSV（需 MFA）</a>
+                  <a href={`/api/v1/staff/admin/finance/orders.csv${financeQuery}`} className="link">{copy("Export Orders CSV (MFA)", "导出订单明细 CSV（需 MFA）")}</a>
                 </small>
               </div>
             </div>
           </Panel>
 
-          <Panel title="RUX10 费率发布前试算（最小单/3件比较/10件/50件部分未检/附加模块防重收费）">
+          <Panel title={copy("RUX10 Pre-Release Rate Simulation (Min Order / 3-Sample Compare / 10-Unit / 50-Unit Partial / Add-on Dedup)", "RUX10 费率发布前试算（最小单/3件比较/10件/50件部分未检/附加模块防重收费）")}>
             <Form
-              label="运行 RUX10 草稿试算"
+              label={copy("Run RUX10 Draft Simulation", "运行 RUX10 草稿试算")}
               run={async (f) => {
                 setErr(undefined);
                 const addonCodes = text(f, "addon_module_codes")
@@ -390,21 +416,24 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
                   partial_batch_inspected_qty: Number(text(f, "partial_batch_inspected_qty") || 30),
                   addon_modules: addonCodes,
                 });
-                setNotice(`RUX10 试算完成（${res.run?.run_code}，结论：${res.run?.verdict}，正式审批归口：${res.commercial_approval_owner}，试算时间：${stamp(res.run?.created_at)}）。`);
+                setNotice(copy(
+                  `RUX10 simulation complete (${res.run?.run_code}, verdict: ${res.run?.verdict}, commercial approval owner: ${res.commercial_approval_owner}, at ${stamp(res.run?.created_at)}).`,
+                  `RUX10 试算完成（${res.run?.run_code}，结论：${res.run?.verdict}，正式审批归口：${res.commercial_approval_owner}，试算时间：${stamp(res.run?.created_at)}）。`,
+                ));
                 profitLoad.reload();
               }}
             >
               <div className="grid two">
-                <label>试算编号<input name="run_code" placeholder="如 RUX10_2026_Q4" required /></label>
-                <label>标准单件报价（美分）<input name="standard_unit_price_cents" type="number" defaultValue={1200} min={1} /></label>
+                <label>{copy("Simulation Code", "试算编号")}<input name="run_code" placeholder={copy("e.g. RUX10_2026_Q4", "如 RUX10_2026_Q4")} required /></label>
+                <label>{copy("Standard Unit Price (cents)", "标准单件报价（美分）")}<input name="standard_unit_price_cents" type="number" defaultValue={1200} min={1} /></label>
               </div>
               <div className="grid two">
-                <label>3 件比较报价（美分）<input name="compare_3_bundle_price_cents" type="number" defaultValue={5000} min={1} /></label>
-                <label>部分抽检批申报总件数<input name="partial_batch_declared_qty" type="number" defaultValue={50} min={10} max={500} /></label>
+                <label>{copy("3-Sample Compare Price (cents)", "3 件比较报价（美分）")}<input name="compare_3_bundle_price_cents" type="number" defaultValue={5000} min={1} /></label>
+                <label>{copy("Partial Batch Declared Qty", "部分抽检批申报总件数")}<input name="partial_batch_declared_qty" type="number" defaultValue={50} min={10} max={500} /></label>
               </div>
               <div className="grid two">
-                <label>部分抽检批实检件数<input name="partial_batch_inspected_qty" type="number" defaultValue={30} min={1} max={500} /></label>
-                <label>附加模块代码（逗号分隔，防重校验）<input name="addon_module_codes" placeholder="如 fabric_gsm,wash_test" /></label>
+                <label>{copy("Partial Batch Inspected Qty", "部分抽检批实检件数")}<input name="partial_batch_inspected_qty" type="number" defaultValue={30} min={1} max={500} /></label>
+                <label>{copy("Add-on Module Codes (comma-separated, dedup guard)", "附加模块代码（逗号分隔，防重校验）")}<input name="addon_module_codes" placeholder={copy("e.g. fabric_gsm,wash_test", "如 fabric_gsm,wash_test")} /></label>
               </div>
             </Form>
           </Panel>

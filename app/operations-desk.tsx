@@ -8,29 +8,51 @@ import { BizTag, StatusBanner } from "./admin-labels";
 import { AdminCaptureVerificationPanel } from "./admin-capture-verification";
 import { AdminCaptureChannelsPanel } from "./admin-capture-channels";
 
-const EMAIL_STATE_ZH:Record<string,{label:string;tone:"green"|"yellow"|"red"|"blue"|"gray"}>={
-  queued:{label:"排队待发送",tone:"gray"},
-  submitted:{label:"已交发信通道(待收箱回执)",tone:"blue"},
-  delivered:{label:"邮箱网关已确认送达",tone:"green"},
-  deferred:{label:"临时延迟待重投",tone:"yellow"},
-  bounced:{label:"硬退信 (已抑制)",tone:"red"},
-  complained:{label:"客户举报/投诉 (已抑制)",tone:"red"},
-  unknown:{label:"发信超时未知",tone:"yellow"},
+const EMAIL_STATE_ZH:Record<string,{label:string;labelEn:string;tone:"green"|"yellow"|"red"|"blue"|"gray"}>={
+  queued:{label:"排队待发送",labelEn:"Queued",tone:"gray"},
+  submitted:{label:"已交发信通道(待收箱回执)",labelEn:"Submitted (awaiting receipt)",tone:"blue"},
+  delivered:{label:"邮箱网关已确认送达",labelEn:"Delivered",tone:"green"},
+  deferred:{label:"临时延迟待重投",labelEn:"Deferred (retrying)",tone:"yellow"},
+  bounced:{label:"硬退信 (已抑制)",labelEn:"Bounced (suppressed)",tone:"red"},
+  complained:{label:"客户举报/投诉 (已抑制)",labelEn:"Complained (suppressed)",tone:"red"},
+  unknown:{label:"发信超时未知",labelEn:"Unknown (timed out)",tone:"yellow"},
 };
 
-const jobNames:Record<string,string>={
-  "report.render":"生成报告 PDF","refund.approved":"执行已审批退款","payment.checkout_expire":"关闭到期付款会话",
-  "payment.stripe_settlement":"同步 Stripe 余额流水",
-  "report.published":"报告发布通知","report.amended":"报告修订通知","ticket.reply":"客服回复通知",
-  "account.registered":"注册后续处理","package.received":"实收入仓通知","order.ready":"开检准备通知",
-  "order.cancelled":"取消检查通知","dispatch.quoted":"发运报价通知","quote.offered":"人工报价通知",
-  "shipment.handed_over":"交接后通知","shipment.return_received":"退回实收通知","payment.confirmed":"付款确认通知",
+const JOB_NAMES_BILINGUAL:Record<string,{label_zh:string;label_en:string}>={
+  "report.render":{label_zh:"生成报告 PDF",label_en:"Render Report PDF"},
+  "refund.approved":{label_zh:"执行已审批退款",label_en:"Execute Approved Refund"},
+  "payment.checkout_expire":{label_zh:"关闭到期付款会话",label_en:"Expire Checkout Session"},
+  "payment.stripe_settlement":{label_zh:"同步 Stripe 余额流水",label_en:"Sync Stripe Balance Transactions"},
+  "report.published":{label_zh:"报告发布通知",label_en:"Report Published Notification"},
+  "report.amended":{label_zh:"报告修订通知",label_en:"Report Amended Notification"},
+  "ticket.reply":{label_zh:"客服回复通知",label_en:"Ticket Reply Notification"},
+  "account.registered":{label_zh:"注册后续处理",label_en:"Account Registered Follow-up"},
+  "package.received":{label_zh:"实收入仓通知",label_en:"Parcel Intake Notification"},
+  "order.ready":{label_zh:"开检准备通知",label_en:"Order Ready for QC Notification"},
+  "order.cancelled":{label_zh:"取消检查通知",label_en:"Order Cancelled Notification"},
+  "dispatch.quoted":{label_zh:"发运报价通知",label_en:"Dispatch Quoted Notification"},
+  "quote.offered":{label_zh:"人工报价通知",label_en:"Manual Quote Offered Notification"},
+  "shipment.handed_over":{label_zh:"交接后通知",label_en:"Shipment Handover Notification"},
+  "shipment.return_received":{label_zh:"退回实收通知",label_en:"Return Received Notification"},
+  "payment.confirmed":{label_zh:"付款确认通知",label_en:"Payment Confirmed Notification"},
 };
-const jobSafetyNotes:Record<string,string>={
-  "report.render":"幂等安全：基于已锁定的报告版本快照重新渲染 PDF 并校验 SHA-256，不会修改检查数据。",
-  "refund.approved":"幂等安全：使用退款单固定幂等键调用渠道原路退款，已成功退款不会重复扣款。",
-  "payment.checkout_expire":"幂等安全：仅关闭未入账的过期结账会话，已确认付款不受影响。",
-  "payment.stripe_settlement":"按原环境只读查询 Stripe 流水，已导入的渠道流水不会重复入账。",
+const JOB_SAFETY_NOTES_BILINGUAL:Record<string,{label_zh:string;label_en:string}>={
+  "report.render":{
+    label_zh:"幂等安全：基于已锁定的报告版本快照重新渲染 PDF 并校验 SHA-256，不会修改检查数据。",
+    label_en:"Idempotent: re-renders PDF from locked report version snapshot and verifies SHA-256 without mutating inspection facts.",
+  },
+  "refund.approved":{
+    label_zh:"幂等安全：使用退款单固定幂等键调用渠道原路退款，已成功退款不会重复扣款。",
+    label_en:"Idempotent: issues provider refund with the refund record key; already settled refunds are never duplicated.",
+  },
+  "payment.checkout_expire":{
+    label_zh:"幂等安全：仅关闭未入账的过期结账会话，已确认付款不受影响。",
+    label_en:"Idempotent: closes only unsettled expired checkout sessions; confirmed payments are untouched.",
+  },
+  "payment.stripe_settlement":{
+    label_zh:"按原环境只读查询 Stripe 流水，已导入的渠道流水不会重复入账。",
+    label_en:"Read-only Stripe transaction sync scoped by environment; imported settlement rows are deduplicated.",
+  },
 };
 export function OperationsDesk() {
   const zh = useLocale().locale === "zh-CN";
@@ -49,7 +71,7 @@ export function OperationsDesk() {
       <div className="actions" style={{marginTop:8}}><Link className="button sm" href="/admin/reconciliation">{say("前往六维事实守恒对账中心 →", "Open reconciliation center →")}</Link></div></div>
     {error&&<ErrorBlock error={error}/>}
     {email.error&&<ErrorBlock error={email.error}/>}
-    {email.data?.channel_alert?.message&&<div className="notice" role="alert"><strong>邮件通道独立告警：</strong>{email.data.channel_alert.message}</div>}
+    {email.data?.channel_alert?.message&&<div className="notice" role="alert"><strong>{say("邮件通道独立告警：", "Email channel alert: ")}</strong>{email.data.channel_alert.message}</div>}
     {!data&&!error&&<p role="status">{say("正在读取失败队列…", "Loading failed jobs…")}</p>}
     {data&&!error&&<Panel title={say("失败待处理作业队列", "Failed jobs requiring review")} subtitle={say("重排前会核对原尝试次数，避免并发重复重排。", "The attempt count is checked before rescheduling to prevent duplicate actions.")} badge={<button type="button" className="button sm" onClick={reloadQueues}>{say("刷新作业状态", "Refresh job status")}</button>}>
       {!data.rows.length&&<Empty>{say("当前没有失败作业需要处理。", "No failed jobs to review.")}</Empty>}
@@ -59,23 +81,24 @@ export function OperationsDesk() {
         const categoryRetryBlocked = categoryTranslation && (job.outcome_state === "unknown_outcome" ||
           job.translation_status === "running" || job.translation_status === "unknown_outcome");
         const queueRetryBlocked = job.lease_active === true || categoryRetryBlocked;
+        const jobEntry = JOB_NAMES_BILINGUAL[job.type];
+        const noteEntry = JOB_SAFETY_NOTES_BILINGUAL[job.type];
         return <details className="card" key={job.id+"-"+job.attempts}>
-        <summary><span className="code">#{job.id}</span> · {categoryTranslation ? say("类目翻译", "Category translation") : (zh ? jobNames[job.type]??job.type : job.type)} · <Tag>
-          {categoryRetryBlocked ? (zh ? "类目翻译：待核对" : "Category translation: needs review")
-            : job.lease_active === true ? (zh ? "正在执行" : "In progress")
+        <summary><span className="code">#{job.id}</span> · {categoryTranslation ? say("类目翻译", "Category translation") : (jobEntry ? (zh ? jobEntry.label_zh : jobEntry.label_en) : job.type)} · <Tag>
+          {categoryRetryBlocked ? say("类目翻译：待核对", "Category translation: needs review")
+            : job.lease_active === true ? say("正在执行", "In progress")
             : job.attempts>=maxAtt ? say("自动重试已耗尽", "Automatic attempts exhausted") : say("等待自动重试", "Waiting for automatic retry")}
         </Tag></summary>
         <p className="small muted" style={{margin:"8px 0"}}>{categoryTranslation
-          ? (zh ? "类目翻译可能已发往供应商。正在处理或结果不明时，不可从通用队列重排。"
-            : "The translation may already have reached the provider. The standard queue cannot reschedule an active or unverified delivery.")
-          : (zh && jobSafetyNotes[job.type]) || say("先核对该作业的失败原因和处理状态，再决定是否重排。", "Review the reason for failure and the current outcome before rescheduling.")}</p>
-        <Table headers={zh ? ["已尝试", "最近错误码", "下一自动重试", "关联订单"] : ["Attempts", "Last error", "Next automatic retry", "Related order"]} rows={[[
+          ? say("类目翻译可能已发往供应商。正在处理或结果不明时，不可从通用队列重排。",
+            "The translation may already have reached the provider. The standard queue cannot reschedule an active or unverified delivery.")
+          : (noteEntry ? (zh ? noteEntry.label_zh : noteEntry.label_en) : say("先核对该作业的失败原因和处理状态，再决定是否重排。", "Review the reason for failure and the current outcome before rescheduling."))}</p>
+        <Table headers={[say("已尝试","Attempts"), say("最近错误码","Last error"), say("下一自动重试","Next automatic retry"), say("关联订单","Related order")]} rows={[[
           `${job.attempts} / ${maxAtt}`,job.last_error??"—",categoryRetryBlocked
-            ? (zh ? "不安排重发" : "No resend scheduled") : job.lease_active === true ? say("正在执行", "In progress") : job.attempts>=maxAtt ? say("等待人工恢复", "Awaiting manual recovery") : stamp(job.next_attempt_at),
+            ? say("不安排重发", "No resend scheduled") : job.lease_active === true ? say("正在执行", "In progress") : job.attempts>=maxAtt ? say("等待人工恢复", "Awaiting manual recovery") : stamp(job.next_attempt_at),
           job.order_number?<Link href={"/admin/orders/"+job.order_number}>{job.order_number}</Link>:"—",
         ]]}/>
-        {categoryRetryBlocked && <p className="small"><a href="#worker-pool-outcomes">{zh
-          ? "查看运行池与外部结果核对" : "Review worker queues and provider outcomes"}</a></p>}
+        {categoryRetryBlocked && <p className="small"><a href="#worker-pool-outcomes">{say("查看运行池与外部结果核对", "Review worker queues and provider outcomes")}</a></p>}
         {!queueRetryBlocked && <Form label={say("重新安排原作业", "Reschedule the original job")} run={async fields=>{
           if(!window.confirm(say("确认已核对失败原因，并重新安排这个原作业？", "Have you reviewed the failure and confirmed rescheduling the original job?")))return;
           try {
@@ -89,50 +112,53 @@ export function OperationsDesk() {
       </details>;
       })}
     </Panel>}
-    <Panel title="邮件投递状态与退信抑制监测">
-      <StatusBanner tone="info" title="发送语义严格区分（禁止将「通道受理」等同于「客户收妥」）">
-        <strong>submitted</strong> 仅表示平台已交第三方邮件提供商受理，<strong>不保证送达收件箱</strong>；仅当收到收件方网关送达回执后才会升格为 <strong>delivered</strong>。
+    <Panel title={say("邮件投递状态与退信抑制监测", "Email Delivery Status & Bounce Suppression")}>
+      <StatusBanner tone="info" title={say("发送语义严格区分（禁止将「通道受理」等同于「客户收妥」）", "Delivery Semantics (Accepted != Inbox Delivered)")}>
+        <strong>submitted</strong> {say("仅表示平台已交第三方邮件提供商受理，", "only means the message was accepted by the provider; ")}<strong>{say("不保证送达收件箱", "inbox delivery is not guaranteed")}</strong>{say("；仅当收到收件方网关送达回执后才会升格为 ", "; it upgrades to ")}<strong>delivered</strong>{say("。", " only after recipient-gateway confirmation.")}
       </StatusBanner>
       <div className="admin-toolbar" style={{marginTop:10}}>
-        <label>投递状态筛选<select value={emailState} onChange={e=>setEmailState(e.target.value)}>
-          <option value="">全部投递状态</option>
-          <option value="unknown">发信超时未知 (unknown)</option>
-          <option value="deferred">延后待重试 (deferred)</option>
-          <option value="bounced">硬退信 (bounced)</option>
-          <option value="complained">垃圾投诉 (complained)</option>
-          <option value="submitted">已交第三方待确认送达 (submitted)</option>
-          <option value="delivered">网关确认已送达 (delivered)</option>
-          <option value="queued">本地排队中 (queued)</option>
+        <label>{say("投递状态筛选", "Filter by Delivery State")}<select value={emailState} onChange={e=>setEmailState(e.target.value)}>
+          <option value="">{say("全部投递状态","All delivery states")}</option>
+          <option value="unknown">{say("发信超时未知 (unknown)","Timed out unknown (unknown)")}</option>
+          <option value="deferred">{say("延后待重试 (deferred)","Deferred (deferred)")}</option>
+          <option value="bounced">{say("硬退信 (bounced)","Hard bounce (bounced)")}</option>
+          <option value="complained">{say("垃圾投诉 (complained)","Spam complaint (complained)")}</option>
+          <option value="submitted">{say("已交第三方待确认送达 (submitted)","Submitted (submitted)")}</option>
+          <option value="delivered">{say("网关确认已送达 (delivered)","Delivered (delivered)")}</option>
+          <option value="queued">{say("本地排队中 (queued)","Queued (queued)")}</option>
         </select></label>
         <div className="actions">
-          <button type="button" className="button sm" onClick={email.reload}>刷新邮件状态</button>
+          <button type="button" className="button sm" onClick={email.reload}>{say("刷新邮件状态", "Refresh Emails")}</button>
         </div>
       </div>
-      {email.data&&!email.data.rows.length&&<Empty>当前筛选条件下没有邮件投递记录。</Empty>}
-      {email.data?.rows.map((row:Row)=><details className="card" key={row.id}>
-        <summary><span className="code">{row.masked_email}</span> · {jobNames[row.template]??row.template} · 尝试 #{row.attempt} · <BizTag dict={EMAIL_STATE_ZH} value={row.state}/>{row.suppressed&&<> · <Tag tone="red">地址已抑制 ({row.delivery_state})</Tag></>}</summary>
-        <Table headers={["关联订单","第三方 MessageID","邮箱地址健康度","错误码","状态语义","更新时间"]} rows={[[
-          row.order_public_no?<Link className="code nowrap" href={"/admin/orders/"+row.order_public_no}>{row.order_public_no}</Link>:"—",
-          <span key="m" className="code">{row.provider_message_id??"—"}</span>,
-          row.delivery_state,
-          row.error_code??"—",
-          row.state==="submitted"?"已交发信渠道，尚未确认客户端收箱":row.state==="delivered"?"收件方网关确认已妥投":row.state,
-          stamp(row.updated_at),
-        ]]}/>
-        {row.can_retry&&<Form label="新建下一投递尝试 (attempt + 1)" run={async fields=>{
-          try {
-            await request("/staff/admin/email-deliveries/"+row.id+"/retry","POST",{attempt:row.attempt,reason:text(fields,"reason")});
-            setRetriedEmail(row.id);email.reload();
-          } catch(e) {
-            if(e instanceof RequestError&&e.code==="STAFF_REAUTH_REQUIRED")setReauth(true);
-            throw e;
-          }
-        }}><label>核查结论与重发原因<textarea name="reason" required minLength={4} maxLength={1000}/></label></Form>}
-      </details>)}
+      {email.data&&!email.data.rows.length&&<Empty>{say("当前筛选条件下没有邮件投递记录。", "No email delivery records match the filter.")}</Empty>}
+      {email.data?.rows.map((row:Row)=>{
+        const tplEntry = JOB_NAMES_BILINGUAL[row.template];
+        return <details className="card" key={row.id}>
+          <summary><span className="code">{row.masked_email}</span> · {tplEntry ? (zh ? tplEntry.label_zh : tplEntry.label_en) : row.template} · {say("尝试","Attempt")} #{row.attempt} · <BizTag dict={EMAIL_STATE_ZH} value={row.state}/>{row.suppressed&&<> · <Tag tone="red">{say(`地址已抑制 (${row.delivery_state})`, `Suppressed (${row.delivery_state})`)}</Tag></>}</summary>
+          <Table headers={[say("关联订单","Order"),say("第三方 MessageID","Provider Message ID"),say("邮箱地址健康度","Address Health"),say("错误码","Error Code"),say("状态语义","Status Meaning"),say("更新时间","Updated")]} rows={[[
+            row.order_public_no?<Link className="code nowrap" href={"/admin/orders/"+row.order_public_no}>{row.order_public_no}</Link>:"—",
+            <span key="m" className="code">{row.provider_message_id??"—"}</span>,
+            row.delivery_state,
+            row.error_code??"—",
+            row.state==="submitted"?say("已交发信渠道，尚未确认客户端收箱","Handed to provider; inbox receipt unconfirmed"):row.state==="delivered"?say("收件方网关确认已妥投","Confirmed delivered by recipient gateway"):row.state,
+            stamp(row.updated_at),
+          ]]}/>
+          {row.can_retry&&<Form label={say("新建下一投递尝试 (attempt + 1)", "Create Next Delivery Attempt (+1)")} run={async fields=>{
+            try {
+              await request("/staff/admin/email-deliveries/"+row.id+"/retry","POST",{attempt:row.attempt,reason:text(fields,"reason")});
+              setRetriedEmail(row.id);email.reload();
+            } catch(e) {
+              if(e instanceof RequestError&&e.code==="STAFF_REAUTH_REQUIRED")setReauth(true);
+              throw e;
+            }
+          }}><label>{say("核查结论与重发原因","Verification & Resend Reason")}<textarea name="reason" required minLength={4} maxLength={1000}/></label></Form>}
+        </details>;
+      })}
     </Panel>
     {scheduled&&<p className="notice" role="status">{say(`作业 #${scheduled} 已重新排队，处理结果请刷新核对。`, `Job #${scheduled} has been queued. Refresh to check the outcome.`)}</p>}
-    {retriedEmail&&<p className="notice" role="status">邮件记录 {retriedEmail} 已创建新投递尝试并加入队列。</p>}
-    {reauth&&<p className="notice"><Link href="/staff/login?next=%2Fadmin%2Foperations">重新验证员工身份后继续</Link></p>}
+    {retriedEmail&&<p className="notice" role="status">{say(`邮件记录 ${retriedEmail} 已创建新投递尝试并加入队列。`, `Email delivery ${retriedEmail} queued for a new attempt.`)}</p>}
+    {reauth&&<p className="notice"><Link href="/staff/login?next=%2Fadmin%2Foperations">{say("重新验证员工身份后继续", "Re-authenticate staff session to continue")}</Link></p>}
     <div id="worker-pool-outcomes"><WorkerPoolRuntimePanel overview={workerOverview} reloadQueues={reloadQueues}/></div>
     <SystemHealthAndRecoveryPanel/>
     <LaunchReadinessAndRehearsalPanel/>
@@ -140,6 +166,8 @@ export function OperationsDesk() {
 }
 
 function SystemHealthAndRecoveryPanel() {
+  const zh = useLocale().locale === "zh-CN";
+  const say = (cn: string, en: string) => zh ? cn : en;
   const health=useLoad("/staff/admin/system-health");
   const h=health.data;
   const counts=h?.counts??{};
@@ -148,28 +176,28 @@ function SystemHealthAndRecoveryPanel() {
   const statusTone=(status:string|undefined)=>
     status==="operational"?"green":status==="degraded"?"yellow":status==="unavailable"?"red":"gray";
   const statusLabel=(status:string|undefined)=>
-    status==="operational"?"正常 (Operational)":status==="degraded"?"降级/待迁 (Degraded)":status==="unavailable"?"不可用 (Unavailable)":"未知/未实测 (Unknown)";
+    status==="operational"?say("正常 (Operational)","Operational"):status==="degraded"?say("降级/待迁 (Degraded)","Degraded"):status==="unavailable"?say("不可用 (Unavailable)","Unavailable"):say("未知/未实测 (Unknown)","Unknown / Unverified");
   const checkRows=[
-    ["数据库连通与延迟", checks.database?.status, `${checks.database?.database_name??"—"} · 延迟 ${checks.database?.latency_ms??0} ms`],
-    ["数据库迁移版本", checks.migrations?.status, `已应用 ${checks.migrations?.applied_count??0} 个 · 最新 ${checks.migrations?.latest_migration??"—"}`],
-    ["不可变审计/冻结触发器", checks.immutable_triggers?.status, `${checks.immutable_triggers?.count??(h?.immutable_triggers??[]).length} / ${checks.immutable_triggers?.expected??5} 个`],
-    ["Outbox 异步作业队列", checks.outbox_queue?.status, `待跑 ${checks.outbox_queue?.pending_count??counts.pending_jobs_count??0} · 重试中 ${checks.outbox_queue?.retrying_count??counts.failed_jobs_count??0} · 已耗尽 ${checks.outbox_queue?.exhausted_count??counts.exhausted_jobs_count??0}`],
-    ["私有媒体存储后端", checks.media_storage?.status, `${checks.media_storage?.backend??"postgres_private_files_legacy"} · ${checks.media_storage?.object_count??counts.private_files_count??0} 文件 (${checks.media_storage?.total_bytes??counts.private_files_bytes??0} B)`],
-    ["真实备份与隔离恢复", checks.backup_restore?.status, checks.backup_restore?.last_verified_at?`最近实测 ${stamp(checks.backup_restore.last_verified_at)} · ${checks.backup_restore.last_backup_reference??"—"}`:"尚未执行带 manifest SHA-256 实证的隔离恢复（手工登记不计为通过）"],
+    [say("数据库连通与延迟","Database Connectivity & Latency"), checks.database?.status, `${checks.database?.database_name??"—"} · ${say("延迟","Latency")} ${checks.database?.latency_ms??0} ms`],
+    [say("数据库迁移版本","Database Migrations"), checks.migrations?.status, say(`已应用 ${checks.migrations?.applied_count??0} 个 · 最新 ${checks.migrations?.latest_migration??"—"}`, `Applied ${checks.migrations?.applied_count??0} · Latest ${checks.migrations?.latest_migration??"—"}`)],
+    [say("不可变审计/冻结触发器","Immutable Audit/Hold Triggers"), checks.immutable_triggers?.status, say(`${checks.immutable_triggers?.count??(h?.immutable_triggers??[]).length} / ${checks.immutable_triggers?.expected??5} 个`, `${checks.immutable_triggers?.count??(h?.immutable_triggers??[]).length} / ${checks.immutable_triggers?.expected??5} triggers`)],
+    [say("Outbox 异步作业队列","Outbox Async Job Queue"), checks.outbox_queue?.status, say(`待跑 ${checks.outbox_queue?.pending_count??counts.pending_jobs_count??0} · 重试中 ${checks.outbox_queue?.retrying_count??counts.failed_jobs_count??0} · 已耗尽 ${checks.outbox_queue?.exhausted_count??counts.exhausted_jobs_count??0}`, `Pending ${checks.outbox_queue?.pending_count??counts.pending_jobs_count??0} · Retrying ${checks.outbox_queue?.retrying_count??counts.failed_jobs_count??0} · Exhausted ${checks.outbox_queue?.exhausted_count??counts.exhausted_jobs_count??0}`)],
+    [say("私有媒体存储后端","Private Media Storage Backend"), checks.media_storage?.status, `${checks.media_storage?.backend??"postgres_private_files_legacy"} · ${checks.media_storage?.object_count??counts.private_files_count??0} ${say("文件","file(s)")} (${checks.media_storage?.total_bytes??counts.private_files_bytes??0} B)`],
+    [say("真实备份与隔离恢复","Backup & Isolated Restore Proof"), checks.backup_restore?.status, checks.backup_restore?.last_verified_at?`${say("最近实测","Last verified")} ${stamp(checks.backup_restore.last_verified_at)} · ${checks.backup_restore.last_backup_reference??"—"}`:say("尚未执行带 manifest SHA-256 实证的隔离恢复（手工登记不计为通过）","No isolated restore with manifest SHA-256 verified yet (manual logs do not pass)")],
   ];
-  return <Panel title="分层系统健康、备份校验与真实隔离恢复">
-    <p className="muted">按库连通/迁移/不可变触发器/Outbox/媒体存储/真实隔离恢复六层分别评估状态（禁止仅凭触发器数宣布健康）。生产环境人工登记演练不修改活跃会话/用户并记为未验证。</p>
+  return <Panel title={say("分层系统健康、备份校验与真实隔离恢复", "Layered System Health, Backup Check & Isolated Restore")}>
+    <p className="muted">{say("按库连通/迁移/不可变触发器/Outbox/媒体存储/真实隔离恢复六层分别评估状态（禁止仅凭触发器数宣布健康）。生产环境人工登记演练不修改活跃会话/用户并记为未验证。", "Evaluates DB, migrations, immutable triggers, outbox, storage, and isolated restore independently (never marks healthy from trigger counts alone). Manual production logs do not revoke active sessions.")}</p>
     {health.error&&<ErrorBlock error={health.error}/>}
     {h&&<>
-      <div className="metric-strip" aria-label="系统健康与备份">
-        <div className="metric"><span>综合状态 / 就绪度</span><strong><Tag tone={statusTone(h.overall_status)}>{statusLabel(h.overall_status)}</Tag></strong><small>存活 {h.liveness??"operational"} · 就绪 {h.readiness??(h.healthy?"operational":"unavailable")}</small></div>
-        <div className="metric"><span>订单 / 已发布报告</span><strong>{counts.orders_count??0} / {counts.reports_count??0}</strong><small>收款记录 {counts.payments_count??0}</small></div>
-        <div className="metric"><span>待执行 / 失败 / 耗尽</span><strong>{counts.pending_jobs_count??0} / {counts.failed_jobs_count??0} / {counts.exhausted_jobs_count??0}</strong><small>审计事件 {counts.audit_count??0}</small></div>
-        <div className="metric"><span>恢复记录 / 隔离实证</span><strong>{runs.length}</strong><small>实证状态：<Tag tone={statusTone(checks.backup_restore?.status)}>{statusLabel(checks.backup_restore?.status)}</Tag></small></div>
+      <div className="metric-strip" aria-label={say("系统健康与备份","System Health & Backups")}>
+        <div className="metric"><span>{say("综合状态 / 就绪度","Overall / Readiness")}</span><strong><Tag tone={statusTone(h.overall_status)}>{statusLabel(h.overall_status)}</Tag></strong><small>{say("存活","Liveness")} {h.liveness??"operational"} · {say("就绪","Readiness")} {h.readiness??(h.healthy?"operational":"unavailable")}</small></div>
+        <div className="metric"><span>{say("订单 / 已发布报告","Orders / Published Reports")}</span><strong>{counts.orders_count??0} / {counts.reports_count??0}</strong><small>{say("收款记录","Payments")} {counts.payments_count??0}</small></div>
+        <div className="metric"><span>{say("待执行 / 失败 / 耗尽","Pending / Failed / Exhausted")}</span><strong>{counts.pending_jobs_count??0} / {counts.failed_jobs_count??0} / {counts.exhausted_jobs_count??0}</strong><small>{say("审计事件","Audit events")} {counts.audit_count??0}</small></div>
+        <div className="metric"><span>{say("恢复记录 / 隔离实证","Recovery Runs / Restore Proof")}</span><strong>{runs.length}</strong><small>{say("实证状态：","Proof state: ")}<Tag tone={statusTone(checks.backup_restore?.status)}>{statusLabel(checks.backup_restore?.status)}</Tag></small></div>
       </div>
       <div style={{marginBottom:16}}>
         <Table
-          headers={["健康检查维度","实时状态","核验依据与阈值"]}
+          headers={[say("健康检查维度","Health Layer"),say("实时状态","Live Status"),say("核验依据与阈值","Verification Evidence & Threshold")]}
           rows={checkRows.map(([name,st,detail])=>[
             <strong key={String(name)}>{name}</strong>,
             <Tag key={String(name)+"-st"} tone={statusTone(typeof st==="string"?st:undefined)}>{statusLabel(typeof st==="string"?st:undefined)}</Tag>,
@@ -179,7 +207,7 @@ function SystemHealthAndRecoveryPanel() {
       </div>
       <div className="ops-columns">
         <div>
-          <Form label="登记隔离备份恢复证据（需独立环境与清单哈希）" run={async f=>{
+          <Form label={say("登记隔离备份恢复证据（需独立环境与清单哈希）", "Record Isolated Restore Proof (requires separate DB & manifest hashes)")} run={async f=>{
             const sess=text(f,"revoked_session_ids").split(",").map(s=>s.trim()).filter(Boolean);
             const manifestSha=text(f,"manifest_sha256").trim();
             const dumpSha=text(f,"dump_sha256").trim();
@@ -198,24 +226,24 @@ function SystemHealthAndRecoveryPanel() {
             health.reload();
           }}>
             <div className="grid two">
-              <label>演练环境<input name="environment" defaultValue="staging-drill" required/></label>
-              <label>备份快照编号<input name="backup_reference" placeholder="pg-dump-20261127" required/></label>
+              <label>{say("演练环境","Drill Environment")}<input name="environment" defaultValue="staging-drill" required/></label>
+              <label>{say("备份快照编号","Backup Reference")}<input name="backup_reference" placeholder="pg-dump-20261127" required/></label>
             </div>
             <div className="grid two">
-              <label>实测 RPO（秒）<input name="rpo_seconds" type="number" defaultValue="0" min={0} required/></label>
-              <label>实测 RTO（秒）<input name="rto_seconds" type="number" defaultValue="45" min={0} required/></label>
+              <label>{say("实测 RPO（秒）","Measured RPO (s)")}<input name="rpo_seconds" type="number" defaultValue="0" min={0} required/></label>
+              <label>{say("实测 RTO（秒）","Measured RTO (s)")}<input name="rto_seconds" type="number" defaultValue="45" min={0} required/></label>
             </div>
             <div className="grid two">
-              <label>恢复清单 SHA-256（可选，实证必填）<input name="manifest_sha256" placeholder="64位十六进制哈希"/></label>
-              <label>Dump 文件 SHA-256（可选，实证必填）<input name="dump_sha256" placeholder="64位十六进制哈希"/></label>
+              <label>{say("恢复清单 SHA-256（可选，实证必填）","Manifest SHA-256 (required for verified proof)")}<input name="manifest_sha256" placeholder={say("64位十六进制哈希","64-char hex hash")}/></label>
+              <label>{say("Dump 文件 SHA-256（可选，实证必填）","Dump SHA-256 (required for verified proof)")}<input name="dump_sha256" placeholder={say("64位十六进制哈希","64-char hex hash")}/></label>
             </div>
-            <label>隔离目标库指纹（可选，不可与当前主库同名）<input name="environment_fingerprint" placeholder="qcw_restore_isolated"/></label>
-            <label>需重放撤销的会话 ID（逗号分隔，仅隔离演练有效）<input name="revoked_session_ids"/></label>
-            <label>恢复核验说明<textarea name="notes" rows={2}/></label>
+            <label>{say("隔离目标库指纹（可选，不可与当前主库同名）","Isolated Target Fingerprint (must differ from primary)")}<input name="environment_fingerprint" placeholder="qcw_restore_isolated"/></label>
+            <label>{say("需重放撤销的会话 ID（逗号分隔，仅隔离演练有效）","Session IDs to Replay-Revoke (comma-separated, isolated only)")}<input name="revoked_session_ids"/></label>
+            <label>{say("恢复核验说明","Verification Notes")}<textarea name="notes" rows={2}/></label>
           </Form>
         </div>
         <div>
-          <Table headers={["演练编号","证据层级 / 环境 / 快照","状态","RPO / RTO","重放与对账摘要","时间"]} rows={runs.map((r:Row)=>{
+          <Table headers={[say("演练编号","Run ID"),say("证据层级 / 环境 / 快照","Mode / Env / Backup"),say("状态","State"),say("RPO / RTO","RPO / RTO"),say("重放与对账摘要","Replay & Recon Summary"),say("时间","Time")]} rows={runs.map((r:Row)=>{
             const m=r.reconciliation??r.replay_manifest??{};
             const rec=m.payment_handover_reconciliation??{};
             const mode=m.evidence_mode??(m.verified?"isolated_test_drill":"manual_registration_unverified");
@@ -224,65 +252,70 @@ function SystemHealthAndRecoveryPanel() {
               <span key="env"><span className="code">{mode}</span> · {m.environment??"staging-drill"} · <span className="code">{m.backup_reference??"—"}</span></span>,
               <Tag key="st" tone={m.production_verified?"green":m.verified?"blue":"yellow"}>{m.production_verified?"real_verified":m.verified?"test_drill":"unverified"}</Tag>,
               <span key="rt">{m.rpo_seconds??0}s / {m.rto_seconds??0}s</span>,
-              <span key="rep">重放会话 {m.replayed?.sessions_revoked??0} · 已付收费 {rec.paid_charges_verified??0} · 交接批次 {rec.shipments_handed_over_verified??0}</span>,
+              <span key="rep">{say(`重放会话 ${m.replayed?.sessions_revoked??0} · 已付收费 ${rec.paid_charges_verified??0} · 交接批次 ${rec.shipments_handed_over_verified??0}`, `Sessions revoked ${m.replayed?.sessions_revoked??0} · Paid charges ${rec.paid_charges_verified??0} · Handover batches ${rec.shipments_handed_over_verified??0}`)}</span>,
               stamp(r.finished_at??r.started_at),
             ];
-          })} empty="暂无恢复演练记录。"/>
+          })} empty={say("暂无恢复演练记录。", "No recovery runs recorded.")}/>
         </div>
       </div>
     </>}
   </Panel>;
 }
 
-const scenarioLabels:Record<string,string>={
-  set_1_standard:"第 1 组：入仓建档 → 标准质检 → 报告发布 → 处置与交接",
-  set_2_weak_network:"第 2 组：移动端/手持端弱网与上传重试、扫码回读与库位移动",
-  set_3_return_retain:"第 3 组：退回商家、留样与合包/拆包发运",
-  set_4_recovery_alerts:"第 4 组：退件实收、作业失败告警与恢复",
-  three_carrier_30_items:"第 5 组：三承运商、30 件包裹与回执留痕实仓演练",
+const SCENARIO_LABELS_BILINGUAL:Record<string,{label_zh:string;label_en:string}>={
+  set_1_standard:{label_zh:"第 1 组：入仓建档 → 标准质检 → 报告发布 → 处置与交接",label_en:"Set 1: Intake → Standard QC → Publish Report → Disposition & Handover"},
+  set_2_weak_network:{label_zh:"第 2 组：移动端/手持端弱网与上传重试、扫码回读与库位移动",label_en:"Set 2: Mobile weak-network upload retry, scan readback & bin moves"},
+  set_3_return_retain:{label_zh:"第 3 组：退回商家、留样与合包/拆包发运",label_en:"Set 3: Return to seller, retention & consolidate/split dispatch"},
+  set_4_recovery_alerts:{label_zh:"第 4 组：退件实收、作业失败告警与恢复",label_en:"Set 4: Return receipt, job failure alerts & recovery"},
+  three_carrier_30_items:{label_zh:"第 5 组：三承运商、30 件包裹与回执留痕实仓演练",label_en:"Set 5: 3 carriers, 30 parcels & signed handover rehearsal"},
 };
 
-const gateLabels:Record<string,string>={
-  warehouse_address:"唯一启用默认公共收件仓址",
-  legal_terms:"4 类协议与须知均存在已发布生效版本",
-  shipping_rates:"当前生效运费版本已正式发布",
-  catalog_purity:"至少有一项正式可售服务，目录仅开放已准入品类",
-  legal_entity_configured:"香港法律主体与客服邮箱已配置",
-  recovery_drill_verified:"备份恢复与对账演练已验证",
-  rehearsal_sets_completed:"实仓演练须独立复核，手工登记不作签收",
-  no_exhausted_jobs:"无耗尽重试的积压后台作业",
-  oidc_configured:"Google / Microsoft OIDC 正式回调已就绪",
-  email_live:"正式发信通道已启用",
-  stripe_live:"Stripe Live 密钥、Webhook 与收款开关已就绪",
-  kuaidi100_live:"快递100 正式查询与 HTTPS 回调已就绪",
+const GATE_LABELS_BILINGUAL:Record<string,{label_zh:string;label_en:string}>={
+  warehouse_address:{label_zh:"唯一启用默认公共收件仓址",label_en:"Single active default warehouse address"},
+  legal_terms:{label_zh:"4 类协议与须知均存在已发布生效版本",label_en:"Published active versions across all 4 legal terms"},
+  shipping_rates:{label_zh:"当前生效运费版本已正式发布",label_en:"Active shipping rate version published"},
+  catalog_purity:{label_zh:"至少有一项正式可售服务，目录仅开放已准入品类",label_en:"At least one production service; catalog exposes only approved categories"},
+  legal_entity_configured:{label_zh:"香港法律主体与客服邮箱已配置",label_en:"HK legal entity & support email configured"},
+  recovery_drill_verified:{label_zh:"备份恢复与对账演练已验证",label_en:"Backup recovery & reconciliation drill verified"},
+  rehearsal_sets_completed:{label_zh:"实仓演练须独立复核，手工登记不作签收",label_en:"Real-warehouse rehearsals require independent review (no self-report)"},
+  no_exhausted_jobs:{label_zh:"无耗尽重试的积压后台作业",label_en:"Zero exhausted background jobs"},
+  oidc_configured:{label_zh:"Google / Microsoft OIDC 正式回调已就绪",label_en:"Google / Microsoft OIDC callbacks ready"},
+  email_live:{label_zh:"正式发信通道已启用",label_en:"Live email delivery enabled"},
+  stripe_live:{label_zh:"Stripe Live 密钥、Webhook 与收款开关已就绪",label_en:"Stripe Live keys, webhook & switch ready"},
+  kuaidi100_live:{label_zh:"快递100 正式查询与 HTTPS 回调已就绪",label_en:"Kuaidi100 live API & HTTPS callback ready"},
 };
 
 function LaunchReadinessAndRehearsalPanel() {
+  const zh = useLocale().locale === "zh-CN";
+  const say = (cn: string, en: string) => zh ? cn : en;
   const readiness=useLoad("/staff/admin/launch-readiness");
   const d=readiness.data;
-  return <><Panel title="实仓演练归档与生产上线门禁">
-    <p className="muted">登记实仓与预发布演练草稿（不计入独立验收）、香港运营主体配置、在途订单/批次/库存预检，以及生产上线门禁逐项签署（缺任一项即锁定为预发布 staging_only）。</p>
+  return <><Panel title={say("实仓演练归档与生产上线门禁", "Real-Warehouse Rehearsals & Production Go-Live Gates")}>
+    <p className="muted">{say("登记实仓与预发布演练草稿（不计入独立验收）、香港运营主体配置、在途订单/批次/库存预检，以及生产上线门禁逐项签署（缺任一项即锁定为预发布 staging_only）。", "Register rehearsal drafts (not counted as independent signoff), configure HK legal entity, inspect in-flight load, and review go-live gates (stays staging_only if any gate misses).")}</p>
     {readiness.error&&<ErrorBlock error={readiness.error}/>}
     {d&&<>
-      <div className="metric-strip" aria-label="上线门禁摘要">
-        <div className="metric"><span>当前生效运行模式</span><strong>{d.effective_mode==="production"?"正式生产 (production)":"预发布保护 (staging_only)"}</strong><small>{d.all_gates_satisfied?"上线门禁全部满足":"缺 "+d.missing_gates.length+" 项维持预发布"}</small></div>
-        <div className="metric"><span>演练登记</span><strong>{d.rehearsal_coverage.registration_count} 条</strong><small>待独立核验，不代表现场通过</small></div>
-        <div className="metric"><span>在途订单 / 批次</span><strong>{d.in_flight_summary.in_flight_orders} / {d.in_flight_summary.in_flight_batches}</strong><small>在库实物 {d.in_flight_summary.stored_items} 件</small></div>
-        <div className="metric"><span>香港运营主体</span><strong>{d.legal_entity?.entity_name??"待配置"}</strong><small>BR: {d.legal_entity?.br_number??"—"}</small></div>
+      <div className="metric-strip" aria-label={say("上线门禁摘要","Go-Live Gates Summary")}>
+        <div className="metric"><span>{say("当前生效运行模式","Effective Mode")}</span><strong>{d.effective_mode==="production"?say("正式生产 (production)","Production"):say("预发布保护 (staging_only)","Staging Protected (staging_only)")}</strong><small>{d.all_gates_satisfied?say("上线门禁全部满足","All launch gates satisfied"):say(`缺 ${d.missing_gates.length} 项维持预发布`, `${d.missing_gates.length} missing; held in staging_only`)}</small></div>
+        <div className="metric"><span>{say("演练登记","Rehearsal Logs")}</span><strong>{say(`${d.rehearsal_coverage.registration_count} 条`, `${d.rehearsal_coverage.registration_count} run(s)`)}</strong><small>{say("待独立核验，不代表现场通过","Pending review; not live acceptance")}</small></div>
+        <div className="metric"><span>{say("在途订单 / 批次","In-Flight Orders / Batches")}</span><strong>{d.in_flight_summary.in_flight_orders} / {d.in_flight_summary.in_flight_batches}</strong><small>{say(`在库实物 ${d.in_flight_summary.stored_items} 件`, `${d.in_flight_summary.stored_items} stored item(s)`)}</small></div>
+        <div className="metric"><span>{say("香港运营主体","HK Legal Entity")}</span><strong>{d.legal_entity?.entity_name??say("待配置","Unconfigured")}</strong><small>BR: {d.legal_entity?.br_number??"—"}</small></div>
       </div>
 
       <Table
-        headers={["上线门禁项","门禁代码","当前状态"]}
-        rows={Object.entries(d.gates as Record<string,boolean>).map(([k,ok])=>[
-          gateLabels[k]??k,
-          <span className="code">{k}</span>,
-          <Tag>{ok?"已就绪 (PASS)":"待补齐 (HOLD)"}</Tag>,
-        ])}
+        headers={[say("上线门禁项","Launch Gate"),say("门禁代码","Gate Code"),say("当前状态","Status")]}
+        rows={Object.entries(d.gates as Record<string,boolean>).map(([k,ok])=>{
+          const g = GATE_LABELS_BILINGUAL[k];
+          return [
+            g ? (zh ? g.label_zh : g.label_en) : k,
+            <span className="code">{k}</span>,
+            <Tag>{ok?say("已就绪 (PASS)","Ready (PASS)"):say("待补齐 (HOLD)","Pending (HOLD)")}</Tag>,
+          ];
+        })}
       />
 
       <div className="ops-columns">
         <div>
-          <Form label="登记演练草稿" run={async f=>{
+          <Form label={say("登记演练草稿","Register Rehearsal Draft")} run={async f=>{
             const carriers=text(f,"carrier_codes").split(",").map(s=>s.trim()).filter(Boolean);
             await request("/staff/admin/rehearsal-runs","POST",{
               scenario:text(f,"scenario"),
@@ -295,22 +328,22 @@ function LaunchReadinessAndRehearsalPanel() {
             });
             readiness.reload();
           }}>
-            <label>演练场景<select name="scenario" defaultValue="set_1_standard">
-              {Object.entries(scenarioLabels).map(([k,v])=><option key={k} value={k}>{v}</option>)}
+            <label>{say("演练场景","Rehearsal Scenario")}<select name="scenario" defaultValue="set_1_standard">
+              {Object.entries(SCENARIO_LABELS_BILINGUAL).map(([k,v])=><option key={k} value={k}>{zh?v.label_zh:v.label_en}</option>)}
             </select></label>
             <div className="grid two">
-              <label>环境隔离标识<select name="environment" defaultValue="staging">
-                <option value="staging">预发布隔离演练 (staging)</option>
-                <option value="real_warehouse">实仓现场演练 (real_warehouse)</option>
+              <label>{say("环境隔离标识","Environment Scope")}<select name="environment" defaultValue="staging">
+                <option value="staging">{say("预发布隔离演练 (staging)","Staging drill (staging)")}</option>
+                <option value="real_warehouse">{say("实仓现场演练 (real_warehouse)","Real warehouse drill (real_warehouse)")}</option>
               </select></label>
-              <label>报备照片/PDF 数量<input name="media_count" type="number" defaultValue="0" min={0} required/></label>
+              <label>{say("报备照片/PDF 数量","Reported Photo/PDF Count")}<input name="media_count" type="number" defaultValue="0" min={0} required/></label>
             </div>
-            <label>涉及承运商编码（逗号分隔）<input name="carrier_codes" placeholder="sf,yto,zto"/></label>
-            <p className="muted">登记后仍需独立复核人核对候选版本、班次、设备、实际操作人及原件。通过状态不能手工填写。</p>
-            <label>单号、包裹号、运单号与回执归档说明<textarea name="notes" rows={2} required minLength={4}/></label>
+            <label>{say("涉及承运商编码（逗号分隔）","Carrier Codes (comma-separated)")}<input name="carrier_codes" placeholder="sf,yto,zto"/></label>
+            <p className="muted">{say("登记后仍需独立复核人核对候选版本、班次、设备、实际操作人及原件。通过状态不能手工填写。", "After logging, an independent reviewer must still verify candidate SHA, shift, devices, operators, and original files. Pass flags cannot be self-declared.")}</p>
+            <label>{say("单号、包裹号、运单号与回执归档说明","Order / Parcel / Tracking & Receipt Notes")}<textarea name="notes" rows={2} required minLength={4}/></label>
           </Form>
 
-          <Form label="配置香港法律主体信息" run={async f=>{
+          <Form label={say("配置香港法律主体信息","Configure HK Legal Entity")} run={async f=>{
             await request("/staff/admin/legal-entity","POST",{
               entity_name:text(f,"entity_name"),
               entity_address:text(f,"entity_address"),
@@ -320,18 +353,18 @@ function LaunchReadinessAndRehearsalPanel() {
             readiness.reload();
           }}>
             <div className="grid two">
-              <label>香港公司法定名称<input name="entity_name" defaultValue={d.legal_entity?.entity_name??"QC Warehouse Limited"} required/></label>
-              <label>商业登记证号码 (BR No.)<input name="br_number" defaultValue={d.legal_entity?.br_number??""} placeholder="HK-BR-00000000" required/></label>
+              <label>{say("香港公司法定名称","HK Legal Entity Name")}<input name="entity_name" defaultValue={d.legal_entity?.entity_name??"QC Warehouse Limited"} required/></label>
+              <label>{say("商业登记证号码 (BR No.)","Business Registration No. (BR)")}<input name="br_number" defaultValue={d.legal_entity?.br_number??""} placeholder="HK-BR-00000000" required/></label>
             </div>
             <div className="grid two">
-              <label>香港注册/运营地址<input name="entity_address" defaultValue={d.legal_entity?.entity_address??""} required/></label>
-              <label>官方客服与法务邮箱<input name="support_email" type="email" defaultValue={d.legal_entity?.support_email??"support@qcwarehouse.com"} required/></label>
+              <label>{say("香港注册/运营地址","HK Registered/Operating Address")}<input name="entity_address" defaultValue={d.legal_entity?.entity_address??""} required/></label>
+              <label>{say("官方客服与法务邮箱","Official Support & Legal Email")}<input name="support_email" type="email" defaultValue={d.legal_entity?.support_email??"support@qcwarehouse.com"} required/></label>
             </div>
           </Form>
         </div>
 
         <div>
-          <Form label="签署上线决定与首单开放控制" run={async f=>{
+          <Form label={say("签署上线决定与首单开放控制","Launch Decision Signoff & First-Order Gate")} run={async f=>{
             await request("/staff/admin/launch-signoff","POST",{
               target_mode:text(f,"target_mode"),
               rollback_contact:text(f,"rollback_contact"),
@@ -342,30 +375,33 @@ function LaunchReadinessAndRehearsalPanel() {
             readiness.reload();
           }}>
             <div className="grid two">
-              <label>目标发布模式<select name="target_mode" defaultValue={d.signoff?.target_mode??"staging_only"}>
-                <option value="staging_only">维持预发布 (staging_only)</option>
-                <option value="production">申请开放正式生产 (production)</option>
+              <label>{say("目标发布模式","Target Release Mode")}<select name="target_mode" defaultValue={d.signoff?.target_mode??"staging_only"}>
+                <option value="staging_only">{say("维持预发布 (staging_only)","Hold in staging (staging_only)")}</option>
+                <option value="production">{say("申请开放正式生产 (production)","Request production go-live (production)")}</option>
               </select></label>
-              <label>回退负责人与紧急联络方式<input name="rollback_contact" defaultValue={d.signoff?.rollback_contact??"ops-lead@qcwarehouse.com"} required/></label>
+              <label>{say("回退负责人与紧急联络方式","Rollback Owner & Emergency Contact")}<input name="rollback_contact" defaultValue={d.signoff?.rollback_contact??"ops-lead@qcwarehouse.com"} required/></label>
             </div>
             <div className="grid two">
-              <label>真实小额付款/退款留证号（选填）<input name="live_penny_test_ref" defaultValue={d.signoff?.live_penny_test_ref??""}/></label>
-              <label><input type="checkbox" name="first_order_invite_enabled" defaultChecked={Boolean(d.signoff?.first_order_invite_enabled)}/> 允许受邀客户首单跟进</label>
+              <label>{say("真实小额付款/退款留证号（选填）","Live Penny-Test / Refund Ref (Optional)")}<input name="live_penny_test_ref" defaultValue={d.signoff?.live_penny_test_ref??""}/></label>
+              <label><input type="checkbox" name="first_order_invite_enabled" defaultChecked={Boolean(d.signoff?.first_order_invite_enabled)}/> {say("允许受邀客户首单跟进","Allow invited customer first-order onboarding")}</label>
             </div>
-            <label>门禁核对与签署结论<textarea name="notes" rows={2} required minLength={4} defaultValue={d.signoff?.notes??""}/></label>
+            <label>{say("门禁核对与签署结论","Gate Verification & Signoff Notes")}<textarea name="notes" rows={2} required minLength={4} defaultValue={d.signoff?.notes??""}/></label>
           </Form>
 
           <Table
-            headers={["演练场景","环境","证据数 / 承运商","复验 / 结论","归档摘要","时间"]}
-            rows={(d.rehearsal_runs??[]).map((r:Row)=>[
-              scenarioLabels[r.scenario]??r.scenario,
-              <Tag>{r.environment}</Tag>,
-              <span>{r.media_count} 份 · {(r.carrier_codes??[]).join(",")||"—"}</span>,
-              <Tag>{r.reported_passed?"历史自报，未独立核验":"登记草稿，未独立核验"}</Tag>,
-              r.notes,
-              stamp(r.recorded_at),
-            ])}
-            empty="尚未登记实仓或预发布演练记录。"
+            headers={[say("演练场景","Scenario"),say("环境","Env"),say("证据数 / 承运商","Media / Carriers"),say("复验 / 结论","Review / Status"),say("归档摘要","Notes"),say("时间","Time")]}
+            rows={(d.rehearsal_runs??[]).map((r:Row)=>{
+              const sc = SCENARIO_LABELS_BILINGUAL[r.scenario];
+              return [
+                sc ? (zh ? sc.label_zh : sc.label_en) : r.scenario,
+                <Tag>{r.environment}</Tag>,
+                <span>{say(`${r.media_count} 份`, `${r.media_count} file(s)`)} · {(r.carrier_codes??[]).join(",")||"—"}</span>,
+                <Tag>{r.reported_passed?say("历史自报，未独立核验","Self-reported, unverified"):say("登记草稿，未独立核验","Draft logged, unverified")}</Tag>,
+                r.notes,
+                stamp(r.recorded_at),
+              ];
+            })}
+            empty={say("尚未登记实仓或预发布演练记录。", "No staging or real-warehouse rehearsal runs recorded.")}
           />
         </div>
       </div>
@@ -504,41 +540,42 @@ function WorkerPoolRuntimePanel({overview, reloadQueues}: {overview: ReturnType<
               )}
               {j.outcome_state === "unknown_outcome" ? (
                 <Form label={categoryTranslation
-                  ? (zh ? "记录类目翻译外部状态（不重发）" : "Record category translation outcome (no resend)")
-                  : "外部状态对账与授权（禁止盲目重放）"} idempotent={categoryTranslation} run={async (f, key) => {
+                  ? say("记录类目翻译外部状态（不重发）", "Record category translation outcome (no resend)")
+                  : say("外部状态对账与授权（禁止盲目重放）", "External Outcome Reconciliation (No Blind Replay)")} idempotent={categoryTranslation} run={async (f, key) => {
                   await request(`/staff/admin/jobs/${j.id}/reconcile-unknown`, "POST", {
                     external_status: text(f, "external_status"),
                     operator_approved_replay: !categoryTranslation && f.get("operator_approved_replay") === "on",
                     evidence_note: text(f, "evidence_note"),
                   }, key);
-                  if (categoryTranslation) setOpMsg(zh
-                    ? `已记录队列项 #${j.id} 的外部结果，未重发翻译或核销费用。`
-                    : `Recorded the provider outcome for queue entry #${j.id}. Translation was not resent and charges were not reconciled.`);
+                  if (categoryTranslation) setOpMsg(say(
+                    `已记录队列项 #${j.id} 的外部结果，未重发翻译或核销费用。`,
+                    `Recorded the provider outcome for queue entry #${j.id}. Translation was not resent and charges were not reconciled.`,
+                  ));
                   reloadQueues();
                 }}>
-                  <label>{!categoryTranslation || zh ? "外部实际状态" : "Actual provider outcome"}
+                  <label>{say("外部实际状态", "Actual provider outcome")}
                     <select name="external_status" defaultValue={categoryTranslation ? "" : "confirmed_applied"} required>
-                      {categoryTranslation && <option value="" disabled>{zh ? "请选择已核对的状态" : "Select the verified outcome"}</option>}
-                      <option value="confirmed_applied">{!categoryTranslation || zh ? "外部已确认完成（confirmed_applied）" : "Provider confirmed completion"}</option>
-                      <option value="confirmed_not_sent">{!categoryTranslation || zh ? "外部确认未执行（confirmed_not_sent）" : "Provider confirmed no execution"}</option>
-                      {!categoryTranslation && <option value="still_unknown">仍未明（still_unknown）</option>}
+                      {categoryTranslation && <option value="" disabled>{say("请选择已核对的状态", "Select the verified outcome")}</option>}
+                      <option value="confirmed_applied">{say("外部已确认完成（confirmed_applied）", "Provider confirmed completion")}</option>
+                      <option value="confirmed_not_sent">{say("外部确认未执行（confirmed_not_sent）", "Provider confirmed no execution")}</option>
+                      {!categoryTranslation && <option value="still_unknown">{say("仍未明（still_unknown）", "Still unknown")}</option>}
                     </select>
                   </label>
-                  {!categoryTranslation && <label><input type="checkbox" name="operator_approved_replay" /> 人工已复核并显式批准安全重放</label>}
-                  <label>{!categoryTranslation || zh ? "对账凭据说明" : "Provider evidence note"}<input name="evidence_note" required minLength={4} maxLength={1000} /></label>
+                  {!categoryTranslation && <label><input type="checkbox" name="operator_approved_replay" /> {say("人工已复核并显式批准安全重放", "Operator reviewed and explicitly approved safe replay")}</label>}
+                  <label>{say("对账凭据说明", "Provider evidence note")}<input name="evidence_note" required minLength={4} maxLength={1000} /></label>
                 </Form>
               ) : categoryCancellationBlocked ? (
-                <p className="small muted">{zh ? "翻译仍在处理中或外部结果尚未确认，不能取消此队列项。"
-                  : "This queue entry cannot be cancelled while translation is active or the provider outcome is unknown."}</p>
+                <p className="small muted">{say("翻译仍在处理中或外部结果尚未确认，不能取消此队列项。",
+                  "This queue entry cannot be cancelled while translation is active or the provider outcome is unknown.")}</p>
               ) : (
-                <Form label={categoryTranslation && !zh ? "Cancel this stalled queue entry" : "受控取消该滞留/死信作业"} run={async (f) => {
+                <Form label={categoryTranslation ? say("受控取消该类目翻译滞留队列项", "Cancel this stalled queue entry") : say("受控取消该滞留/死信作业", "Cancel stalled/dead-letter job")} run={async (f) => {
                   await request(`/staff/admin/jobs/${j.id}/cancel`, "POST", {
                     reason: text(f, "reason"),
                     expected_attempts: j.attempts,
                   });
                   reloadQueues();
                 }}>
-                  <label>{categoryTranslation && !zh ? "Reason and audit note" : "取消原因与审计说明"}<input name="reason" required minLength={4} /></label>
+                  <label>{categoryTranslation ? say("取消原因与审计说明", "Reason and audit note") : say("取消原因与审计说明", "Cancellation reason & audit note")}<input name="reason" required minLength={4} /></label>
                 </Form>
               )}
             </details>;
