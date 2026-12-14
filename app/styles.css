@@ -3759,15 +3759,28 @@ button.admin-tab.active .admin-tab-count {
 
 .workspace-top .locale-select select,
 .public-header-actions .locale-select select {
+  appearance: none;
+  -webkit-appearance: none;
   height: var(--topbar-control-h);
   min-height: var(--topbar-control-h);
-  padding: 0 28px 0 11px;
-  border: 1px solid var(--border);
+  max-height: var(--topbar-control-h);
+  width: auto;
+  min-width: 0;
+  margin: 0;
+  padding: 0 26px 0 11px;
+  border: 1px solid #d5dfec;
   border-radius: 8px;
+  background-color: var(--white);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%234b6179' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 12px 12px;
+  color: #243b55;
   font-size: 12.5px;
   font-weight: 600;
   line-height: 1;
   box-sizing: border-box;
+  cursor: pointer;
 }
 
 .checkout-stepper {
@@ -4389,46 +4402,69 @@ button.capture-role-card {
 .workspace-top .workspace-omnibox-wrap {
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex: 0 1 265px;
-  min-width: 195px;
-  max-width: 280px;
+  gap: 8px;
+  flex: 0 1 320px;
+  min-width: 230px;
+  max-width: 350px;
 }
 .workspace-top .workspace-omnibox {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 0;
   flex: 1 1 auto;
-  min-width: 0;
-}
-.workspace-top .workspace-omnibox input {
-  width: 100%;
   min-width: 0;
   height: var(--topbar-control-h);
   min-height: var(--topbar-control-h);
-  padding: 0 10px;
-  border-radius: 8px;
   border: 1px solid #d5dfec;
-  background: #f8fafd;
+  border-radius: 8px;
+  background: var(--white);
+  overflow: hidden;
+  box-sizing: border-box;
+}
+.workspace-top .workspace-omnibox:focus-within {
+  border-color: #608bff;
+  box-shadow: 0 0 0 2px rgba(96, 139, 255, 0.14);
+}
+.workspace-top .workspace-omnibox input {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   color: #16293f;
   font-size: 12.5px;
   line-height: 1;
+  box-shadow: none;
   box-sizing: border-box;
 }
 .workspace-top .workspace-omnibox input:focus {
-  background: #ffffff;
-  border-color: #608bff;
+  background: transparent;
+  border-color: transparent;
+  outline: none;
+  box-shadow: none;
 }
 .workspace-top .workspace-omnibox button {
-  height: var(--topbar-control-h);
-  min-height: var(--topbar-control-h);
+  height: 100%;
+  min-height: 0;
   padding: 0 11px;
-  border-radius: 8px;
+  border: 0;
+  border-left: 1px solid #e1e9f3;
+  border-radius: 0;
+  background: #f6f9fd;
+  color: #1e3d62;
   font-size: 12px;
   font-weight: 650;
   line-height: 1;
   flex-shrink: 0;
   box-sizing: border-box;
+}
+.workspace-top .workspace-omnibox button:hover {
+  background: #edf3fb;
+  color: #1655b8;
 }
 .workspace-top .workspace-net-pill {
   height: var(--topbar-control-h);
@@ -4438,6 +4474,7 @@ button.capture-role-card {
 }
 @media (max-width: 1520px) {
   .workspace-top .workspace-context { display: none; }
+  .workspace-top .workspace-omnibox-wrap { flex: 0 1 280px; min-width: 210px; }
   .workspace-top .workspace-net-text { display: none; }
   .workspace-top .workspace-net-pill { width: var(--topbar-control-h); justify-content: center; padding: 0; }
 }
@@ -4459,10 +4496,10 @@ button.capture-role-card {
   word-break: keep-all;
 }
 .ops-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  gap: 12px 14px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+  align-items: end;
+  gap: 10px 12px;
   padding: 14px 16px;
   margin-bottom: 14px;
   border: 1px solid #dfe7f1;
@@ -4472,8 +4509,7 @@ button.capture-role-card {
 .ops-toolbar .ops-field {
   display: grid;
   gap: 5px;
-  min-width: 170px;
-  flex: 1 1 200px;
+  min-width: 0;
   font-size: 12px;
   font-weight: 700;
   color: #3e556e;
@@ -4505,6 +4541,7 @@ button.capture-role-card {
   font-weight: 600;
   color: #2c435c;
   white-space: nowrap;
+  width: fit-content;
   cursor: pointer;
 }
 .ops-toolbar .ops-actions {
@@ -4512,6 +4549,7 @@ button.capture-role-card {
   align-items: center;
   gap: 8px;
   height: 38px;
+  justify-self: start;
 }
 .exc-detail-box {
   border: 1px solid #d7e3f2;

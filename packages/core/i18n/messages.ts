@@ -251,7 +251,7 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("workspace.groupMore", "More", "更多"),
   entry("workspace.filterMenu", "Filter menu…", "筛选菜单…"),
   entry("workspace.clearMenuFilter", "Clear filter", "清空筛选"),
-  entry("workspace.omniboxPlaceholder", "Order, sample, parcel…", "搜单号 / 样品 / 包裹…"),
+  entry("workspace.omniboxPlaceholder", "Order, sample, code…", "搜单号 / 样品 / 客户码"),
   entry("workspace.omniboxGo", "Go", "直达"),
   entry("workspace.networkOnline", "Online", "在线"),
   entry("workspace.networkOffline", "Offline", "离线"),
