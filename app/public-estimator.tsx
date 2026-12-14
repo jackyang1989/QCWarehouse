@@ -645,12 +645,12 @@ export function PublicModularEstimator({
     );
     setDraftNotice(
       appliedCount > 0
-        ? isZh
+        ? (isZh
           ? `已为 ${appliedCount} 个兼容商品组批量应用模块 ${batchModuleCode}。`
-          : `Batch-applied module ${batchModuleCode} to ${appliedCount} compatible product group(s).`
-        : isZh
+          : `Batch-applied module ${batchModuleCode} to ${appliedCount} compatible product group(s).`)
+        : (isZh
           ? `无新增可应用 ${batchModuleCode} 的兼容商品组。`
-          : `No additional compatible product groups needed module ${batchModuleCode}.`,
+          : `No additional compatible product groups needed module ${batchModuleCode}.`),
     );
   }
 
@@ -895,12 +895,12 @@ export function PublicModularEstimator({
                 <div className="row between flexwrap" style={{ gap: 8, marginBottom: 10 }}>
                   <strong>
                     {mode === "advanced"
-                      ? isZh
+                      ? (isZh
                         ? `服务组 #${idx + 1} · ${pt?.name_zh ?? grp.product_type_code}`
-                        : `Group #${idx + 1} · ${pt?.name_en ?? grp.product_type_code}`
-                      : isZh
+                        : `Group #${idx + 1} · ${pt?.name_en ?? grp.product_type_code}`)
+                      : (isZh
                         ? "质检服务与标准服装规格"
-                        : "Inspection Service & Standard Garment Type"}
+                        : "Inspection Service & Standard Garment Type")}
                   </strong>
                   {mode === "advanced" && (
                     <div className="row" style={{ gap: 6 }}>
@@ -963,12 +963,8 @@ export function PublicModularEstimator({
                   <div className="field">
                     <label htmlFor={`qty-${grp.group_id}`}>
                       {grp.service_type === "compare"
-                        ? isZh
-                          ? "同组比较样品件数（至少 2 件）"
-                          : "Comparison Sample Count (min 2)"
-                        : isZh
-                          ? "委托件数"
-                          : "Quantity (Physical Units)"}
+                        ? (isZh ? "同组比较样品件数（至少 2 件）" : "Comparison Sample Count (min 2)")
+                        : (isZh ? "委托件数" : "Quantity (Physical Units)")}
                     </label>
                     {grp.service_type === "compare" && <small>
                       {comparisonQuantity(intake, pricingCatalog?.service_rules?.compare_max_online_items, isZh)}
@@ -1265,16 +1261,16 @@ export function PublicModularEstimator({
                                     </div>
                                     <p role="status" className="small muted" style={{ margin: 0 }}>
                                       {resolvedM02Tier
-                                        ? isZh
+                                        ? (isZh
                                           ? `每件 ${checkedPointIds.length} 点 · 档位 ${resolvedM02Tier.option_code}${resolvedM02Tier.extra_points ? ` + ${resolvedM02Tier.extra_points} 加点` : ""}`
-                                          : `${checkedPointIds.length} points/item · tier ${resolvedM02Tier.option_code}${resolvedM02Tier.extra_points ? ` + ${resolvedM02Tier.extra_points} extra` : ""}`
+                                          : `${checkedPointIds.length} points/item · tier ${resolvedM02Tier.option_code}${resolvedM02Tier.extra_points ? ` + ${resolvedM02Tier.extra_points} extra` : ""}`)
                                         : checkedPointIds.length < 3
-                                          ? isZh
+                                          ? (isZh
                                             ? `已选 ${checkedPointIds.length} 点。请选择至少 3 点，少于 3 点需人工核价。`
-                                            : `${checkedPointIds.length} selected. Select at least 3 points or request a manual quote for fewer.`
-                                          : isZh
+                                            : `${checkedPointIds.length} selected. Select at least 3 points or request a manual quote for fewer.`)
+                                          : (isZh
                                             ? "当前点位数量无适用线上报价。"
-                                            : "No online rate matches this point count."}
+                                            : "No online rate matches this point count.")}
                                     </p>
                                   </fieldset>
                                 )}
@@ -1351,26 +1347,20 @@ export function PublicModularEstimator({
           <div>
             <div className="pub-eyebrow" style={{ color: "#93b8ff", marginBottom: 2 }}>
               {estimate?.book_version != null
-                ? isZh
+                ? (isZh
                   ? `统一引擎实时试算 · 价目表 v${estimate.book_version}`
-                  : `UNIFIED ENGINE ESTIMATE · SCHEDULE v${estimate.book_version}`
-                : isZh
+                  : `UNIFIED ENGINE ESTIMATE · SCHEDULE v${estimate.book_version}`)
+                : (isZh
                   ? "统一报价引擎试算"
-                  : "UNIFIED ENGINE ESTIMATE"}
+                  : "UNIFIED ENGINE ESTIMATE")}
             </div>
             <div className="pub-calc-amount">
               {estimating
-                ? isZh
-                  ? "正在同步核价…"
-                  : "Calculating…"
+                ? (isZh ? "正在同步核价…" : "Calculating…")
                 : estimate?.status === "no_published_pricing"
-                  ? isZh
-                    ? "暂无已发布价格表"
-                    : "Pricing Unavailable"
+                  ? (isZh ? "暂无已发布价格表" : "Pricing Unavailable")
                   : estimate?.status === "unavailable"
-                    ? isZh
-                      ? "含不可售/未开放品类"
-                      : "Unavailable Item"
+                    ? (isZh ? "含不可售/未开放品类" : "Unavailable Item")
                     : fmtCurrency(estimate?.total_cents ?? null, estimate?.currency ?? "USD")}
             </div>
             <div style={{ fontSize: 13, color: "#bfd4ef", fontWeight: 650 }}>
@@ -1475,10 +1465,10 @@ export function PublicModularEstimator({
               onClick={() => void saveEstimate(cartReview)}
             >
               {draftBusy
-                ? isZh ? "正在保存草稿…" : "Saving draft…"
-                : !cartReview ? isZh ? "保存估价草稿 →" : "Save Estimate Draft →"
-                : intake === "preview" ? isZh ? "演练：保存并在购物车复核 →" : "Preview: review draft in cart →"
-                : isZh ? "保存当前配置并继续到购物车 →" : "Continue to Cart & Claim Draft →"}
+                ? (isZh ? "正在保存草稿…" : "Saving draft…")
+                : !cartReview ? (isZh ? "保存估价草稿 →" : "Save Estimate Draft →")
+                : intake === "preview" ? (isZh ? "演练：保存并在购物车复核 →" : "Preview: review draft in cart →")
+                : (isZh ? "保存当前配置并继续到购物车 →" : "Continue to Cart & Claim Draft →")}
             </button>
             <Link
               className="button full"

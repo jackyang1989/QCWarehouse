@@ -26,15 +26,18 @@ export function AdminStoragePolicyDesk({ actor }: { actor: Row }) {
   return (
     <div className="stack">
       <div className="page-head">
-        <h1>仓储政策与计费配置 · Storage Policy &amp; Custody Clocks (PAGE-M26)</h1>
+        <h1>{copy("仓储政策与计费配置 (PAGE-M26)", "Storage Policy & Custody Clocks (PAGE-M26)")}</h1>
         <p className="muted">
-          管理普通/大货 15 自然日免费期、互斥按件/箱/体积日费率、独立 SoD 审核发布及实物托管计费状态；所有已锁定的历史订单保持原政策不变。
+          {copy(
+            "管理普通/大货 15 自然日免费期、互斥按件/箱/体积日费率、独立 SoD 审核发布及实物托管计费状态；所有已锁定的历史订单保持原政策不变。",
+            "Manage ordinary/bulk 15-calendar-day free storage, mutually exclusive unit/carton/volume daily rates, independent SoD publishing, and item custody clocks; locked historical orders retain their original policy.",
+          )}
         </p>
       </div>
 
       <Panel
-        title={`Storage Policy Versions (${versions.length})`}
-        subtitle={`Signed in as ${actor.display_name ?? actor.email ?? actor.id}`}
+        title={`${copy("仓储政策版本", "Storage Policy Versions")} (${versions.length})`}
+        subtitle={`${copy("当前登录：", "Signed in as ")}${actor.display_name ?? actor.email ?? actor.id}`}
       >
         <div className="actions" style={{ marginBottom: 12 }}>
           <Action
@@ -49,7 +52,7 @@ export function AdminStoragePolicyDesk({ actor }: { actor: Row }) {
               }
             }}
           >
-            Seed Default 15-Day Draft
+            {copy("生成默认 15 天免租草稿", "Seed Default 15-Day Draft")}
           </Action>
           <Action
             sm
@@ -63,12 +66,20 @@ export function AdminStoragePolicyDesk({ actor }: { actor: Row }) {
               }
             }}
           >
-            {busy ? "Running…" : "Run Accrual & Reminder Cycle Now"}
+            {busy ? copy("正在执行计费与提醒…", "Running…") : copy("立即执行计费与提醒周期", "Run Accrual & Reminder Cycle Now")}
           </Action>
         </div>
         {policyErr && <ErrorBlock error={policyErr} />}
         <Table
-          headers={["Version", "Status", "Timezone", "Free Days (Ord/Bulk/Wait)", "Hash", "Published", "Actions"]}
+          headers={[
+            copy("版本", "Version"),
+            copy("状态", "Status"),
+            copy("时区", "Timezone"),
+            copy("免费天数（普通/大货/等待）", "Free Days (Ord/Bulk/Wait)"),
+            copy("配置摘要", "Hash"),
+            copy("发布时间", "Published"),
+            copy("操作", "Actions"),
+          ]}
           rows={versions.map((v: Row) => [
             <span key="sv" className="code">{v.semantic_version}</span>,
             <Tag key="st" tone={v.status === "published" ? "green" : v.status === "submitted" ? "yellow" : "gray"}>{v.status}</Tag>,
@@ -79,17 +90,17 @@ export function AdminStoragePolicyDesk({ actor }: { actor: Row }) {
             <div key="acts" className="actions">
               {v.status === "draft" && (
                 <Action sm run={async () => { await request(`/staff/admin/storage-policy/versions/${v.id}/submit`, "POST", {}, crypto.randomUUID()); reloadPolicies(); }}>
-                  Submit
+                  {copy("提交审核", "Submit")}
                 </Action>
               )}
               {v.status === "submitted" && (
                 <Action sm run={async () => { await request(`/staff/admin/storage-policy/versions/${v.id}/publish`, "POST", {}, crypto.randomUUID()); reloadPolicies(); }}>
-                  Publish (SoD)
+                  {copy("独立发布 (SoD)", "Publish (SoD)")}
                 </Action>
               )}
             </div>,
           ])}
-          empty="No storage policy versions created yet."
+          empty={copy("暂未创建任何仓储政策版本。", "No storage policy versions created yet.")}
         />
       </Panel>
 
@@ -100,7 +111,10 @@ export function AdminStoragePolicyDesk({ actor }: { actor: Row }) {
         if (!activeVer) return null;
         const summarySource = String(
           activeVer.notes?.trim()
-            || `${activeVer.policy_code} ${activeVer.semantic_version}（普通 ${activeVer.ordinary_free_days} 天 / 批量 ${activeVer.bulk_free_days} 天 / 等待 ${activeVer.waiting_default_days} 天免租）`,
+            || copy(
+              `${activeVer.policy_code} ${activeVer.semantic_version}（普通 ${activeVer.ordinary_free_days} 天 / 批量 ${activeVer.bulk_free_days} 天 / 等待 ${activeVer.waiting_default_days} 天免租）`,
+              `${activeVer.policy_code} ${activeVer.semantic_version} (Ord ${activeVer.ordinary_free_days}d / Bulk ${activeVer.bulk_free_days}d / Wait ${activeVer.waiting_default_days}d free)`,
+            ),
         );
         return (
           <div className="stack" style={{ gap: 8 }}>

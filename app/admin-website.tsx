@@ -323,8 +323,11 @@ function PageEditor({actor,detail,changes,update,refresh,notify,canPublish}:{
       }
     } catch {
       if(!current())return;
-      done[0]+=" Missing translations could not be checked. Save again to retry without overwriting reviewed copy.";
-      done[1]+="未能检查缺失译文。可再次保存重试，已复核译文不会被覆盖。";
+      const missingNotice: [string, string] = [
+        " Missing translations could not be checked. Save again to retry without overwriting reviewed copy.",
+        "未能检查缺失译文。可再次保存重试，已复核译文不会被覆盖。",
+      ];
+      done[0]+=missingNotice[0];done[1]+=missingNotice[1];
     }
     update(undefined);
     receipt(saved.page,done);

@@ -69,6 +69,37 @@ const GUARDED_BILINGUAL_PAGES = [
   { path: "app/admin-ocr.tsx", contract: "useLocale" },
   { path: "app/warehouse-packing.tsx", contract: "useLocale" },
   { path: "app/warehouse-dispatch-desk.tsx", contract: "useLocale" },
+  { path: "app/scope-review.tsx", contract: "useLocale" },
+  { path: "app/admin-translations.tsx", contract: "useLocale" },
+  { path: "app/admin-ai.tsx", contract: "useLocale" },
+  { path: "app/admin-storage-policy.tsx", contract: "useLocale" },
+  { path: "app/admin-staff-roles.tsx", contract: "useLocale" },
+  { path: "app/warehouse-shift-handover.tsx", contract: "useLocale" },
+  { path: "app/customer-manual-quotes.tsx", contract: "useLocale" },
+  { path: "app/customer-support.tsx", contract: "useLocale" },
+  { path: "app/customer-product-history.tsx", contract: "useLocale" },
+  { path: "app/customer-payments.tsx", contract: "useLocale" },
+  { path: "app/admin-facilities.tsx", contract: "useLocale" },
+  { path: "app/admin-region-desk.tsx", contract: "useLocale" },
+  { path: "app/admin-staff-desk.tsx", contract: "useLocale" },
+  { path: "app/admin-website.tsx", contract: "useLocale" },
+  { path: "app/admin-whatsapp-desk.tsx", contract: "useLocale" },
+  { path: "app/admin-golden-desk.tsx", contract: "useLocale" },
+  { path: "app/public-inquiry.tsx", contract: "useLocale" },
+  { path: "app/public-report-desk.tsx", contract: "useLocale" },
+  { path: "app/public-storage-policy.tsx", contract: "useLocale" },
+  { path: "app/public-shipping-calculator.tsx", contract: "useLocale" },
+  { path: "app/report-sharing.tsx", contract: "useLocale" },
+  { path: "app/report-facts-panel.tsx", contract: "useLocale" },
+  { path: "app/translation-comparison.tsx", contract: "useLocale" },
+  { path: "app/support-operator.tsx", contract: "useLocale" },
+  { path: "app/notifications.tsx", contract: "useLocale" },
+  { path: "app/chrome.tsx", contract: "useLocale" },
+  { path: "app/warehouse-inspection-workbench.tsx", contract: "useLocale" },
+  { path: "app/customer-cart.tsx", contract: "useLocale" },
+  { path: "app/public-estimator.tsx", contract: "useLocale" },
+  { path: "app/ticket-desk.tsx", contract: "useLocale" },
+  { path: "app/capture-browser-photo.tsx", contract: "useLocale" },
 ];
 
 function stripCommentsPreserveLines(source) {
@@ -255,8 +286,8 @@ function scanGuardedBilingualPage(relPath, contract) {
 
   const localizedSpans = [];
 
-  // 1. Bilingual helper calls: copy(zh, en), say(zh, en), tr(zh, en), ctx.l(zh, en), l(zh, en)
-  const callRe = /(?:\b(?:copy|say|tr|l)\s*\(|\bctx\.l\s*\()/g;
+  // 1. Bilingual helper calls: copy(zh, en), say(zh, en), tr(zh, en), t(zh, en), ctx.l(zh, en), l(zh, en)
+  const callRe = /(?:\b(?:copy|say|tr|t|l)\s*\(|\bctx\.l\s*\()/g;
   for (const match of stripped.matchAll(callRe)) {
     const openIdx = match.index + match[0].length - 1;
     const parsed = extractBalancedDelimited(stripped, openIdx, "(", ")");
@@ -289,10 +320,10 @@ function scanGuardedBilingualPage(relPath, contract) {
     }
   }
 
-  // 3. Bilingual object pairs with *_zh + *_en (e.g. { code: "...", label_zh: "...", label_en: "..." })
-  const objPairRe = /\b([a-zA-Z0-9_]*_zh)\s*:\s*(["'`])/g;
+  // 3. Bilingual object pairs with *_zh + *_en or zh + en (e.g. { code: "...", label_zh: "...", label_en: "..." } or { zh: "...", en: "..." })
+  const objPairRe = /\b([a-zA-Z0-9_]*_zh|zh)\s*:\s*(["'`])/g;
   for (const match of stripped.matchAll(objPairRe)) {
-    const enKey = match[1].replace(/_zh$/, "_en");
+    const enKey = match[1] === "zh" ? "en" : match[1].replace(/_zh$/, "_en");
     const valStart = match.index + match[0].length - 1;
     const valEnd = skipStringOrTemplate(stripped, valStart);
     const windowAfter = stripped.slice(valEnd, Math.min(stripped.length, valEnd + 240));
@@ -312,8 +343,8 @@ function scanGuardedBilingualPage(relPath, contract) {
     }
   }
 
-  // 4. Bilingual ternaries: isZh ? zh : en
-  const ternaryRe = /\b(?:isZh|zh)\s*\?/g;
+  // 4. Bilingual ternaries: isZh ? zh : en, zh ? zh : en, or locale === "zh-CN" ? zh : en
+  const ternaryRe = /(?:\b(?:isZh|zh)|\blocale\s*(?:===|!==)\s*["']zh-CN["'])\s*\?/g;
   for (const match of stripped.matchAll(ternaryRe)) {
     let i = match.index + match[0].length;
     let paren = 0;

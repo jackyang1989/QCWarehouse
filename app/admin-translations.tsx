@@ -97,15 +97,23 @@ export function AdminTranslationsDesk({ actor }: { actor: Actor }) {
         <div className="stack">
           <Panel title={copy("Languages", "已注册语言架构与隔离控制（未来语种架构存在但不提前发布）")}>
             <Table
-              headers={["BCP47", "名称", "公开路径", "核心语种", "启用", "可选切换", "管理"]}
+              headers={[
+                "BCP47",
+                copy("Name", "名称"),
+                copy("Public path", "公开路径"),
+                copy("Tier", "核心语种"),
+                copy("Enabled", "启用"),
+                copy("Selectable", "可选切换"),
+                copy("Manage", "管理"),
+              ]}
               empty={copy("No languages.", "暂无语种")}
               rows={locales.map((l) => [
                 <code key="c">{String(l.code)}</code>,
                 `${String(l.native_label)} / ${String(l.english_label)}`,
                 <code>{String(l.public_path_prefix || "/")}</code>,
-                l.is_core ? <Tag key="core" tone="blue">核心</Tag> : "扩展预留",
-                <Tag key="en" tone={l.enabled ? "green" : "gray"}>{l.enabled ? "已启用" : "隔离禁用"}</Tag>,
-                <Tag key="sel" tone={l.selectable ? "green" : "gray"}>{l.selectable ? "可选" : "隐藏"}</Tag>,
+                l.is_core ? <Tag key="core" tone="blue">{copy("Core", "核心")}</Tag> : copy("Reserved", "扩展预留"),
+                <Tag key="en" tone={l.enabled ? "green" : "gray"}>{l.enabled ? copy("Enabled", "已启用") : copy("Disabled", "隔离禁用")}</Tag>,
+                <Tag key="sel" tone={l.selectable ? "green" : "gray"}>{l.selectable ? copy("Selectable", "可选") : copy("Hidden", "隐藏")}</Tag>,
                 isSuperAdmin && !l.is_core ? (
                   <Action
                     key="tog"
@@ -114,11 +122,11 @@ export function AdminTranslationsDesk({ actor }: { actor: Actor }) {
                       await request(`/staff/admin/i18n/locales/${encodeURIComponent(String(l.code))}/status`, "POST", {
                         enabled: !l.enabled,
                       });
-                      setBanner(`已更新语种 ${l.code} 启用状态`);
+                      setBanner(copy(`Updated enabled status for ${l.code}.`, `已更新语种 ${l.code} 启用状态`));
                       reloadAll();
                     }}
                   >
-                    {l.enabled ? "禁用隔离" : "校验后启用"}
+                    {l.enabled ? copy("Disable", "禁用隔离") : copy("Enable after checks", "校验后启用")}
                   </Action>
                 ) : null,
               ])}
@@ -128,15 +136,15 @@ export function AdminTranslationsDesk({ actor }: { actor: Actor }) {
           <Panel title={copy("Translation completeness", "动态字段双语真实完整度统计（未翻译/待更新计入分母，不虚报 100%）")}>
             {totals && (
               <div className="row flexwrap" style={{ gap: 16, marginBottom: 12 }}>
-                <div><strong>动态记录总字段数：</strong>{totals.total_latest}</div>
-                <div><strong>已发布：</strong>{totals.published_count}</div>
-                <div><strong>已审待发：</strong>{totals.approved_count}</div>
-                <div><strong>待翻译 / 草稿 / 待审：</strong>{totals.pending_or_draft_count}</div>
-                <div><strong>源变更待更新 / 失败：</strong>{totals.stale_or_failed_count}</div>
+                <div><strong>{copy("Total fields:", "动态记录总字段数：")} </strong>{totals.total_latest}</div>
+                <div><strong>{copy("Published:", "已发布：")} </strong>{totals.published_count}</div>
+                <div><strong>{copy("Approved (pending publish):", "已审待发：")} </strong>{totals.approved_count}</div>
+                <div><strong>{copy("Pending / Draft / Review:", "待翻译 / 草稿 / 待审：")} </strong>{totals.pending_or_draft_count}</div>
+                <div><strong>{copy("Stale / Failed:", "源变更待更新 / 失败：")} </strong>{totals.stale_or_failed_count}</div>
               </div>
             )}
             <Table
-              headers={["业务对象类型", "目标语言", "状态", "最新字段数"]}
+              headers={[copy("Entity type", "业务对象类型"), copy("Target locale", "目标语言"), copy("Status", "状态"), copy("Latest field count", "最新字段数")]}
               empty={copy("No translations recorded.", "暂无动态翻译明细记录")}
               rows={breakdown.map((b) => [
                 <code key="et">{String(b.entity_type)}</code>,
@@ -245,13 +253,21 @@ export function AdminTranslationsDesk({ actor }: { actor: Actor }) {
         <div className="stack">
           <Panel title={copy("Batch translation jobs", "受控批量翻译运行与队列监控")}>
             <Table
-              headers={["用途", "语言对", "计划/跳过受保护", "费用预估", "状态", "进度(完成/失败/剩余)", "操作"]}
+              headers={[
+                copy("Use case", "用途"),
+                copy("Locale pair", "语言对"),
+                copy("Total / Protected skipped", "计划/跳过受保护"),
+                copy("Estimated cost", "费用预估"),
+                copy("Status", "状态"),
+                copy("Progress (Done/Failed/Left)", "进度(完成/失败/剩余)"),
+                copy("Actions", "操作"),
+              ]}
               empty={copy("No batch jobs.", "暂无批量翻译运行记录")}
               rows={batches.map((b) => [
                 <span key="p">{translationPurposeLabel(String(b.purpose_code), locale)}</span>,
                 `${String(b.source_locale)} → ${String(b.target_locale)}`,
-                `${b.total_items} / 保护跳过 ${b.skipped_protected_items}`,
-                b.estimated_cost_cents === null ? "未知(待核费率)" : `${b.estimated_cost_cents} cents (${String(b.estimate_currency)})`,
+                `${b.total_items} / ${copy("protected skipped", "保护跳过")} ${b.skipped_protected_items}`,
+                b.estimated_cost_cents === null ? copy("Unknown (rate pending)", "未知(待核费率)") : `${b.estimated_cost_cents} cents (${String(b.estimate_currency)})`,
                 <Tag key="s" tone={BATCH_STATUS_TONE[String(b.status)] ?? "gray"}>{translationStatusLabel(String(b.status), locale)}</Tag>,
                 `${b.done_count ?? 0} / ${b.failed_count ?? 0} / ${b.remaining_count ?? 0}`,
                 <div key="op" className="row flexwrap" style={{ gap: 6 }}>
@@ -269,19 +285,19 @@ export function AdminTranslationsDesk({ actor }: { actor: Actor }) {
                       }
                     }}
                   >
-                    明细
+                    {copy("Details", "明细")}
                   </button>
                   {canBatch && (b.status === "queued" || b.status === "running") && (
-                    <Action sm run={async () => { await request(`/staff/admin/translations/batches/${b.id}/pause`, "POST", {}); setBanner("批量任务已暂停"); reloadAll(); }}>{copy("Pause", "暂停")}</Action>
+                    <Action sm run={async () => { await request(`/staff/admin/translations/batches/${b.id}/pause`, "POST", {}); setBanner(copy("Batch job paused.", "批量任务已暂停")); reloadAll(); }}>{copy("Pause", "暂停")}</Action>
                   )}
                   {canBatch && b.status === "paused" && (
-                    <Action sm run={async () => { await request(`/staff/admin/translations/batches/${b.id}/resume`, "POST", {}); setBanner("已恢复执行"); reloadAll(); }}>{copy("Resume", "恢复")}</Action>
+                    <Action sm run={async () => { await request(`/staff/admin/translations/batches/${b.id}/resume`, "POST", {}); setBanner(copy("Batch job resumed.", "已恢复执行")); reloadAll(); }}>{copy("Resume", "恢复")}</Action>
                   )}
                   {canBatch && !["completed", "cancelled"].includes(String(b.status)) && (
-                    <Action sm run={async () => { await request(`/staff/admin/translations/batches/${b.id}/cancel`, "POST", {}); setBanner("已取消未发送项"); reloadAll(); }}>{copy("Cancel", "取消")}</Action>
+                    <Action sm run={async () => { await request(`/staff/admin/translations/batches/${b.id}/cancel`, "POST", {}); setBanner(copy("Remaining items cancelled.", "已取消未发送项")); reloadAll(); }}>{copy("Cancel", "取消")}</Action>
                   )}
                   {canBatch && Number(b.failed_count ?? 0) > 0 && b.status !== "cancelled" && (
-                    <Action sm run={async () => { await request(`/staff/admin/translations/batches/${b.id}/retry-failed`, "POST", {}); setBanner("已重试失败子项"); reloadAll(); }}>{copy("Retry failed items", "仅重试失败")}</Action>
+                    <Action sm run={async () => { await request(`/staff/admin/translations/batches/${b.id}/retry-failed`, "POST", {}); setBanner(copy("Retried failed items.", "已重试失败子项")); reloadAll(); }}>{copy("Retry failed items", "仅重试失败")}</Action>
                   )}
                   {isSuperAdmin && (
                     <a className="button sm" href={`/api/v1/staff/admin/translations/batches/${b.id}/export`}>{copy("Export redacted CSV", "导出脱敏CSV")}</a>
@@ -292,9 +308,9 @@ export function AdminTranslationsDesk({ actor }: { actor: Actor }) {
           </Panel>
 
           {batchDetail && (
-            <Panel title={`批量任务分项明细 (${selectedBatchId.slice(0, 8)}…)`}>
+            <Panel title={`${copy("Batch job items", "批量任务分项明细")} (${selectedBatchId.slice(0, 8)}…)`}>
               <Table
-                headers={["对象", "字段", "状态", "错误码", "源文本摘要"]}
+                headers={[copy("Entity", "对象"), copy("Field", "字段"), copy("Status", "状态"), copy("Error code", "错误码"), copy("Source excerpt", "源文本摘要")]}
                 empty={copy("No items.", "无分项")}
                 rows={((batchDetail.items ?? []) as Row[]).map((it) => [
                   <code>{String(it.entity_type)}:{String(it.entity_id).slice(0, 8)}</code>,
@@ -351,9 +367,9 @@ export function AdminTranslationsDesk({ actor }: { actor: Actor }) {
               {previewInfo && previewParams && (
                 <div className="line-note" style={{ marginTop: 10 }}>
                   <div>
-                    待处理：{previewInfo.total_to_process} 项 · 保护跳过：{previewInfo.skipped_protected_items} 项 ·
-                    术语直击(0费)：{previewInfo.glossary_hits} 项 ·
-                    预估上限费用：{previewInfo.estimated_cost_cents === null ? "未知(待配置费率)" : `${previewInfo.estimated_cost_cents} cents (${previewInfo.estimate_currency})`}
+                    {copy("To process:", "待处理：")} {previewInfo.total_to_process} · {copy("Protected skipped:", "保护跳过：")} {previewInfo.skipped_protected_items} ·{" "}
+                    {copy("Glossary hits (0 cost):", "术语直击(0费)：")} {previewInfo.glossary_hits} ·{" "}
+                    {copy("Estimated max cost:", "预估上限费用：")} {previewInfo.estimated_cost_cents === null ? copy("Unknown (rate pending)", "未知(待配置费率)") : `${previewInfo.estimated_cost_cents} cents (${previewInfo.estimate_currency})`}
                   </div>
                   <div className="muted" style={{ marginBottom: 8 }}>{String(previewInfo.estimate_disclaimer)}</div>
                   {Number(previewInfo.total_to_process ?? 0) > 0 && (
@@ -367,13 +383,13 @@ export function AdminTranslationsDesk({ actor }: { actor: Actor }) {
                           only_missing_or_stale: true,
                           protect_human_locked: true,
                         });
-                        setBanner("已按确认的费用预估创建并入队批量翻译任务（默认保护人工已审内容）。");
+                        setBanner(copy("Batch translation job queued with confirmed cost estimate (human-locked translations preserved).", "已按确认的费用预估创建并入队批量翻译任务（默认保护人工已审内容）。"));
                         setPreviewInfo(null);
                         setPreviewParams(null);
                         reloadAll();
                       }}
                     >
-                      确认范围与预估并启动批量翻译任务
+                      {copy("Confirm scope & estimate and start batch", "确认范围与预估并启动批量翻译任务")}
                     </Action>
                   )}
                 </div>

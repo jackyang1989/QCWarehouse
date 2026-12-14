@@ -442,12 +442,8 @@ export function PublicInquiry({ actorKind }: { actorKind?: "staff" | "customer" 
                         <span className="small">
                           <strong>{isZh ? "可选：验证联系邮箱（推荐）" : "Optional: Verify Email Ownership (Recommended)"}</strong>
                           {verifiedChallengeId
-                            ? isZh
-                              ? " — 已验证 ✓"
-                              : " — Verified ✓"
-                            : isZh
-                              ? "（未验证咨询将进入受控待确认队列，不会自动绑定账号）"
-                              : " (Unverified inquiries enter a controlled confirmation queue)"}
+                            ? (isZh ? " — 已验证 ✓" : " — Verified ✓")
+                            : (isZh ? "（未验证咨询将进入受控待确认队列，不会自动绑定账号）" : " (Unverified inquiries enter a controlled confirmation queue)")}
                         </span>
                         {!verifiedChallengeId && (
                           <button type="button" className="button sm" disabled={verifyBusy} onClick={() => void startEmailVerification()}>

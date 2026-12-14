@@ -4,47 +4,79 @@ import Link from "next/link";
 import { localizeErrorCode } from "../packages/core/i18n/messages";
 import { useSearchParams } from "next/navigation";
 import { useState } from "react";
+import { useLocale } from "./i18n-client";
 import type { Locale, StaffHub } from "./admin-staff-desk";
 import { ErrorBlock, Form, ModalDrawer, Panel, RequestError, Table, Tag, text, useLoad, useWorkspaceStamp, type Row } from "./ui";
 
-const areas: Record<string,string> = {
-  staff:"员工", audit:"审计", orders:"订单", tickets:"工单", customers:"客户", notifications:"消息", warehouse:"仓库",
-  labels:"标签", qc:"质检", golden:"金样", report:"报告", logistics:"物流", address:"地址", finance:"财务", catalog:"目录",
-  shipping_rates:"运费", freight:"运费规则", legal:"条款", config:"业务配置", commercial_approval:"商业审批", device:"设备",
-  capture_channel:"拍摄通道", media:"媒体", capture_verification:"拍摄验证", ai:"AI", cms:"网站内容", inquiries:"咨询",
-  system:"系统", ocr:"文字识别", payments:"支付", storage:"仓储", billing:"应收",
+const areas: Record<string, [string, string]> = {
+  staff: ["员工", "Staff"], audit: ["审计", "Audit"], orders: ["订单", "Orders"], tickets: ["工单", "Tickets"],
+  customers: ["客户", "Customers"], notifications: ["消息", "Notifications"], warehouse: ["仓库", "Warehouse"],
+  labels: ["标签", "Labels"], qc: ["质检", "QC"], golden: ["金样", "Golden sample"], report: ["报告", "Reports"],
+  logistics: ["物流", "Logistics"], address: ["地址", "Address"], finance: ["财务", "Finance"], catalog: ["目录", "Catalog"],
+  shipping_rates: ["运费", "Shipping rates"], freight: ["运费规则", "Freight rules"], legal: ["条款", "Legal"],
+  config: ["业务配置", "Config"], commercial_approval: ["商业审批", "Commercial approval"], device: ["设备", "Devices"],
+  capture_channel: ["拍摄通道", "Capture channel"], media: ["媒体", "Media"], capture_verification: ["拍摄验证", "Capture verification"],
+  ai: ["AI", "AI"], cms: ["网站内容", "CMS"], inquiries: ["咨询", "Inquiries"],
+  system: ["系统", "System"], ocr: ["文字识别", "OCR"], payments: ["支付", "Payments"],
+  storage: ["仓储", "Storage"], billing: ["应收", "Billing"],
 };
-const actions: Record<string,string> = {
-  read:"查看", invite:"邀请", edit:"编辑", grant_roles:"调整角色", assign_warehouse:"分配仓库", disable:"停用",
-  revoke_session:"撤销会话", recover:"安全恢复", manual_quote:"人工报价", scope_change:"变更范围", instructions_manage:"管理追加指令",
-  instructions_apply:"执行指令", instructions_propose:"提出指令", instructions_fee_waive:"减免指令费用", cancel:"取消",
-  manage:"管理", read_pii:"查看个人信息", export:"导出", read_own:"查看本人消息", read_scoped:"按范围查看", send:"发送",
-  broadcast:"广播", templates:"维护模板", intake:"实收", identify:"核身", sampling:"抽样", task_compile:"生成任务",
-  receiving_exception:"收货异常", claim_decide:"认领裁定", print:"打印", template_manage:"管理模板", template_publish:"发布模板",
-  printer_configure:"打印机配置", move:"移库", stocktake_entry:"盘点录入", stocktake_approve:"盘点审批", freeze:"冻结",
-  incident:"库存事故", claim_task:"领取任务", execute:"执行检查", instruction_acknowledge:"确认指令", upload_evidence:"上传证据",
-  retest:"复测", exception_manage:"管理异常", finding_translate:"翻译发现", compare_assess:"对比评估", candidate_manage:"候选管理",
-  vault_seal:"封样", callout_manage:"调样管理", policy_manage:"管理政策", contract_manage:"管理合同", lifecycle_manage:"生命周期管理",
-  lifecycle_unfreeze:"解除冻结", submit:"提交", qa_reject:"复核退回", qa_approve:"复核通过", report_publish:"发布报告",
-  facts_read:"查看事实", facts_freeze:"冻结事实", render_enqueue:"排队渲染", locale_supplement:"补充语言版本",
-  templates_read:"查看模板", templates_manage:"管理模板", templates_publish:"发布模板", render_execute:"执行渲染",
-  pick_pack:"拣货打包", quote:"报价", address_edit:"修改地址", dispatch:"发运", handover:"交接", tracking_correct:"纠正轨迹",
-  cost_read:"查看成本", read_customer:"查看客户地址", copy_shipping_text:"复制寄送信息", read_receivables:"查看应收",
-  read_cost_profit:"查看成本利润", manual_receipt_record:"录入人工收款", manual_receipt_verify:"核实人工收款",
-  refund_request:"发起退款", refund_approve:"批准退款", dispute:"争议处理", reconcile:"对账", edit_draft:"编辑草稿",
-  review:"复核", publish_rollback:"发布或回退", configure:"配置", manage_draft:"管理草稿", publish:"发布", fx_manage:"管理汇率",
-  prepare:"准备签收", decide:"裁定", apply:"申请", approve:"审批", control_lease:"控制租约", revoke:"撤销", pair:"配对",
-  control:"控制", release_approve:"放行审批", upload:"上传", annotate:"标注", delete_approve:"删除审批", record:"记录",
-  translate_field:"翻译字段", translate_batch:"批量翻译", review_publish:"审核发布", media_manage:"管理媒体", funnel_read:"查看漏斗",
-  quote_approve:"报价审批", b2b_profile_manage:"管理企业档案", restriction_manage:"管理限制", receiving_code_rotate:"轮换收件码",
-  receiving_code_resolve:"解析收件码", integrations:"集成配置", secrets_rotate:"轮换密钥", outbox_retry:"重试出站消息",
-  backup_run:"执行备份", recovery_approve:"恢复审批", health:"健康监控", test_extract:"试提取", diagnose:"诊断",
-  policy_publish:"发布政策", clock_manage:"管理计时", fee_waive:"费用减免", obligations_manage:"管理应收项目",
-  waiver_approve:"减免审批", reconcile_adjust:"调账",
+const actions: Record<string, [string, string]> = {
+  read: ["查看", "Read"], invite: ["邀请", "Invite"], edit: ["编辑", "Edit"], grant_roles: ["调整角色", "Grant roles"],
+  assign_warehouse: ["分配仓库", "Assign warehouse"], disable: ["停用", "Disable"],
+  revoke_session: ["撤销会话", "Revoke session"], recover: ["安全恢复", "Recover"], manual_quote: ["人工报价", "Manual quote"],
+  scope_change: ["变更范围", "Scope change"], instructions_manage: ["管理追加指令", "Manage instructions"],
+  instructions_apply: ["执行指令", "Apply instructions"], instructions_propose: ["提出指令", "Propose instructions"],
+  instructions_fee_waive: ["减免指令费用", "Waive instruction fee"], cancel: ["取消", "Cancel"],
+  manage: ["管理", "Manage"], read_pii: ["查看个人信息", "Read PII"], export: ["导出", "Export"],
+  read_own: ["查看本人消息", "Read own messages"], read_scoped: ["按范围查看", "Read scoped"], send: ["发送", "Send"],
+  broadcast: ["广播", "Broadcast"], templates: ["维护模板", "Manage templates"], intake: ["实收", "Intake"],
+  identify: ["核身", "Identify"], sampling: ["抽样", "Sampling"], task_compile: ["生成任务", "Compile tasks"],
+  receiving_exception: ["收货异常", "Receiving exception"], claim_decide: ["认领裁定", "Decide claim"],
+  print: ["打印", "Print"], template_manage: ["管理模板", "Manage template"], template_publish: ["发布模板", "Publish template"],
+  printer_configure: ["打印机配置", "Configure printer"], move: ["移库", "Move"], stocktake_entry: ["盘点录入", "Stocktake entry"],
+  stocktake_approve: ["盘点审批", "Approve stocktake"], freeze: ["冻结", "Freeze"], incident: ["库存事故", "Inventory incident"],
+  claim_task: ["领取任务", "Claim task"], execute: ["执行检查", "Execute inspection"],
+  instruction_acknowledge: ["确认指令", "Acknowledge instruction"], upload_evidence: ["上传证据", "Upload evidence"],
+  retest: ["复测", "Retest"], exception_manage: ["管理异常", "Manage exception"], finding_translate: ["翻译发现", "Translate findings"],
+  compare_assess: ["对比评估", "Assess comparison"], candidate_manage: ["候选管理", "Manage candidates"],
+  vault_seal: ["封样", "Seal vault"], callout_manage: ["调样管理", "Manage callouts"], policy_manage: ["管理政策", "Manage policy"],
+  contract_manage: ["管理合同", "Manage contract"], lifecycle_manage: ["生命周期管理", "Manage lifecycle"],
+  lifecycle_unfreeze: ["解除冻结", "Unfreeze lifecycle"], submit: ["提交", "Submit"], qa_reject: ["复核退回", "QA reject"],
+  qa_approve: ["复核通过", "QA approve"], report_publish: ["发布报告", "Publish report"], facts_read: ["查看事实", "Read facts"],
+  facts_freeze: ["冻结事实", "Freeze facts"], render_enqueue: ["排队渲染", "Enqueue render"],
+  locale_supplement: ["补充语言版本", "Add locale supplement"], templates_read: ["查看模板", "Read templates"],
+  templates_manage: ["管理模板", "Manage templates"], templates_publish: ["发布模板", "Publish templates"],
+  render_execute: ["执行渲染", "Execute render"], pick_pack: ["拣货打包", "Pick & pack"], quote: ["报价", "Quote"],
+  address_edit: ["修改地址", "Edit address"], dispatch: ["发运", "Dispatch"], handover: ["交接", "Handover"],
+  tracking_correct: ["纠正轨迹", "Correct tracking"], cost_read: ["查看成本", "Read costs"],
+  read_customer: ["查看客户地址", "Read customer address"], copy_shipping_text: ["复制寄送信息", "Copy shipping instructions"],
+  read_receivables: ["查看应收", "Read receivables"], read_cost_profit: ["查看成本利润", "Read cost & profit"],
+  manual_receipt_record: ["录入人工收款", "Record manual receipt"], manual_receipt_verify: ["核实人工收款", "Verify manual receipt"],
+  refund_request: ["发起退款", "Request refund"], refund_approve: ["批准退款", "Approve refund"],
+  dispute: ["争议处理", "Handle dispute"], reconcile: ["对账", "Reconcile"], edit_draft: ["编辑草稿", "Edit draft"],
+  review: ["复核", "Review"], publish_rollback: ["发布或回退", "Publish or roll back"], configure: ["配置", "Configure"],
+  manage_draft: ["管理草稿", "Manage draft"], publish: ["发布", "Publish"], fx_manage: ["管理汇率", "Manage FX rates"],
+  prepare: ["准备签收", "Prepare"], decide: ["裁定", "Decide"], apply: ["申请", "Apply"], approve: ["审批", "Approve"],
+  control_lease: ["控制租约", "Control lease"], revoke: ["撤销", "Revoke"], pair: ["配对", "Pair"], control: ["控制", "Control"],
+  release_approve: ["放行审批", "Approve release"], upload: ["上传", "Upload"], annotate: ["标注", "Annotate"],
+  delete_approve: ["删除审批", "Approve deletion"], record: ["记录", "Record"], translate_field: ["翻译字段", "Translate field"],
+  translate_batch: ["批量翻译", "Batch translate"], review_publish: ["审核发布", "Review & publish"],
+  media_manage: ["管理媒体", "Manage media"], funnel_read: ["查看漏斗", "Read funnel"], quote_approve: ["报价审批", "Approve quote"],
+  b2b_profile_manage: ["管理企业档案", "Manage B2B profile"], restriction_manage: ["管理限制", "Manage restrictions"],
+  receiving_code_rotate: ["轮换收件码", "Rotate receiving code"], receiving_code_resolve: ["解析收件码", "Resolve receiving code"],
+  integrations: ["集成配置", "Integrations"], secrets_rotate: ["轮换密钥", "Rotate secrets"],
+  outbox_retry: ["重试出站消息", "Retry outbox"], backup_run: ["执行备份", "Run backup"],
+  recovery_approve: ["恢复审批", "Approve recovery"], health: ["健康监控", "Health monitoring"],
+  test_extract: ["试提取", "Test extract"], diagnose: ["诊断", "Diagnose"], policy_publish: ["发布政策", "Publish policy"],
+  clock_manage: ["管理计时", "Manage clocks"], fee_waive: ["费用减免", "Waive fee"],
+  obligations_manage: ["管理应收项目", "Manage obligations"], waiver_approve: ["减免审批", "Approve waiver"],
+  reconcile_adjust: ["调账", "Reconcile adjustment"],
 };
-function permission(code:string, l:Locale) {
+function permission(code: string, l: Locale) {
   const [area, action] = code.split(".");
-  return l(areas[area] || area,area.replaceAll("_"," ")) + " · " + l(actions[action] || action,action.replaceAll("_"," "));
+  const areaPair = areas[area];
+  const actionPair = actions[action];
+  return (areaPair ? l(...areaPair) : area.replaceAll("_", " ")) + " · " + (actionPair ? l(...actionPair) : action.replaceAll("_", " "));
 }
 function label(role:Row, l:Locale) {
   if (role.is_system_preset) return l("系统预置","System");
@@ -54,6 +86,7 @@ function label(role:Row, l:Locale) {
 }
 
 export function RolesDesk({hub}: {hub:StaffHub}) {
+  useLocale();
   const {l,roles,roleName} = hub;
   const [create,setCreate] = useState<Row|null>(null), [message,setMessage] = useState(""), [query,setQuery] = useState("");
   const search=useSearchParams();
@@ -140,7 +173,7 @@ function RoleDraft({hub,onDone,template,revision,cancel}:{
         const rows=matches.filter(p=>p.domain===domain), keys=rows.map(p=>p.code);
         const count=keys.filter(k=>codes.includes(k)).length;
         return <details key={domain} open={!!filter || undefined}>
-          <summary>{l(areas[domain] ?? domain,domain)} · {count}/{keys.length}</summary>
+          <summary>{areas[domain] ? l(...areas[domain]) : domain} · {count}/{keys.length}</summary>
           <button type="button" className="button sm" onClick={()=>toggle(keys,count!==keys.length)}>
             {count===keys.length ? l("取消本组所示权限","Clear visible grants") : l("选中本组所示权限","Select visible grants")}
           </button>

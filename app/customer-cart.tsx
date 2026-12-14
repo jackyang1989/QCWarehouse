@@ -767,12 +767,12 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
       setStep(1);
       setNotice(
         res.idempotent_replay
-          ? zh
+          ? (zh
             ? "该匿名草稿此前已完成恢复，已加载原购物车。"
-            : "This anonymous draft was already claimed; loaded your restored cart."
-          : zh
+            : "This anonymous draft was already claimed; loaded your restored cart.")
+          : (zh
             ? "匿名估价草稿已安全恢复至购物车，所有服务组、模块与数量均已按最新权威价格重新核价。"
-            : "Anonymous estimate draft restored to your cart and repriced against the live catalog.",
+            : "Anonymous estimate draft restored to your cart and repriced against the live catalog."),
       );
       const cartsListRes = await request("/me/commerce/carts").catch(() => ({ carts: [] }));
       if (Array.isArray(cartsListRes?.carts)) {
@@ -891,12 +891,12 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
       const skipped = Array.isArray(res.skipped_unavailable_modules) ? res.skipped_unavailable_modules : [];
       setNotice(
         skipped.length > 0
-          ? zh
+          ? (zh
             ? `已按最新目录与现行价格加入购物车；已自动跳过暂不可用模块：${skipped.join(", ")}`
-            : `Re-added with live pricing; skipped unavailable modules: ${skipped.join(", ")}`
-          : zh
+            : `Re-added with live pricing; skipped unavailable modules: ${skipped.join(", ")}`)
+          : (zh
             ? "已从历史商品按最新目录与现行价格加入购物车。"
-            : "Added from Product History and repriced using current active schedule.",
+            : "Added from Product History and repriced using current active schedule."),
       );
     } catch (e) {
       setErr(
@@ -1135,12 +1135,12 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
       }
       setNotice(
         res.state === "paid"
-          ? zh
+          ? (zh
             ? `订单 ${res.order_public_no} 已到账，可前往寄送样品。`
-            : `Order ${res.order_public_no} payment confirmed; Send Your Items is unlocked.`
-          : zh
+            : `Order ${res.order_public_no} payment confirmed; Send Your Items is unlocked.`)
+          : (zh
             ? `订单 ${res.order_public_no} 已创建并锁价，等待完成支付。`
-            : `Order ${res.order_public_no} created with frozen quote and awaiting payment confirmation.`,
+            : `Order ${res.order_public_no} created with frozen quote and awaiting payment confirmation.`),
       );
     } catch (e) {
       if (
@@ -1633,10 +1633,10 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                   onClick={() => void handleExecuteClaim()}
                 >
                   {claimBusy
-                    ? zh ? "正在处理认领…" : "Claiming draft…"
+                    ? (zh ? "正在处理认领…" : "Claiming draft…")
                     : discontinuedAction === "manual_quote_handoff"
-                      ? zh ? "保留草稿并前往人工询价 →" : "Preserve Draft & Request Manual Quote →"
-                      : zh ? "确认恢复到正式购物车 →" : "Confirm & Restore Into Cart →"}
+                      ? (zh ? "保留草稿并前往人工询价 →" : "Preserve Draft & Request Manual Quote →")
+                      : (zh ? "确认恢复到正式购物车 →" : "Confirm & Restore Into Cart →")}
                 </button>
               </div>
             </>
@@ -1658,9 +1658,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
           aria-expanded={mobileSummaryOpen}
         >
           {mobileSummaryOpen
-            ? zh
-              ? "收起商业摘要"
-              : "Hide Commercial Summary"
+            ? (zh ? "收起商业摘要" : "Hide Commercial Summary")
             : `${zh ? "查看商业摘要" : "View Commercial Summary"} · ${fmtUsd(displayTotalCents, locale, displayManualQuote)}`}
         </button>
         {mobileSummaryOpen && <div style={{ marginTop: 12 }}>{summaryPanelContent}</div>}
@@ -1711,12 +1709,8 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                             onClick={() => void addFromHistory(h.id)}
                           >
                             {h.current_sellable
-                              ? zh
-                                ? "加入购物车"
-                                : "Add to Cart"
-                              : zh
-                                ? "类目未开放"
-                                : "Unavailable"}
+                              ? (zh ? "加入购物车" : "Add to Cart")
+                              : (zh ? "类目未开放" : "Unavailable")}
                           </button>
                         </div>
                       ))
@@ -2110,12 +2104,8 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                           }
                         >
                           {covVisible
-                            ? zh
-                              ? "收起逐模块覆盖件数设置"
-                              : "Hide per-module coverage"
-                            : zh
-                              ? "自定义加项抽检件数"
-                              : "Customize quantity"}
+                            ? (zh ? "收起逐模块覆盖件数设置" : "Hide per-module coverage")
+                            : (zh ? "自定义加项抽检件数" : "Customize quantity")}
                         </button>
                       </div>
                     )}
@@ -2251,7 +2241,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                   {[
                     ["en", "English"],
                     ["zh", "简体中文"],
-                    ["both", zh ? "双语各一份 (Both)" : "Both (English + 简体中文)"],
+                    ["both", zh ? "双语各一份 (Both)" : "Both (English + Simplified Chinese)"],
                   ].map(([val, label]) => (
                     <label key={val} className="row small" style={{ gap: 6 }}>
                       <input

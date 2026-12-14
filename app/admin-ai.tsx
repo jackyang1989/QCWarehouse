@@ -199,8 +199,8 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
                   {isSuperAdmin && (
                     <>
                       <Action sm run={async () => { const res = await request(`/staff/admin/ai/instances/${r.id}/probe`, "POST", {}) as { probe: { summary: string } }; setBanner(res.probe.summary); reloadAll(); }}>{copy("Test connection", "测试连接")}</Action>
-                      <Action sm run={async () => { await request(`/staff/admin/ai/instances/${r.id}/approve`, "POST", {}); setBanner("实例已通过 SoD 审批"); reloadAll(); }}>{copy("Approve provider", "审核实例")}</Action>
-                      <Action sm run={async () => { await request(`/staff/admin/ai/instances/${r.id}/models/sync`, "POST", {}); setBanner("已完成模型列表同步尝试"); reloadAll(); }}>{copy("Fetch models", "获取模型")}</Action>
+                      <Action sm run={async () => { await request(`/staff/admin/ai/instances/${r.id}/approve`, "POST", {}); setBanner(copy("Provider instance approved via SoD.", "实例已通过 SoD 审批")); reloadAll(); }}>{copy("Approve provider", "审核实例")}</Action>
+                      <Action sm run={async () => { await request(`/staff/admin/ai/instances/${r.id}/models/sync`, "POST", {}); setBanner(copy("Model sync attempt completed.", "已完成模型列表同步尝试")); reloadAll(); }}>{copy("Fetch models", "获取模型")}</Action>
                     </>
                   )}
                 </div>,
@@ -325,8 +325,8 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
                   <button type="button" className="button sm" onClick={() => setSelectedModelId(String(r.id))}>{copy("Configure", "配置此实例")}</button>
                   {isSuperAdmin && (
                     <>
-                      <Action sm run={async () => { const res = await request(`/staff/admin/ai/models/${r.id}/test`, "POST", { target_locale: "zh-CN" }) as { ok: boolean }; setBanner(res.ok ? "合成句结构化翻译测试通过" : "合成测试未通过，请查调用日志"); reloadAll(); }}>{copy("Test on synthetic text", "合成测试")}</Action>
-                      <Action sm run={async () => { await request(`/staff/admin/ai/models/${r.id}/approve`, "POST", {}); setBanner("模型已通过 SoD 审批"); reloadAll(); }}>{copy("Approve model", "审批模型")}</Action>
+                      <Action sm run={async () => { const res = await request(`/staff/admin/ai/models/${r.id}/test`, "POST", { target_locale: "zh-CN" }) as { ok: boolean }; setBanner(res.ok ? copy("Synthetic translation test passed.", "合成句结构化翻译测试通过") : copy("Synthetic test failed; check audit log.", "合成测试未通过，请查调用日志")); reloadAll(); }}>{copy("Test on synthetic text", "合成测试")}</Action>
+                      <Action sm run={async () => { await request(`/staff/admin/ai/models/${r.id}/approve`, "POST", {}); setBanner(copy("Model approved via SoD.", "模型已通过 SoD 审批")); reloadAll(); }}>{copy("Approve model", "审批模型")}</Action>
                     </>
                   )}
                 </div>,
@@ -395,22 +395,31 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
         <div className="stack">
           <Panel title={copy("Model routing by translation purpose", "9 大业务用途主备模型路由与生效版本")}>
             <Table
-              headers={["用途代码", "版本", "自动开启", "高风险确认", "主实例/模型", "备用实例/模型", "状态", "操作"]}
+              headers={[
+                copy("Use case", "用途代码"),
+                copy("Version", "版本"),
+                copy("Auto enabled", "自动开启"),
+                copy("Human review gate", "高风险确认"),
+                copy("Primary instance / model", "主实例/模型"),
+                copy("Fallback instance / model", "备用实例/模型"),
+                copy("Status", "状态"),
+                copy("Actions", "操作"),
+              ]}
               empty={copy("No routes are published. Manual translation remains available.", "暂未发布任何用途路由（所有页面均保持手工路径或人工译文兜底）")}
               rows={routeRows.map((r) => [
                 <span key="pc">{purposeLabel(String(r.purpose_code))}</span>,
                 `v${r.version}`,
-                r.auto_enabled ? "开启" : "关闭",
-                r.requires_human_confirmation ? "必须人工确认" : "低风险可配",
+                r.auto_enabled ? copy("On", "开启") : copy("Off", "关闭"),
+                r.requires_human_confirmation ? copy("Required", "必须人工确认") : copy("Low-risk configurable", "低风险可配"),
                 <span key="pm">{String(r.primary_instance_key)} / <code>{String(r.primary_model_key)}</code></span>,
-                r.fallback_instance_key ? `${String(r.fallback_instance_key)} / ${String(r.fallback_model_key)}` : "无备用",
-                <Tag key="st" tone={r.status === "published" ? "green" : r.status === "draft" ? "yellow" : "gray"}>{String(r.status)}</Tag>,
+                r.fallback_instance_key ? `${String(r.fallback_instance_key)} / ${String(r.fallback_model_key)}` : copy("None", "无备用"),
+                <Tag key="st" tone={r.status === "published" ? "green" : r.status === "draft" ? "yellow" : "gray"}>{stateLabel(r.status)}</Tag>,
                 <div key="act" className="row flexwrap" style={{ gap: 6 }}>
                   {isSuperAdmin && r.status === "draft" && (
-                    <Action sm run={async () => { await request(`/staff/admin/ai/routes/${r.id}/publish`, "POST", {}); setBanner("路由已发布生效"); reloadAll(); }}>{copy("Publish", "发布")}</Action>
+                    <Action sm run={async () => { await request(`/staff/admin/ai/routes/${r.id}/publish`, "POST", {}); setBanner(copy("Route published.", "路由已发布生效")); reloadAll(); }}>{copy("Publish", "发布")}</Action>
                   )}
                   {isSuperAdmin && (r.status === "deprecated" || r.status === "rolled_back") && (
-                    <Action sm run={async () => { await request(`/staff/admin/ai/routes/${r.id}/rollback`, "POST", {}); setBanner("已回滚至该路由配置并生成新版本号"); reloadAll(); }}>{copy("Restore this version", "回滚至此版")}</Action>
+                    <Action sm run={async () => { await request(`/staff/admin/ai/routes/${r.id}/rollback`, "POST", {}); setBanner(copy("Rolled back route to a new version.", "已回滚至该路由配置并生成新版本号")); reloadAll(); }}>{copy("Restore this version", "回滚至此版")}</Action>
                   )}
                 </div>,
               ])}
@@ -439,7 +448,7 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
                       high_risk_purpose: reqConfirm,
                       auto_enabled: text(fd, "auto_enabled") === "1",
                     });
-                    setBanner("已创建用途路由草稿（高风险用途发布前须通过零事实错误双语评测与人工 QA）");
+                    setBanner(copy("Routing draft created (high-risk use cases require zero-fact-error evaluation and QA before publishing).", "已创建用途路由草稿（高风险用途发布前须通过零事实错误双语评测与人工 QA）"));
                     reloadAll();
                   }}
                 >
@@ -475,11 +484,11 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
                     const res = await request("/staff/admin/ai/cache/invalidate", "POST", {
                       tenant_scope_key: text(fd, "tenant_scope_key"),
                     }) as { invalidated_count: number };
-                    setBanner(`已失效 ${res.invalidated_count} 条租户翻译缓存`);
+                    setBanner(copy(`Invalidated ${res.invalidated_count} tenant cache entries.`, `已失效 ${res.invalidated_count} 条租户翻译缓存`));
                     reloadAll();
                   }}
                 >
-                  <label>{copy("Tenant scope", "租户作用域 Key")} <input name="tenant_scope_key" required defaultValue="internal:staff" placeholder="org:<uuid> 或 internal:staff" /></label>
+                  <label>{copy("Tenant scope", "租户作用域 Key")} <input name="tenant_scope_key" required defaultValue="internal:staff" placeholder={copy("org:<uuid> or internal:staff", "org:<uuid> 或 internal:staff")} /></label>
                 </Form>
               </Panel>
             </div>
@@ -492,24 +501,24 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
           <Panel title={copy("Prompt versions by use case", "用途级不可变提示词模板与语义防护规则")}>
             {isSuperAdmin && (
               <div style={{ marginBottom: 10 }}>
-                <Action sm run={async () => { await request("/staff/admin/ai/prompts/seed", "POST", {}); setBanner("已初始化 9 个默认业务用途提示词草稿"); reloadAll(); }}>{copy("Create default prompt drafts", "初始化 9 用途默认提示词")}</Action>
+                <Action sm run={async () => { await request("/staff/admin/ai/prompts/seed", "POST", {}); setBanner(copy("Default prompt drafts initialized for 9 use cases.", "已初始化 9 个默认业务用途提示词草稿")); reloadAll(); }}>{copy("Create default prompt drafts", "初始化 9 用途默认提示词")}</Action>
               </div>
             )}
             <Table
-              headers={["用途", "版本", "标题", "Schema", "状态", "操作"]}
+              headers={[copy("Use case", "用途"), copy("Version", "版本"), copy("Title", "标题"), "Schema", copy("Status", "状态"), copy("Actions", "操作")]}
               empty={copy("No prompt templates.", "暂无提示词模板")}
               rows={promptRows.map((r) => [
                 <span key="pc">{purposeLabel(String(r.purpose_code))}</span>,
                 `v${r.version}`,
                 String(r.title ?? ""),
                 String(r.output_schema_version ?? "v1"),
-                <Tag key="st" tone={r.status === "published" ? "green" : r.status === "draft" ? "yellow" : "gray"}>{String(r.status)}</Tag>,
+                <Tag key="st" tone={r.status === "published" ? "green" : r.status === "draft" ? "yellow" : "gray"}>{stateLabel(r.status)}</Tag>,
                 <div key="act" className="row flexwrap" style={{ gap: 6 }}>
                   {isSuperAdmin && r.status === "draft" && (
-                    <Action sm run={async () => { await request(`/staff/admin/ai/prompts/${r.id}/publish`, "POST", {}); setBanner("提示词版本已发布"); reloadAll(); }}>{copy("Publish", "发布")}</Action>
+                    <Action sm run={async () => { await request(`/staff/admin/ai/prompts/${r.id}/publish`, "POST", {}); setBanner(copy("Prompt version published.", "提示词版本已发布")); reloadAll(); }}>{copy("Publish", "发布")}</Action>
                   )}
                   {isSuperAdmin && (r.status === "deprecated" || r.status === "rolled_back") && (
-                    <Action sm run={async () => { await request(`/staff/admin/ai/prompts/${r.id}/rollback`, "POST", {}); setBanner("已回滚提示词并生成新发布版本"); reloadAll(); }}>{copy("Restore this version", "回滚至此版")}</Action>
+                    <Action sm run={async () => { await request(`/staff/admin/ai/prompts/${r.id}/rollback`, "POST", {}); setBanner(copy("Prompt rolled back to a new published version.", "已回滚提示词并生成新发布版本")); reloadAll(); }}>{copy("Restore this version", "回滚至此版")}</Action>
                   )}
                 </div>,
               ])}
@@ -519,7 +528,7 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
           {isSuperAdmin && (
             <Panel title={copy("New prompt draft", "新增不可变提示词模板草稿")}>
               <Form
-                label="创建提示词草稿"
+                label={copy("Create prompt draft", "创建提示词草稿")}
                 run={async (fd) => {
                   await request("/staff/admin/ai/prompts", "POST", {
                     purpose_code: text(fd, "purpose_code"),
@@ -527,7 +536,7 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
                     semantic_guidance: text(fd, "semantic_guidance"),
                     allowed_variables: text(fd, "allowed_variables").split(",").map((s) => s.trim()).filter(Boolean),
                   });
-                  setBanner("已创建提示词草稿（需另一管理员 SoD 发布）");
+                  setBanner(copy("Prompt draft created (requires another admin via SoD to publish).", "已创建提示词草稿（需另一管理员 SoD 发布）"));
                   reloadAll();
                 }}
               >
@@ -549,7 +558,7 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
         <div className="stack">
           <Panel title={copy("Professional glossary", "专业双语术语词典（先术语，严禁 AI 自审）")}>
             <Table
-              headers={["术语域", "Key", "源词", "目标译法", "来源", "状态", "操作"]}
+              headers={[copy("Domain", "术语域"), "Key", copy("Source term", "源词"), copy("Target wording", "目标译法"), copy("Author", "来源"), copy("Status", "状态"), copy("Actions", "操作")]}
               empty={copy("No professional terms recorded.", "暂无专业术语记录")}
               rows={glossaryRows.map((r) => [
                 String(r.domain),
@@ -557,9 +566,9 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
                 `${String(r.source_locale)}: ${String(r.source_term)}`,
                 `${String(r.target_locale)}: ${String(r.target_term)}`,
                 <Tag key="ak" tone={r.author_kind === "ai_draft" ? "yellow" : "blue"}>{String(r.author_kind)}</Tag>,
-                <Tag key="st" tone={r.status === "approved" ? "green" : "yellow"}>{String(r.status)}</Tag>,
+                <Tag key="st" tone={r.status === "approved" ? "green" : "yellow"}>{stateLabel(r.status)}</Tag>,
                 r.status === "draft" && (actor.kind === "staff" && (actor.roles.includes("reviewer") || actor.roles.includes("super_admin"))) ? (
-                  <Action sm run={async () => { await request(`/staff/admin/ai/glossary/${r.id}/approve`, "POST", {}); setBanner("术语已审批生效"); reloadAll(); }}>{copy("Approve", "审批")}</Action>
+                  <Action sm run={async () => { await request(`/staff/admin/ai/glossary/${r.id}/approve`, "POST", {}); setBanner(copy("Glossary term approved.", "术语已审批生效")); reloadAll(); }}>{copy("Approve", "审批")}</Action>
                 ) : null,
               ])}
             />
@@ -567,7 +576,7 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
 
           <Panel title={copy("Add a glossary term for independent review", "录入专业双语术语条目（须由独立审核员 SoD 批准）")}>
             <Form
-              label="保存术语草稿"
+              label={copy("Save glossary draft", "保存术语草稿")}
               run={async (fd) => {
                 await request("/staff/admin/ai/glossary", "POST", {
                   domain: text(fd, "domain") || "apparel_qc",
@@ -579,7 +588,7 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
                   disallowed_translations: text(fd, "disallowed_translations").split(",").map((s) => s.trim()).filter(Boolean),
                   author_kind: text(fd, "author_kind") || "human",
                 });
-                setBanner("术语草稿已保存，等待另一审核人审批生效");
+                setBanner(copy("Glossary draft saved; awaiting another reviewer.", "术语草稿已保存，等待另一审核人审批生效"));
                 reloadAll();
               }}
             >
@@ -591,7 +600,7 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
                   <option value="en-US">en-US</option>
                 </select>
               </label>
-              <label>{copy("Source term", "源术语")} <input name="source_term" required placeholder="平铺半胸宽" /></label>
+              <label>{copy("Source term", "源术语")} <input name="source_term" required placeholder={copy("e.g. Half flat chest width", "如：平铺半胸宽")} /></label>
               <label>{copy("Target language", "目标语言")}
                 <select name="target_locale" defaultValue="en-US">
                   <option value="en-US">en-US</option>
@@ -616,11 +625,11 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
           <Panel title={copy("Bilingual translation evaluations", "专业双语测试语料与回归评测门禁（事实错误零容忍）")}>
             {isSuperAdmin && (
               <div style={{ marginBottom: 10 }}>
-                <Action sm run={async () => { await request("/staff/admin/ai/evals/seed", "POST", {}); setBanner("已载入默认服装质检双语测试语料"); reloadAll(); }}>{copy("Load synthetic evaluation cases", "载入默认双语评测语料")}</Action>
+                <Action sm run={async () => { await request("/staff/admin/ai/evals/seed", "POST", {}); setBanner(copy("Default apparel bilingual evaluation cases loaded.", "已载入默认服装质检双语测试语料")); reloadAll(); }}>{copy("Load synthetic evaluation cases", "载入默认双语评测语料")}</Action>
               </div>
             )}
             <Table
-              headers={["用途", "用例数", "守护通过", "事实错误数", "自动判定", "人工QA", "记录时间", "QA审批"]}
+              headers={[copy("Use case", "用途"), copy("Cases", "用例数"), copy("Guards passed", "守护通过"), copy("Fact errors", "事实错误数"), copy("Automated", "自动判定"), copy("Human QA", "人工QA"), copy("Recorded at", "记录时间"), copy("QA actions", "QA审批")]}
               empty={copy("No evaluation runs.", "暂无双语评测运行记录")}
               rows={evalRunRows.map((r) => [
                 <span key="pc">{purposeLabel(String(r.purpose_code))}</span>,

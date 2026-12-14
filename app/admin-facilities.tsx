@@ -181,7 +181,7 @@ function Facility({l,actor,site,sites,superAdmin,name,path,reloadSites}: Omit<Fa
       }
     }
     const message:FacilityText = Array.isArray(result.added) && Array.isArray(result.skipped) ?
-      ["新增库位 "+result.added.length+"，已跳过重复编码 "+result.skipped.length,"New bins: "+result.added.length+", duplicate codes skipped: "+result.skipped.length] :
+      [`新增库位 ${result.added.length}，已跳过重复编码 ${result.skipped.length}`,`New bins: ${result.added.length}, duplicate codes skipped: ${result.skipped.length}`] :
       result?.status==="discrepancy" ? ["收货差异已登记，需核对调拨单。","Receipt discrepancy recorded. Review the transfer."] :
       result?.transfer_no ? [result.transfer_no,result.transfer_no] :
       result?.request?.request_status==="pending" ? ["已提交申请，待审批。尚未授权。","Request submitted. Access is pending, not granted."] :

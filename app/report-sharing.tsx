@@ -376,7 +376,7 @@ function sharedReading(key:string, value:unknown, unit:unknown, zh:boolean, publ
     return {title:zh?"请在完整报告中查看该测量项":"See full report for this measurement",
       value:value==null ? null : seeReport,unit:null};
   }
-  const display=typeof value==="boolean" ? (zh ? value?"是":"否" : value?"Yes":"No")
+  const display=typeof value==="boolean" ? (value ? (zh ? "是" : "Yes") : (zh ? "否" : "No"))
     : typeof value==="string" || typeof value==="number" ? String(value) : null;
   const known=dimension==="mass" ? unit==="g" : unit==="g/m²" || unit==="g/m2";
   return {title,value:display,unit:fixedMass && numeric && !known ? zh?"单位待核实":"Unit unverified"

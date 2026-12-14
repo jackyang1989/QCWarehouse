@@ -29,9 +29,21 @@ import { AdminKnowledgeDesk } from "../app/admin-knowledge";
 import { AdminInstructionsDesk } from "../app/admin-instructions";
 import { AdminOcrDesk } from "../app/admin-ocr";
 import { WarehousePackingDesk } from "../app/warehouse-packing";
+import { AdminAiDesk } from "../app/admin-ai";
+import { AdminTranslationsDesk } from "../app/admin-translations";
+import { AdminStoragePolicyDesk } from "../app/admin-storage-policy";
+import { ScopeReview } from "../app/scope-review";
+import { AdminWebsiteDesk } from "../app/admin-website";
+import { AdminWhatsAppDesk } from "../app/admin-whatsapp-desk";
+import { RegionAdministration } from "../app/admin-region-desk";
+import { AdminGoldenDesk } from "../app/admin-golden-desk";
+import { PublicShippingCalculator } from "../app/public-shipping-calculator";
+import { CustomerCase } from "../app/ticket-desk";
+import { InternalWorkspaceFooter, SiteFooter, WorkspaceNavigation } from "../app/chrome";
 
 const TEST_ACTOR = {
   id: "00000000-0000-0000-0000-000000000001",
+  kind: "staff",
   email: "admin@test.local",
   display_name: "Test Admin",
   role: "super_admin",
@@ -91,6 +103,20 @@ const CASES: Array<{ name: string; build: () => ReactElement }> = [
   { name: "AdminInstructionsDesk (admin-instructions)", build: () => createElement(AdminInstructionsDesk, { actor: TEST_ACTOR }) },
   { name: "AdminOcrDesk (admin-ocr)", build: () => createElement(AdminOcrDesk, { actor: TEST_ACTOR }) },
   { name: "WarehousePackingDesk (warehouse-packing)", build: () => createElement(WarehousePackingDesk, { actor: TEST_ACTOR }) },
+  { name: "AdminAiDesk (admin-ai)", build: () => createElement(AdminAiDesk, { actor: TEST_ACTOR }) },
+  { name: "AdminTranslationsDesk (admin-translations)", build: () => createElement(AdminTranslationsDesk, { actor: TEST_ACTOR }) },
+  { name: "AdminStoragePolicyDesk (admin-storage-policy)", build: () => createElement(AdminStoragePolicyDesk, { actor: TEST_ACTOR }) },
+  { name: "ScopeReview (customer mode)", build: () => createElement(ScopeReview, { orderId: "00000000-0000-0000-0000-000000000001", staff: false, onSave: () => {} }) },
+  { name: "ScopeReview (staff mode)", build: () => createElement(ScopeReview, { orderId: "00000000-0000-0000-0000-000000000001", staff: true, onSave: () => {} }) },
+  { name: "AdminWebsiteDesk (admin-website)", build: () => createElement(AdminWebsiteDesk, { actor: TEST_ACTOR }) },
+  { name: "AdminWhatsAppDesk (admin-whatsapp-desk)", build: () => createElement(AdminWhatsAppDesk, { demo: false }) },
+  { name: "RegionAdministration (admin-region-desk)", build: () => createElement(RegionAdministration, { actor: TEST_ACTOR }) },
+  { name: "AdminGoldenDesk (admin-golden-desk)", build: () => createElement(AdminGoldenDesk, { actor: TEST_ACTOR }) },
+  { name: "PublicShippingCalculator (public-shipping-calculator)", build: () => createElement(PublicShippingCalculator) },
+  { name: "CustomerCase (ticket-desk)", build: () => createElement(CustomerCase, { id: "00000000-0000-0000-0000-000000000001" }) },
+  { name: "SiteFooter (chrome)", build: () => createElement(SiteFooter) },
+  { name: "InternalWorkspaceFooter (chrome)", build: () => createElement(InternalWorkspaceFooter, { area: "admin" }) },
+  { name: "WorkspaceNavigation (chrome)", build: () => createElement(WorkspaceNavigation, { area: "warehouse", title: "Warehouse", links: [["/wh/execute", "Execute"]], path: "/wh/execute" }) },
 ];
 
 for (const entry of CASES) {

@@ -221,7 +221,7 @@ function TemplateForm({data,l,demo,template,done}:ManageProps & {template?:Row})
   }}>
     <div className="admin-kv-grid">
       <label>{l("模板名称","Template name")}<input required pattern="[a-z0-9_]{2,120}" name="name" readOnly={!!template} defaultValue={template?.template_name??""}/></label>
-      <label>{l("语言","Locale")}<select name="locale" disabled={!!template} defaultValue={template?.locale??"en_US"}><option value="en_US">English</option><option value="zh_CN">简体中文</option></select></label>
+      <label>{l("语言","Locale")}<select name="locale" disabled={!!template} defaultValue={template?.locale??"en_US"}><option value="en_US">English</option><option value="zh_CN">{l("简体中文","Simplified Chinese")}</option></select></label>
       <label>{l("类别","Category")}<select name="category" defaultValue={template?.category??"UTILITY"}>
         {["UTILITY","AUTHENTICATION","MARKETING"].map(n=><option key={n} value={n}>{label(n,l)}</option>)}</select></label>
       <label>{l("供应商状态","Provider status")}<select name="state" value={status} onChange={e=>select(e.target.value)}>

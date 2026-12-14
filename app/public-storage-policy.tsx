@@ -74,8 +74,8 @@ function PublicStoragePolicyContent() {
           <div className="row flexwrap" style={{ gap: 12, marginBottom: 12 }}>
             <Tag tone={policy.is_published_policy ? "green" : "yellow"}>
               {policy.is_published_policy
-                ? isZh ? "已批准正式政策" : "Published Policy"
-                : isZh ? "待批准预设基线" : "Pending Formal Approval Baseline"}
+                ? (isZh ? "已批准正式政策" : "Published Policy")
+                : (isZh ? "待批准预设基线" : "Pending Formal Approval Baseline")}
             </Tag>
             <span>{isZh ? `普通检验免费期：${policy.ordinary_free_days} 自然日` : `Ordinary Free Window: ${policy.ordinary_free_days} calendar days`}</span>
             <span>{isZh ? `大货免费期：${policy.bulk_free_days} 自然日` : `Bulk Free Window: ${policy.bulk_free_days} calendar days`}</span>

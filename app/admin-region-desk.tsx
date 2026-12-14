@@ -92,7 +92,7 @@ function RegionReference({save}: {save:Save}) {
         }}>
           {edit.id ? <p>{l("停止使用此别名匹配新地址","Stop matching new addresses to this alias")}: {edit.alias_text}</p> :
             <><Field name="name" label={l("别名","Alias")}/><Select name="kind" label={l("类型","Type")} choices={aliases.map(([id,zh,en])=>({id,label:l(zh,en)}))}/>
-              <Select name="locale" label={l("语言","Language")} value="zh-CN" choices={[{id:"zh-CN",label:"中文"},{id:"en-US",label:"English"}]}/>
+              <Select name="locale" label={l("语言","Language")} value="zh-CN" choices={[{id:"zh-CN",label:l("中文","Chinese (zh-CN)")},{id:"en-US",label:"English"}]}/>
               <Field name="source" label={l("来源依据","Source or reference")}/></>}
         </Form>
       </ModalDrawer>}

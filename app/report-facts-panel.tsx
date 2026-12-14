@@ -153,8 +153,8 @@ export function InspectionReportActions({tasks,actor,reload}:{tasks:Row[];actor:
             },idempotencyKey);
             const br=result.business_report;
             const missing=result.variants.some((v:Row)=>v.render_status==="pending_translation");
-            setMessage(br.report_code+" · "+(result.reused_facts?say("Reused","已沿用"):say("Frozen","已冻结"))+say(" inspection v","第 ")+result.fact_version.fact_version+say(". "," 版检查记录。")+
-              (result.render_jobs.length?result.render_jobs.length+say(" candidates queued. "," 份候选已排队生成。"):"")+
+            setMessage(br.report_code+" · "+(result.reused_facts?say("Reused","已沿用"):say("Frozen","已冻结"))+say(` inspection v${result.fact_version.fact_version}. `,`第 ${result.fact_version.fact_version} 版检查记录。`)+
+              (result.render_jobs.length?say(`${result.render_jobs.length} candidates queued. `,`${result.render_jobs.length} 份候选已排队生成。`):"")+
               (missing?say("Complete the missing translations below.","请在下方补齐缺失译文。"):say("Track progress in the report queue.","可在报告复核台查看进度。")));
             setShowList(false);setPinned(first.reinspection?result.fact_version.id:null);setOpened(br.id);reload();
           }}>{first.reinspection?say("Submit reinspection amendment for review","提交复测修订版复核"):say("Generate and submit for QA","生成报告并提交复核")}</Action>
@@ -213,7 +213,7 @@ export function BusinessReportQueue({query,actor}:{query:string;actor?:Row}) {
           const group=variants.filter(v=>v.locale===locale);
           return <small key={locale}>{locale} · {group.filter(v=>v.qa_status==="qa_approved").length}/{group.length} {say("Approved","已通过")}</small>;
         })}</div>,
-        [row.open_return_count?say("Returns: ","退回 ")+row.open_return_count+(zh?" 项":""):"",missing.size?say("Translations: ","待翻译 ")+missing.size+(zh?" 项":""):"",errors?say("Failed: ","生成失败 ")+errors+(zh?" 份":""):""].filter(Boolean).join(" · ")||"—",
+        [row.open_return_count?say(`Returns: ${row.open_return_count}`,`退回 ${row.open_return_count} 项`):"",missing.size?say(`Translations: ${missing.size}`,`待翻译 ${missing.size} 项`):"",errors?say(`Failed: ${errors}`,`生成失败 ${errors} 份`):""].filter(Boolean).join(" · ")||"—",
         <button key="open" className="button sm" type="button" onClick={()=>setSelected(row)}>{row.stage==="published"?say("View release","查看交付"):say("Review","进入复核")}</button>
       ];
     })} empty={say("No matching reports in this warehouse.","当前仓库没有匹配的业务报告。")}/>}
@@ -240,7 +240,7 @@ function TranslationRepair({variants,sources,returns,onChanged}:{variants:Row[];
   if(!needed.length)return null;
   const prior=new Map<string,Row>((base.translation_snapshot??[]).map((t:Row)=>[t.source_key,t]));
   return <div className="card stack" style={{gap:10}}>
-    <strong>{base.locale==="zh-CN"?say("Chinese","中文"):say("English","英文")} {say("· To translate or correct:","· 待补译或校正")} {needed.length}{zh?" 项":""}</strong>
+    <strong>{base.locale==="zh-CN"?say("Chinese","中文"):say("English","英文")} · {say(`To translate or correct: ${needed.length}`,`待补译或校正 ${needed.length} 项`)}</strong>
     <small className="muted">{say("Edit only this language. Other verified content is retained. A different person must open and review the revised files.","仅调整本语种的译文，保留其他已核对内容。提交后须由另一人重新查阅并复核。")}</small>
     {needed.map(source=>{
       const key=source.source_key,original=source.text_zh??source.text_en;
@@ -533,12 +533,12 @@ export function BusinessReportQaDetail({
         headers={[say("Source","问题来源"),say("Related record","关联对象"),say("Check required","需核对内容")]}
         rows={((issueFilter==="ALL"?allIssues:data.filtered_issues)??[]).map((it:Row)=>[
           display(it.source),issueName(it),[it.locale,it.reason==="missing_translation"?say("Translation missing","缺少译文"):it.reason,
-            display(it.status),display(it.severity),it.linked_evidence_count!==undefined?say("Linked photos: ","关联照片 ")+it.linked_evidence_count+(zh?" 张":""):"",
+            display(it.status),display(it.severity),it.linked_evidence_count!==undefined?say(`Linked photos: ${it.linked_evidence_count}`,`关联照片 ${it.linked_evidence_count} 张`):"",
             it.target!=null?say("Target ","目标 ")+it.target+(it.unit??"")+say(" · Deviation "," · 偏差 ")+it.deviation+(it.unit??""):""].filter(Boolean).join(" · ")||say("Review source record","检查原始记录")])}
         empty={say("No issues in this category.","当前筛选分类下暂无问题项。")}
       />}
       {sources.length>0&&<details>
-        <summary>{say("Compare source and candidate translations (","对照源文与候选译文（")}{sources.length}{say(")"," 项）")}</summary>
+        <summary>{say(`Compare source and candidate translations (${sources.length})`,`对照源文与候选译文（${sources.length} 项）`)}</summary>
         <Table headers={[say("Field / source","对象 / 原始记录"),say("Chinese candidate","中文候选"),say("English candidate","英文候选"),say("Review notes","校对提示")]} rows={sources.map(source=>{
           const entriesFor=(locale:string)=>allVariants.filter(v=>v.locale===locale)
             .map(v=>(v.translation_snapshot??[]).find((item:Row)=>item.source_key===source.source_key));

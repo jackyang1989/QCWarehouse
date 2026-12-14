@@ -42,13 +42,15 @@ const purposes: Record<AiPurposeCode, [string, string]> = {
 
 export function translationPurposeLabel(purpose: string, locale: string) {
   const index = locale === "zh-CN" ? 1 : 0;
-  return purposes[purpose as AiPurposeCode]?.[index] ?? (index === 1 ? "未知用途" : "Unknown purpose");
+  const fallback: [string, string] = ["Unknown purpose", "未知用途"];
+  return purposes[purpose as AiPurposeCode]?.[index] ?? fallback[index];
 }
 
 export function translationStatusLabel(status: string, locale: string) {
   if (!status) return "—";
   const index = locale === "zh-CN" ? 1 : 0;
-  return statuses[status]?.[index] ?? (index === 1 ? "未知状态" : "Unknown status");
+  const fallback: [string, string] = ["Unknown status", "未知状态"];
+  return statuses[status]?.[index] ?? fallback[index];
 }
 
 export function TranslationComparison({

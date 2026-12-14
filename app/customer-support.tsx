@@ -63,7 +63,11 @@ async function submitSupportCase(form:FormData,key:string|undefined,zh:boolean) 
       throw new Error(zh?"请选择属于同一订单的资料。":"Select records for the same order.");
     }
     if(!zh)throw e;
-    throw new Error(e instanceof RequestError&&e.code==="NETWORK_ERROR"?"连接中断，请保留已填内容并重试同一请求。":"提交失败，请核对关联资料和附件后重试。");
+    throw new Error(
+      e instanceof RequestError&&e.code==="NETWORK_ERROR"
+        ? (zh ? "连接中断，请保留已填内容并重试同一请求。" : "Connection interrupted. Keep your inputs and retry.")
+        : (zh ? "提交失败，请核对关联资料和附件后重试。" : "Submission failed. Check linked details and attachments and retry."),
+    );
   }
 }
 

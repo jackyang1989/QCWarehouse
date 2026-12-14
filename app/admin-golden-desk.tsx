@@ -224,7 +224,7 @@ function CustodyAction({l,record:d,op,save}:{l:Locale;record:Row;op:string;save:
   const replacements=useLoad(op==="replace"?base+"/"+b.id+"?replacement="+encodeURIComponent(search):null);
   const quote=terms?.options.find((r:Row)=>r.size_tier===tier && r.term_days===days);
   const reason=<label>{l("业务依据","Reason")}<textarea required name="reason" minLength={3} maxLength={400}/></label>;
-  const confirm=(zh:string,en:string)=><label className="check"><input name="confirmed" type="checkbox" required/>{l(zh,en)}</label>;
+  const confirm=(label:string)=><label className="check"><input name="confirmed" type="checkbox" required/>{label}</label>;
   if (op==="contracts" && quote) return <Panel title={terms.kind==="renewal"?l("续存报价","Renewal quote"):l("首存报价","Initial quote")} subtitle={terms.policy_version}>
     <Form idempotent label={l("确认保管合同","Confirm custody contract")} submitDisabled={!quote.available}
       run={(f,key)=>save(op,{term_days:days,size_tier:tier,contract_kind:terms.kind,auto_renew:false,note:text(f,"reason"),
@@ -244,20 +244,20 @@ function CustodyAction({l,record:d,op,save}:{l:Locale;record:Row;op:string;save:
       <p>{quote.total_fee_cents>0 ? l("本次创建客户应收账单，不会代客付款。结清后生效，不自动续存。","This creates a receivable, not a payment. Custody applies on settlement. No auto-renewal.") :
         l("已付建档费覆盖本期，确认后直接生效。","Prepaid archival covers this term. It starts on confirmation.")}</p>
       {b.pending_contract && <p className="notice warning">{l("将取消未付合同及对应应收：","This replaces the unpaid contract and its receivable: ")}{b.pending_contract.contract_no}</p>}
-      {reason}{confirm("已向客户核对实物、期限和报价","I verified the item, term and quoted fee with the customer.")}
+      {reason}{confirm(l("已向客户核对实物、期限和报价","I verified the item, term and quoted fee with the customer."))}
     </Form>
   </Panel>;
   if(op==="freeze") return <Panel title={l("登记异常并冻结","Freeze on anomaly")}>
     <Form idempotent label={l("确认冻结","Confirm freeze")} run={(f,key)=>save(op,{condition_status:text(f,"condition"),reason:text(f,"reason")},key)}>
       <p>{l("冻结后暂停比对；不自动延长保管期，也不取消已付款项。须由另一位授权人员核实解冻。","Matching stops. The term and payment remain unchanged. Another authorized reviewer must release the item.")}</p>
       <Select name="condition" choices={options(l,conditions)} label={l("实物异常","Condition")}/>{reason}
-      {confirm("已核对封签及异常","I verified the seal and condition.")}
+      {confirm(l("已核对封签及异常","I verified the seal and condition."))}
     </Form>
   </Panel>;
   if(op==="unfreeze") return <Panel title={l("独立复核解冻","Independent release")}>
     <Form idempotent label={l("确认解冻","Confirm release")} run={(f,key)=>save(op,{reason:text(f,"reason")},key)}>
       <p>{l("需在 15 分钟内完成过多因素认证。系统将根据已付合同和到期日恢复状态，并非一律恢复调用。","Requires MFA within 15 minutes. The paid contract and expiry determine eligibility after release.")}</p>
-      {reason}{confirm("已独立核实异常解除","I independently verified resolution.")}
+      {reason}{confirm(l("已独立核实异常解除","I independently verified resolution."))}
     </Form>
   </Panel>;
   if(op!=="replace" && op!=="retire") return null;
@@ -280,7 +280,7 @@ function CustodyAction({l,record:d,op,save}:{l:Locale;record:Row;op:string;save:
           r.warehouse_code || l("仓库待核实","Verify warehouse"),r.location_code].filter(Boolean).join(" · ")}))}/>
         <label>{l("交接给质审人员的说明","QA handoff")}<textarea name="note" maxLength={500}/></label>
       </>}{reason}
-      {confirm("已核对实物、客户授权与原合同，确认终止本版本","I verified the item, customer authorization and contract, and confirm ending this version.")}
+      {confirm(l("已核对实物、客户授权与原合同，确认终止本版本","I verified the item, customer authorization and contract, and confirm ending this version."))}
     </Form>}
   </Panel>;
 }

@@ -119,15 +119,10 @@ export function CustomerProductHistory() {
         reuse_spec_snapshot: true,
       });
       const skipped = Array.isArray(res.skipped_unavailable_modules) ? res.skipped_unavailable_modules : [];
-      setNotice(
-        skipped.length > 0
-          ? zh
-            ? `已加入购物车并按现行价格重算（跳过已下线/未批准模块：${skipped.join(", ")}）`
-            : `Added to cart and repriced live (skipped unavailable modules: ${skipped.join(", ")}).`
-          : zh
-            ? "已按当前有效目录与价格加入购物车，可前往 /cart 继续配置。"
-            : "Added to cart with live pricing; continue in /cart.",
-      );
+      const msg = skipped.length > 0
+        ? (zh ? `已加入购物车并按现行价格重算（跳过已下线/未批准模块：${skipped.join(", ")}）` : `Added to cart and repriced live (skipped unavailable modules: ${skipped.join(", ")}).`)
+        : (zh ? "已按当前有效目录与价格加入购物车，可前往 /cart 继续配置。" : "Added to cart with live pricing; continue in /cart.");
+      setNotice(msg);
     } catch (e) {
       setErr(
         e instanceof RequestError

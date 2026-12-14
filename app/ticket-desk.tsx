@@ -21,11 +21,6 @@ const status:Record<string,[string,string]>={
   open:["Open","待处理"],waiting_customer:["Awaiting your reply","待客户回复"],
   waiting_internal:["With support","待内部处理"],resolved:["Resolved","已解决"],closed:["Closed","已关闭"],
 };
-const categories:Record<string,string>={
-  identity_unclear:"包裹认领",receipt_mismatch:"实物不符",measurement_dispute:"质检异议",
-  return_info_incomplete:"退货资料",damage_or_loss:"丢损",payment_refund:"付款与退款",
-  privacy_share:"隐私与分享",non_standard_quote:"非标咨询",
-};
 const isOpen=(state:string)=>state!=="resolved"&&state!=="closed";
 const claimStatus=(claim:Row,state:string)=>claim.decision==="approve"?"Ownership confirmed":claim.decision==="reject"?
   "Ownership unverified":state==="waiting_customer"?"Awaiting your reply":isOpen(state)?"Under review":"Review closed";
@@ -41,16 +36,32 @@ function incidentMoney(cents:number,currency:string) {
 }
 
 function Conversation({events,staff=false}:{events:Row[];staff?:boolean}) {
+  const { locale } = useLocale();
+  const zh = locale === "zh-CN";
   const stamp=useWorkspaceStamp();
-  if(!events.length)return <Empty>{staff?"暂无工单记录。":"There are no messages yet."}</Empty>;
-  return <ol className="timeline case-conversation">{events.map(entry=><li key={entry.id}>
-    <div className="row"><strong>{staff?entry.kind==="internal_note"?`内部备注${entry.actor_name?` · ${entry.actor_name}`:""}`:entry.kind==="state_change"?`操作记录${entry.actor_name?` · ${entry.actor_name}`:""}`:
-      entry.actor_type==="customer"?`客户${entry.actor_name?` (${entry.actor_name})`:""}`:`客服${entry.actor_name?` (${entry.actor_name})`:""}`:entry.actor_type==="customer"?"You":"QC Warehouse"}</strong>
-      <small>{stamp(entry.created_at)}</small></div><p>{entry.body}</p>
-      {entry.media_ids?.length>0&&<div className="actions" style={{marginTop:6}}>
-        <MediaButton ids={entry.media_ids} label={staff?`查看附件照片 (${entry.media_ids.length})`:`View attached photo${entry.media_ids.length>1?`s (${entry.media_ids.length})`:""}`}/>
-      </div>}
-  </li>)}</ol>;
+  if(!events.length)return <Empty>{zh?"暂无工单记录。":"There are no messages yet."}</Empty>;
+  return <ol className="timeline case-conversation">{events.map(entry=>{
+    const senderLabel = staff
+      ? entry.kind === "internal_note"
+        ? `${zh ? "内部备注" : "Internal note"}${entry.actor_name ? ` · ${entry.actor_name}` : ""}`
+        : entry.kind === "state_change"
+          ? `${zh ? "操作记录" : "Status update"}${entry.actor_name ? ` · ${entry.actor_name}` : ""}`
+          : entry.actor_type === "customer"
+            ? `${zh ? "客户" : "Customer"}${entry.actor_name ? ` (${entry.actor_name})` : ""}`
+            : `${zh ? "客服" : "Support"}${entry.actor_name ? ` (${entry.actor_name})` : ""}`
+      : entry.actor_type === "customer"
+        ? (zh ? "您" : "You")
+        : "QC Warehouse";
+    return <li key={entry.id}>
+      <div className="row"><strong>{senderLabel}</strong>
+        <small>{stamp(entry.created_at)}</small></div><p>{entry.body}</p>
+        {entry.media_ids?.length>0&&<div className="actions" style={{marginTop:6}}>
+          <MediaButton ids={entry.media_ids} label={zh
+            ? `查看附件照片 (${entry.media_ids.length})`
+            : `View attached photo${entry.media_ids.length>1?`s (${entry.media_ids.length})`:""}`}/>
+        </div>}
+    </li>;
+  })}</ol>;
 }
 export function ParcelOwnershipReviews({carriers,carrierError,onReloadCarriers,page}:{
   carriers?:Row[];carrierError:string;onReloadCarriers:()=>void;page:number;
@@ -113,10 +124,10 @@ export function CustomerCase({id,order}:{id:string;order?:string}) {
     } catch(error) {
       if(!zh)throw error;
       const code=(error as {code?:string})?.code;
-      if(code==="NETWORK_ERROR")throw new Error("网络连接中断，请保留已填内容并重试同一次操作。");
-      if(code==="FILE_INVALID"||code==="BODY_TOO_LARGE")throw new Error("请上传最多四张照片，每张不超过 8 MB，总大小不超过 25 MB。");
-      if(code==="STALE_REVISION"||code==="REVISION_CONFLICT"||code==="INVALID_STATE")throw new Error("工单状态已更新，请刷新后再试。");
-      throw new Error("本次操作未完成，请核对工单状态和填写内容后重试。");
+      if(code==="NETWORK_ERROR")throw new Error(say("Network interrupted. Keep your inputs and retry the same action.","网络连接中断，请保留已填内容并重试同一次操作。"));
+      if(code==="FILE_INVALID"||code==="BODY_TOO_LARGE")throw new Error(say("Upload up to 4 photos (max 8 MB each, 25 MB total).","请上传最多四张照片，每张不超过 8 MB，总大小不超过 25 MB。"));
+      if(code==="STALE_REVISION"||code==="REVISION_CONFLICT"||code==="INVALID_STATE")throw new Error(say("Case state changed. Refresh before retrying.","工单状态已更新，请刷新后再试。"));
+      throw new Error(say("Action did not complete. Check the case state and inputs before retrying.","本次操作未完成，请核对工单状态和填写内容后重试。"));
     }
   }
   useEffect(()=>{

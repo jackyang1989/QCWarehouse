@@ -182,7 +182,7 @@ function InviteForm({hub, done}: {hub: StaffHub; done: (r: Row) => void}) {
   }}>
     <label>{l("姓名","Name")}<input name="name" required minLength={2} maxLength={120}/></label>
     <label>{l("独立工作邮箱","Work email")}<input name="email" type="email" required maxLength={254}/></label>
-    <Select name="locale" label={l("邀请语言","Invitation language")} value="zh-CN" choices={[{id:"zh-CN",label:"简体中文"},{id:"en-US",label:"English"}]}/>
+    <Select name="locale" label={l("邀请语言","Invitation language")} value="zh-CN" choices={[{id:"zh-CN",label:l("简体中文","Simplified Chinese")},{id:"en-US",label:"English"}]}/>
     <Field name="expiry" label={l("有效期（小时，1–168）","Validity in hours (1–168)")} type="number" min={1} max={168} value={72}/>
     <fieldset><legend>{l("预授权岗位","Preauthorized roles")}</legend>
       {roles.filter(r => r.is_system_preset && r.status === "active").map(r => <label className="check" key={r.id}>

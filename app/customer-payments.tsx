@@ -218,18 +218,17 @@ export function CustomerMultiChannelPaymentPanel({
   );
 }
 export function paypalInvoiceStatus(state:string|undefined, locale: EnabledLocale = "en-US") {
-  if (locale === "zh-CN") {
-    const messages: Record<string, string> = {
-      requested: "已申请账单", invoice_sent: "已开具账单", receipt_recorded: "已登记收款",
-      underpaid: "付款低于账单金额", overpaid: "付款高于账单金额", verified: "已核验到账",
-      rejected: "付款资料待修正", canceled: "账单已取消", processing: "核验中",
-    };
-    return state && messages[state] || "账单待处理";
-  }
-  const labels:Record<string,string>={
-    requested:"Invoice requested",invoice_sent:"Invoice issued",receipt_recorded:"Receipt recorded",
-    underpaid:"Amount below invoice",overpaid:"Amount above invoice",verified:"Receipt verified",
-    rejected:"Receipt needs correction",canceled:"Invoice cancelled",processing:"Under review",
+  const labels: Record<string, [string, string]> = {
+    requested: ["已申请账单", "Invoice requested"],
+    invoice_sent: ["已开具账单", "Invoice issued"],
+    receipt_recorded: ["已登记收款", "Receipt recorded"],
+    underpaid: ["付款低于账单金额", "Amount below invoice"],
+    overpaid: ["付款高于账单金额", "Amount above invoice"],
+    verified: ["已核验到账", "Receipt verified"],
+    rejected: ["付款资料待修正", "Receipt needs correction"],
+    canceled: ["账单已取消", "Invoice cancelled"],
+    processing: ["核验中", "Under review"],
   };
-  return (state&&labels[state])||"Invoice pending";
+  const pair = (state && labels[state]) ?? ["账单待处理", "Invoice pending"];
+  return locale === "zh-CN" ? pair[0] : pair[1];
 }

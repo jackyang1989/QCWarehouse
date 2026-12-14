@@ -113,10 +113,10 @@ function SupportConfig({l,config,refresh,actor}:{l:Language;config:Row;refresh:(
   const category=mode==="category";
   const records:Row[]=category ? config.categories : config.quick_replies;
   const record=records.find(r=>r.id===selected);
-  const lang=(field:string,zh:string,en:string)=><div className="grid">
+  const lang=(field:string,labelText:string)=><div className="grid">
     {["zh","en"].map(s=>{
       const name=field+"_"+s;
-      return <label key={name}>{l(zh,en)} · {s==="zh"?"中文":"English"}
+      return <label key={name}>{labelText} · {s==="zh"?l("中文","Chinese"):"English"}
         {field==="body"?<textarea name={name} required minLength={4} maxLength={2000} defaultValue={record?.[name]}/> :
           <input name={name} required minLength={2} maxLength={category?80:120} defaultValue={record?.[name]}/>}</label>;
     })}
@@ -145,14 +145,14 @@ function SupportConfig({l,config,refresh,actor}:{l:Language;config:Row;refresh:(
       <label>{l("业务编码","Code")}<input name="code" value={record?.code} readOnly={Boolean(record)} required
         placeholder={category?"support_case":"SUPPORT.CASE"} pattern={category?"[a-z0-9_]{2,48}":"[A-Z0-9._\\-]{3,48}"}/></label>
       {category ? <>
-        {lang("name","分类名称","Name")}
+        {lang("name",l("分类名称","Name"))}
         <Select name="legacy" label={l("业务领域","Business area")} choices={options(l,categories)} value={record?.legacy_category}/>
         <Select name="priority" label={l("默认优先级","Priority")} choices={options(l,priorities)} value={record?.default_priority || "normal"}/>
         <Select name="team" label={l("责任组","Team")} choices={options(l,teams)} value={record?.default_team || "customer_support"}/>
         <Field name="minutes" type="number" min={15} max={43200} value={record?.response_sla_minutes??1440} label={l("首次响应时限（分钟）","First response (minutes)")}/>
       </> : <>
         <Select name="category" label={l("适用分类","Category")} choices={categoryOptions(l,config.categories)} required={false} value={record?.category_code}/>
-        {lang("title","标题","Title")}{lang("body","正文","Body")}
+        {lang("title",l("标题","Title"))}{lang("body",l("正文","Body"))}
         <label className="check"><input name="risk" type="checkbox" defaultChecked={record?.high_risk}/>{l("按高风险回复复核","Require high-risk review")}</label>
       </>}
       <label className="check"><input type="checkbox" name="enabled" defaultChecked={record?.enabled??true}/>{l("启用","Enabled")}</label>
