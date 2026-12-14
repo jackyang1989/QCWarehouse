@@ -151,6 +151,90 @@ export type UnifiedExceptionItem = {
   triage_note: string | null;
   financial_exposure_cents?: number | null;
   financial_currency?: string | null;
+  title_zh?: string;
+  summary_zh?: string;
+  next_action_hint_zh?: string;
+  customer_impact_zh?: string;
+  assigned_to_name?: string | null;
+};
+
+const MONITORING_DOMAIN_ZH: Record<string, string> = {
+  database: "数据库与事务锁",
+  object_storage: "对象存储与凭证目录",
+  payments: "支付渠道与对账",
+  email: "事务邮件投递",
+  whatsapp: "WhatsApp 通知通道",
+  ai_translation: "AI 与专业翻译服务",
+  ocr: "OCR 运单识别",
+  logistics_tracking: "快递物流追踪",
+  capture_devices: "无线采集与硬件设备",
+  worker_pools: "后台 Worker 任务池",
+  pdf_rendering: "PDF 报告渲染引擎",
+  temp_disk_runtime: "宿主机临时磁盘与内存",
+  backup_recovery: "数据库备份与恢复",
+};
+
+const ALERT_CODE_ZH: Record<string, { summary: string; action: string; impact: string }> = {
+  DB_SCHEMA_OR_TRIGGERS_MISSING: {
+    summary: "监测到数据库迁移版本或核心防篡改触发器与期望配置存在差异，请先核验空库迁移与触发器状态。",
+    action: "前往系统监控与健康检查台核验迁移版本号及 6 项不可变触发器状态。",
+    impact: "平台基础设施就绪门禁处于未放行状态",
+  },
+  TEMP_DISK_CRITICAL: {
+    summary: "运行环境临时磁盘可用空间低于安全红线（可用空间不足），可能影响上传、转码与 PDF 渲染。",
+    action: "清理过期临时文件及孤立缓存，并在监控中心重跑硬件健康探针。",
+    impact: "大体积媒体上传、转码及高并发导出存在受阻风险",
+  },
+  TEMP_DISK_LOW: {
+    summary: "运行环境临时磁盘可用空间偏低，建议及时清理构建或临时媒体缓存。",
+    action: "检查宿主临时目录占用并安排维护清理。",
+    impact: "高并发报告生成或批量图片处理性能可能下降",
+  },
+  LOCAL_STORAGE_DISK_CRITICAL: {
+    summary: "本地存储目录空间严重不足，需立即扩容或清理安全历史临时分片。",
+    action: "核对存储对象回收策略并在监控中心复查磁盘健康。",
+    impact: "新增质检证据与 PDF 归档写入可能失败",
+  },
+  LOCAL_STORAGE_DISK_LOW: {
+    summary: "本地存储目录可用空间偏低，请关注磁盘水位变化。",
+    action: "检查待清理临时对象并规划对象存储容量。",
+    impact: "长期持续写入存在触发空间告警风险",
+  },
+  EMAIL_DELIVERY_PROOF_MISSING: {
+    summary: "已启用的事务邮件通道暂无近期真实投递回执；已提交发送不等同客户实际收达。",
+    action: "在集成设置/邮件中心核验发件域名与测试投递回执。",
+    impact: "订单确认、报价及取件提醒的邮件送达率待核实",
+  },
+  EMAIL_DELIVERY_FAULT: {
+    summary: "事务邮件服务投递探针出现异常失败，请排查发件商配置或配额限制。",
+    action: "前往系统监控与通知中心排查发件日志并重跑健康检测。",
+    impact: "客户重要事务邮件通知可能延迟或投递失败",
+  },
+  BACKUP_OBJECTIVE_MISSED: {
+    summary: "核心数据库最近一次已验证备份超出预设 RPO 恢复窗口，或尚未配置定时备份执行器。",
+    action: "前往备份与恢复中心核对定时调度配置并执行可验证备份演练。",
+    impact: "生产级灾备 RPO 合规门禁尚未满足",
+  },
+  BACKUP_RUN_FAILED: {
+    summary: "最近一次数据库备份任务执行失败，请及时查看失败原因与存储空间。",
+    action: "打开备份与恢复中心查看失败详情并重新发起备份验证。",
+    impact: "数据容灾恢复链路待修复",
+  },
+  BACKUP_DRILL_INCOMPLETE: {
+    summary: "数据库已有近期备份记录，但尚未完成独立可恢复性校验。",
+    action: "在备份与恢复中心完成恢复校验演练。",
+    impact: "灾备闭环演练记录待补全",
+  },
+  WORKER_DOWN_NO_HEARTBEAT: {
+    summary: "后台 Worker 进程长时间无心跳响应，异步任务无法自动推进。",
+    action: "检查后台 Worker 进程状态并恢复处理心跳。",
+    impact: "PDF 渲染、通知发送及物流同步可能停滞",
+  },
+  WORKER_DEAD_OR_UNKNOWN_JOBS: {
+    summary: "后台异步任务池存在多次重试失败的死信或结果未知任务。",
+    action: "前往运维与任务台核对具体失败/未知任务并安全补偿。",
+    impact: "部分异步外部通知或报告生成任务挂起",
+  },
 };
 
 function normalizeMonitoringSeverity(raw: string): "low" | "medium" | "high" | "critical" {
@@ -452,6 +536,10 @@ export async function listUnifiedExceptions(db: DB, actor: Actor, rawQuery: unkn
     created_at: string;
     financial_exposure_cents?: number | null;
     financial_currency?: string | null;
+    title_zh?: string;
+    summary_zh?: string;
+    next_action_hint_zh?: string;
+    customer_impact_zh?: string;
   }> = [];
 
   // 1. Receiving exceptions
@@ -490,6 +578,10 @@ export async function listUnifiedExceptions(db: DB, actor: Actor, rawQuery: unkn
       next_action_hint: "Verify physical parcel/item identity and resolve via receiving/attribution workbench.",
       customer_impact: r.status === "waiting_customer" ? "Awaiting customer confirmation" : "Inbound fulfillment paused",
       created_at: r.created_at.toISOString(),
+      title_zh: `入库收货异常（${r.exception_type}）`,
+      summary_zh: r.observed_summary || "仓库收货核对发现包裹或件数与客户预报存在差异。",
+      next_action_hint_zh: "前往订单或收货核身台核对包裹实物与归属后再放行开检。",
+      customer_impact_zh: r.status === "waiting_customer" ? "需客户补充确认归属或处置方案" : "入库及后续质检流程已暂缓",
     });
   }
 
@@ -532,6 +624,10 @@ export async function listUnifiedExceptions(db: DB, actor: Actor, rawQuery: unkn
       next_action_hint: "Review custody evidence, confirm customer resolution, and complete independent approval.",
       customer_impact: "Item frozen from outbound until incident resolved",
       created_at: r.created_at.toISOString(),
+      title_zh: `库内实物丢损事故（实物 ${r.item_code}）`,
+      summary_zh: formatIncidentResolutionSummary(r.resolution, r.state),
+      next_action_hint_zh: "核对保管证据与事故定损方案，经财务独立审批及客户确认后结案。",
+      customer_impact_zh: "关联实物已冻结出库，直至事故处置完结",
     });
   }
 
@@ -571,6 +667,10 @@ export async function listUnifiedExceptions(db: DB, actor: Actor, rawQuery: unkn
       next_action_hint: "Resolve operational task blocker on inspection workbench (distinct from garment defect findings).",
       customer_impact: "Inspection task progress paused",
       created_at: r.reported_at.toISOString(),
+      title_zh: `质检作业执行异常（${r.exception_type}）`,
+      summary_zh: r.note_zh ?? r.note_en ?? `质检作业发生执行阻塞（${r.exception_type}，当前状态：${r.status}）。`,
+      next_action_hint_zh: "前往质检任务详情排除现场作业阻塞（注：商品服装瑕疵记录于质检报告，不属于运维异常）。",
+      customer_impact_zh: "对应单件或批次质检任务暂时停滞",
     });
   }
 
@@ -610,6 +710,10 @@ export async function listUnifiedExceptions(db: DB, actor: Actor, rawQuery: unkn
       next_action_hint: "Inspect media evidence/object integrity and execute controlled remediation.",
       customer_impact: "Media evidence verification or report rendering at risk",
       created_at: r.created_at.toISOString(),
+      title_zh: `媒体证据完整性异常（${r.anomaly_type}）`,
+      summary_zh: `媒体与存储对象对账检测到一致性异常（类型：${r.anomaly_type}，状态：${r.status}）。`,
+      next_action_hint_zh: "前往全局媒体与证据中心核查原件校验与存储修复状态。",
+      customer_impact_zh: "关联质检证据核验或 PDF 报告渲染存在受影响风险",
     });
   }
 
@@ -651,6 +755,10 @@ export async function listUnifiedExceptions(db: DB, actor: Actor, rawQuery: unkn
       next_action_hint: "Execute MFA + SoD controlled compensation and re-run reconciliation scan.",
       customer_impact: "Cross-domain state or accounting invariant requires controlled compensation",
       created_at: r.first_detected_at.toISOString(),
+      title_zh: `[${r.dimension}] 六维对账差异（${r.discrepancy_code}）`,
+      summary_zh: `${r.title_en} · 建议处理：${r.recommended_action}`,
+      next_action_hint_zh: "前往六维对账台执行双人复核（MFA）受控补偿，并重跑全链路对账扫描。",
+      customer_impact_zh: "跨领域账实状态存在偏差，需财务或运维核平",
     });
   }
 
@@ -659,14 +767,16 @@ export async function listUnifiedExceptions(db: DB, actor: Actor, rawQuery: unkn
     await db.query<{
       id: string;
       domain_key: string;
+      alert_code: string;
       severity: string;
       status: string;
       title_en: string;
+      title_zh: string;
       summary: string;
       runbook_hint: string;
       first_seen_at: Date;
     }>(
-      `SELECT id, domain_key, severity, status, title_en, summary, runbook_hint, first_seen_at
+      `SELECT id, domain_key, alert_code, severity, status, title_en, title_zh, summary, runbook_hint, first_seen_at
        FROM monitoring_alerts
        WHERE status IN ('open', 'acknowledged')
        ORDER BY first_seen_at DESC
@@ -674,6 +784,8 @@ export async function listUnifiedExceptions(db: DB, actor: Actor, rawQuery: unkn
     )
   ).rows;
   for (const r of alertRows) {
+    const codeZh = ALERT_CODE_ZH[r.alert_code];
+    const domainZh = MONITORING_DOMAIN_ZH[r.domain_key] ?? r.domain_key;
     rawItems.push({
       dedup_key: `mon_alert:${r.id}`,
       source_domain: "monitoring_alert",
@@ -689,6 +801,10 @@ export async function listUnifiedExceptions(db: DB, actor: Actor, rawQuery: unkn
       next_action_hint: r.runbook_hint,
       customer_impact: "Infrastructure or external integration degradation",
       created_at: r.first_seen_at.toISOString(),
+      title_zh: `[${domainZh}] ${r.title_zh || r.title_en}`,
+      summary_zh: codeZh ? `${codeZh.summary}（明细：${r.summary}）` : r.summary,
+      next_action_hint_zh: codeZh?.action ?? "前往系统监控中心查看最近健康探针日志并按指引排查。",
+      customer_impact_zh: codeZh?.impact ?? "基础设施或外部集成通道稳定性降级",
     });
   }
 
@@ -721,6 +837,10 @@ export async function listUnifiedExceptions(db: DB, actor: Actor, rawQuery: unkn
       created_at: r.created_at.toISOString(),
       financial_exposure_cents: canCost ? r.amount_cents : null,
       financial_currency: canCost ? r.currency : null,
+      title_zh: `二次账单拒付争议（${r.state}）`,
+      summary_zh: "二次应收账单存在未结支付争议或拒付申诉，须尽快提交交易与履约证据。",
+      next_action_hint_zh: "前往财务与支付中心核查账单举证，并在结论明确前冻结未发运实物放行。",
+      customer_impact_zh: "关联发运与实物放行已自动冻结待争议结案",
     });
   }
 
@@ -754,6 +874,10 @@ export async function listUnifiedExceptions(db: DB, actor: Actor, rawQuery: unkn
       created_at: r.updated_at.toISOString(),
       financial_exposure_cents: canCost ? r.amount_cents : null,
       financial_currency: canCost ? r.currency : null,
+      title_zh: `主支付渠道争议（${r.provider_id} · ${r.state}）`,
+      summary_zh: "支付渠道侧存在未结拒付争议，需财务复核交易证据与冻结放行状态。",
+      next_action_hint_zh: "前往支付中心审查拒付举证材料并联动仓库冻结出库。",
+      customer_impact_zh: "争议处置期间对应订单出库与履约保持锁定",
     });
   }
 
@@ -789,6 +913,13 @@ export async function listUnifiedExceptions(db: DB, actor: Actor, rawQuery: unkn
           : "Inspect error cause on Worker Operations desk and run safe retry.",
       customer_impact: "Asynchronous notification, translation, or rendering delayed",
       created_at: r.created_at.toISOString(),
+      title_zh: `异步任务${effState === "unknown_outcome" ? "结果未知" : "进入死信"}：${r.type}（${r.pool ?? "默认队列"}）`,
+      summary_zh: r.last_error || "后台异步作业执行失败或状态不明，需在核验外部渠道结果后受控重试。",
+      next_action_hint_zh:
+        effState === "unknown_outcome"
+          ? "务必先核对外方渠道结果，禁止盲目重放涉及资金或外部写入的不确定任务。"
+          : "前往运维与任务台查看详细报错堆栈并执行安全重排。",
+      customer_impact_zh: "关联异步通知、AI 翻译或 PDF 报告渲染存在延迟",
     });
   }
 
@@ -825,6 +956,10 @@ export async function listUnifiedExceptions(db: DB, actor: Actor, rawQuery: unkn
       created_at: r.disposal_review_flagged_at.toISOString(),
       financial_exposure_cents: canCost ? r.outstanding_cents : null,
       financial_currency: canCost ? "USD" : null,
+      title_zh: `超期仓储人工复核（实物 ${r.item_code}）`,
+      summary_zh: "实物保管时长已超 60 天人工复核阈值；系统严格禁止自动销毁或自动扣卡。",
+      next_action_hint_zh: "联系客户确认补款发运/处置意向，或按双人审批流程立项逾期处置。",
+      customer_impact_zh: "持续累计超期仓储费，等待客户授权处置",
     });
   }
 
@@ -909,6 +1044,28 @@ export async function listUnifiedExceptions(db: DB, actor: Actor, rawQuery: unkn
     }
   }
 
+  const assigneeIds = [...new Set(merged.map((m) => m.assigned_to).filter((v): v is string => Boolean(v)))];
+  const assigneeRows = assigneeIds.length
+    ? (await db.query<{ id: string; display_name: string }>(`SELECT id, display_name FROM users WHERE id = ANY($1::uuid[])`, [assigneeIds])).rows
+    : [];
+  const assigneeNameMap = new Map(assigneeRows.map((u) => [u.id, u.display_name]));
+  for (const item of merged) {
+    item.assigned_to_name = item.assigned_to ? (assigneeNameMap.get(item.assigned_to) ?? null) : null;
+  }
+
+  const candidateRows = (
+    await db.query<{ id: string; display_name: string; roles: string[] }>(
+      `SELECT u.id, u.display_name, array_agg(DISTINCT sr.role ORDER BY sr.role) AS roles
+       FROM users u
+       JOIN staff_roles sr ON sr.user_id = u.id
+       WHERE u.status = 'active'
+         AND sr.role IN ('super_admin', 'warehouse_admin', 'support', 'finance')
+       GROUP BY u.id, u.display_name
+       ORDER BY u.display_name ASC
+       LIMIT 100`,
+    )
+  ).rows;
+
   // Strict role-domain union, warehouse scope, and query filters
   const filtered = merged.filter((item) => {
     if (!allowedDomains.has(item.source_domain)) return false;
@@ -932,9 +1089,21 @@ export async function listUnifiedExceptions(db: DB, actor: Actor, rawQuery: unkn
   });
 
   const byDomain: Record<string, number> = {};
+  const summaryCounts = {
+    total_active: 0,
+    critical: 0,
+    high: 0,
+    unassigned: 0,
+    escalated: 0,
+  };
   for (const item of filtered) {
     if (item.source_is_active) {
       byDomain[item.source_domain] = (byDomain[item.source_domain] ?? 0) + 1;
+      summaryCounts.total_active += 1;
+      if (item.severity === "critical") summaryCounts.critical += 1;
+      if (item.severity === "high") summaryCounts.high += 1;
+      if (item.responsibility_party === "unassigned" && !item.assigned_to) summaryCounts.unassigned += 1;
+      if (item.triage_status === "escalated" || item.escalation_level > 0) summaryCounts.escalated += 1;
     }
   }
 
@@ -942,6 +1111,8 @@ export async function listUnifiedExceptions(db: DB, actor: Actor, rawQuery: unkn
     items: filtered.slice(0, q.limit),
     total_matching: filtered.length,
     active_by_domain: byDomain,
+    summary_counts: summaryCounts,
+    staff_candidates: candidateRows,
     can_view_financial_exposure: canCost,
     excluded_customer_product_defects_note:
       "Garment/product defects belong to inspection report findings and are strictly excluded from platform/warehouse operational exceptions.",

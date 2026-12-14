@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { DB } from "../db";
 import { enqueueTranslationJob } from "./ai-translation-service";
-import { audit, code, guard, lock, one, organization, revision, role, uuid, type Actor } from "./common";
+import { audit, code, guard, hash, lock, one, organization, revision, role, uuid, type Actor } from "./common";
 import { emitCommunicationEvent } from "./communications";
 import { savePhoto } from "./intake";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
@@ -2712,4 +2712,108 @@ export async function upsertSupportQuickReply(db: DB, actor: Actor, rawInput: un
     version: nextVer,
   });
   return row;
+}
+
+export const translateDraftSchema = z.object({
+  source_body: z.string().trim().min(2).max(2000),
+  target_locale: z.enum(["en-US", "zh-CN"]),
+});
+
+export async function translateStaffTicketDraft(
+  db: DB,
+  actor: Actor,
+  ticketId: string,
+  rawInput: unknown,
+) {
+  role(actor, ...staffAccess.orders);
+  const input = translateDraftSchema.parse(rawInput ?? {});
+  const t = await one<{ id: string; org_id: string | null; category: string }>(
+    db,
+    `SELECT id, org_id, category FROM tickets WHERE id = $1`,
+    [ticketId],
+  );
+  const sourceLocale = inferSupportLocale(input.source_body);
+  const highRiskFlags = detectSupportHighRiskFlags(input.source_body, t.category);
+
+  if (sourceLocale === input.target_locale) {
+    return {
+      source_locale: sourceLocale,
+      target_locale: input.target_locale,
+      translation_status: "same_locale" as const,
+      translated_text: input.source_body,
+      high_risk_flags: highRiskFlags,
+      ai_job_id: null as string | null,
+      provider_notice_zh: "原文与客户目标语言一致，无需翻译。",
+      provider_notice_en: "Source and target languages match.",
+    };
+  }
+
+  const spName = `sp_support_draft_ai_${uuid().replace(/-/g, "").slice(0, 12)}`;
+  await db.query(`SAVEPOINT ${spName}`);
+  try {
+    const jobRes = await enqueueTranslationJob(db, actor, {
+      idempotency_key: `ticket-draft:${t.id}:${input.target_locale}:${hash(input.source_body).slice(0, 16)}`,
+      purpose_code: "SUPPORT_OUTBOUND_TRANSLATE",
+      tenant_scope_key: t.org_id ? `org:${t.org_id}` : `ticket:${t.id}`,
+      entity_type: "ticket_drafts",
+      entity_id: t.id,
+      source_locale: sourceLocale,
+      target_locale: input.target_locale,
+      cost_center: "ticket",
+      cost_attribution_id: t.id,
+      items: [{ field_id: "draft_body", source_revision: 1, source_text: input.source_body }],
+    });
+    await db.query(`RELEASE SAVEPOINT ${spName}`);
+    const aiJobId = String(jobRes.job.id);
+    const firstItem = Array.isArray(jobRes.items)
+      ? (jobRes.items[0] as { candidate_text?: string | null } | undefined)
+      : undefined;
+    const candidate =
+      typeof firstItem?.candidate_text === "string" && firstItem.candidate_text.trim().length > 0
+        ? firstItem.candidate_text.trim()
+        : null;
+    const jobDone = jobRes.job.status === "succeeded" || jobRes.job.status === "needs_review";
+    if (jobDone && candidate) {
+      return {
+        source_locale: sourceLocale,
+        target_locale: input.target_locale,
+        translation_status: "machine_ready" as const,
+        translated_text: candidate,
+        high_risk_flags: highRiskFlags,
+        ai_job_id: aiJobId,
+        provider_notice_zh: "已通过 AI 翻译引擎生成候选译文，请在确认无误后发送。",
+        provider_notice_en: "AI translation candidate generated. Verify accuracy before sending.",
+      };
+    }
+    return {
+      source_locale: sourceLocale,
+      target_locale: input.target_locale,
+      translation_status: jobRes.job.status === "failed" ? ("failed" as const) : ("pending" as const),
+      translated_text: null as string | null,
+      high_risk_flags: highRiskFlags,
+      ai_job_id: aiJobId,
+      provider_notice_zh:
+        jobRes.job.status === "failed"
+          ? "AI 翻译服务执行失败，请人工录入客户译文或前往集成中心核查供应商状态。"
+          : "AI 翻译任务已入队处理（异步作业中），可稍后刷新或直接人工录入译文。",
+      provider_notice_en:
+        jobRes.job.status === "failed"
+          ? "AI translation job failed. Enter a manual translation or check AI provider settings."
+          : "AI translation job queued asynchronously. You may wait or enter a manual translation.",
+    };
+  } catch (err) {
+    await db.query(`ROLLBACK TO SAVEPOINT ${spName}`);
+    await db.query(`RELEASE SAVEPOINT ${spName}`);
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      source_locale: sourceLocale,
+      target_locale: input.target_locale,
+      translation_status: "manual_only" as const,
+      translated_text: null as string | null,
+      high_risk_flags: highRiskFlags,
+      ai_job_id: null as string | null,
+      provider_notice_zh: `AI 翻译通道当前未就绪或未配置可用路由，已切换为人工双语录入模式（原因：${detail}）。`,
+      provider_notice_en: `AI translation route unavailable (${detail}). Please provide a manual translation.`,
+    };
+  }
 }

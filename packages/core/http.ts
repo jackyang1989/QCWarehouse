@@ -250,6 +250,7 @@ import {
   saveStaffTicketDraft,
   searchStaffSupportQueue,
   sendTranslatedStaffPublicReply,
+  translateStaffTicketDraft,
   translateTicketEventMessage,
   updateTicketGovernanceMetadata,
   upsertSupportCategory,
@@ -1626,6 +1627,10 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const supportEventTranslate=path.match(/^\/staff\/support\/tickets\/([a-f0-9-]{36})\/events\/([a-f0-9-]{36})\/translate$/i);
   if(method==="POST"&&supportEventTranslate) {
     return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>translateTicketEventMessage(db,a,idSchema.parse(supportEventTranslate[1]),idSchema.parse(supportEventTranslate[2]),b));
+  }
+  const supportDraftTranslate=path.match(/^\/staff\/support\/tickets\/([a-f0-9-]{36})\/translate-draft$/i);
+  if(method==="POST"&&supportDraftTranslate) {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>translateStaffTicketDraft(db,a,idSchema.parse(supportDraftTranslate[1]),b));
   }
   const supportTicketCollab=path.match(/^\/staff\/support\/tickets\/([a-f0-9-]{36})\/collaborations$/i);
   if(method==="POST"&&supportTicketCollab) {

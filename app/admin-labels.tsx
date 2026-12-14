@@ -198,6 +198,87 @@ export const TRACKING_ALERT_KIND_ZH: Record<string, string> = {
   sync_failed: "渠道同步连续失败",
 };
 
+export const EXCEPTION_DOMAIN_ZH: Record<string, BizTagEntry> = {
+  receiving_exception: { label: "入库异常", labelEn: "Intake Exception", tone: "blue" },
+  incident_case: { label: "库存事故", labelEn: "Warehouse Incident", tone: "red" },
+  inspection_exception: { label: "质检作业异常", labelEn: "QC Ops Exception", tone: "yellow" },
+  media_anomaly: { label: "媒体完整性异常", labelEn: "Media Integrity", tone: "yellow" },
+  reconciliation_discrepancy: { label: "六维对账差异", labelEn: "Reconciliation", tone: "red" },
+  monitoring_alert: { label: "系统监控告警", labelEn: "System Alert", tone: "blue" },
+  billing_dispute: { label: "二次账单争议", labelEn: "Billing Dispute", tone: "red" },
+  payment_dispute: { label: "主支付渠道争议", labelEn: "Payment Dispute", tone: "red" },
+  outbox_dead_letter: { label: "异步死信 / 未知结果", labelEn: "Outbox Dead Letter", tone: "yellow" },
+  storage_overdue: { label: "超期仓储复核", labelEn: "Overdue Storage", tone: "yellow" },
+};
+
+export const EXCEPTION_SEVERITY_ZH: Record<string, BizTagEntry> = {
+  critical: { label: "严重阻断", labelEn: "Critical", tone: "red" },
+  high: { label: "高危", labelEn: "High", tone: "yellow" },
+  medium: { label: "中危", labelEn: "Medium", tone: "blue" },
+  low: { label: "低", labelEn: "Low", tone: "gray" },
+};
+
+export const EXCEPTION_PARTY_ZH: Record<string, { zh: string; en: string }> = {
+  unassigned: { zh: "待分派", en: "Unassigned" },
+  warehouse_ops: { zh: "仓库运营", en: "Warehouse Ops" },
+  qa_team: { zh: "质检复核", en: "QA Team" },
+  customer_support: { zh: "客服团队", en: "Support" },
+  finance: { zh: "财务团队", en: "Finance" },
+  platform_engineering: { zh: "平台运维", en: "Platform Ops" },
+  customer_action: { zh: "待客户配合", en: "Customer Action" },
+  external_carrier: { zh: "外部承运商", en: "Carrier" },
+};
+
+export const EXCEPTION_TRIAGE_ZH: Record<string, BizTagEntry> = {
+  open: { label: "待处理", labelEn: "Open", tone: "yellow" },
+  claimed: { label: "已认领", labelEn: "Claimed", tone: "blue" },
+  in_progress: { label: "处理中", labelEn: "In Progress", tone: "blue" },
+  escalated: { label: "已升级", labelEn: "Escalated", tone: "red" },
+  verified_closed_by_source: { label: "业务源已关闭", labelEn: "Verified Closed", tone: "green" },
+};
+
+export const PROFIT_STATUS_ZH: Record<string, BizTagEntry> = {
+  complete: { label: "核算完整", labelEn: "Complete", tone: "green" },
+  incomplete_unknown_costs: { label: "存在未知成本", labelEn: "Incomplete (unknown costs)", tone: "red" },
+  incomplete_unassigned_cash: { label: "存在未分配入账", labelEn: "Incomplete (unassigned cash)", tone: "red" },
+  incomplete_unknown_costs_and_unassigned_cash: { label: "未知成本且含未分配入账", labelEn: "Incomplete (costs & cash)", tone: "red" },
+  pending: { label: "待核算", labelEn: "Pending", tone: "gray" },
+};
+
+export const COST_BASIS_ZH: Record<string, { zh: string; en: string }> = {
+  unknown: { zh: "未知 / 待配置成本口径", en: "Unknown / Not configured" },
+  configured_rate: { zh: "按已配置存储费率估算", en: "Configured storage rate" },
+  actual_invoice: { zh: "按供应商实际账单核实", en: "Actual provider invoice" },
+  unavailable: { zh: "暂不可用", en: "Unavailable" },
+};
+
+export const WHATSAPP_STATUS_ZH: Record<string, BizTagEntry> = {
+  verified: { label: "已核验", labelEn: "Verified", tone: "green" },
+  unverified: { label: "未核验", labelEn: "Unverified", tone: "yellow" },
+  pending: { label: "待核验", labelEn: "Pending", tone: "gray" },
+  granted: { label: "已授权通知", labelEn: "Opted in", tone: "green" },
+  not_granted: { label: "未授权", labelEn: "Not opted in", tone: "gray" },
+  revoked: { label: "已撤回授权", labelEn: "Revoked", tone: "red" },
+};
+
+export const TICKET_LIFECYCLE_EVENT_ZH: Record<string, { zh: string; en: string }> = {
+  created: { zh: "创建工单", en: "Created" },
+  claimed: { zh: "认领工单", en: "Claimed" },
+  assigned: { zh: "指派 / 释放负责员工", en: "Assigned / Released" },
+  metadata_updated: { zh: "更新优先级、时限或协作组", en: "Governance updated" },
+  translated_public_reply: { zh: "发送双语核校公开回复", en: "Sent translated public reply" },
+  public_reply: { zh: "发送公开回复", en: "Sent public reply" },
+  internal_note: { zh: "记录内部备注", en: "Added internal note" },
+  resolved: { zh: "标记工单解决", en: "Resolved" },
+  closed: { zh: "关闭归档", en: "Closed" },
+  reopened: { zh: "重新打开工单", en: "Reopened" },
+  customer_replied: { zh: "客户补充回复", en: "Customer replied" },
+  customer_confirmed_resolved: { zh: "客户确认解决", en: "Customer confirmed resolution" },
+  merged: { zh: "合并重复工单", en: "Merged duplicate case" },
+  collaboration_created: { zh: "发起跨部门内部协作", en: "Requested team collaboration" },
+  collaboration_completed: { zh: "完成内部协作反馈", en: "Completed collaboration" },
+};
+
 export const AUDIT_ACTION_ZH: Record<string, string> = {
   complete_registration: "客户完成注册并领取专属收件码",
   create_order: "创建质检草稿订单",
