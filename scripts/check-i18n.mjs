@@ -105,6 +105,13 @@ const GUARDED_BILINGUAL_PAGES = [
   { path: "app/warehouse-receiving.tsx", contract: "useLocale" },
   { path: "app/report-desk.tsx", contract: "useLocale" },
   { path: "app/public-manual-quote.tsx", contract: "useLocale" },
+  { path: "app/admin-operations.tsx", contract: "useLocale" },
+  { path: "app/not-found.tsx", contract: "useLocale" },
+  { path: "app/portal.tsx", contract: "useLocale" },
+  { path: "app/warehouse-sampling.tsx", contract: "useLocale" },
+  { path: "app/admin-inquiries.tsx", contract: "useLocale" },
+  { path: "app/customer-size-chart-panel.tsx", contract: "useLocale" },
+  { path: "app/page.tsx", contract: "serverLocale" },
 ];
 
 function stripCommentsPreserveLines(source) {
@@ -280,6 +287,11 @@ function scanGuardedBilingualPage(relPath, contract) {
     issues.push({ line: 1, kind: "missing_ctx_l", snippet: "Expected ctx.l localization helper" });
   } else if (contract === "copyProp" && !/\bcopy\s*\(/.test(stripped)) {
     issues.push({ line: 1, kind: "missing_copy_prop", snippet: "Expected copy() localization prop" });
+  } else if (
+    contract === "serverLocale" &&
+    !/\b(?:resolveAccountLocalePreferences|homeLocale)\s*\(/.test(stripped)
+  ) {
+    issues.push({ line: 1, kind: "missing_server_locale", snippet: "Expected server locale resolution" });
   }
 
   const lines = stripped.split("\n");

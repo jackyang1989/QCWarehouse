@@ -45,6 +45,17 @@ import { AdminFinanceAnalytics, AdminRefundsWorkbench } from "../app/admin-finan
 import { WarehouseReceivingWorkbench } from "../app/warehouse-receiving";
 import { StaffReport } from "../app/report-desk";
 import { PublicManualQuotePage } from "../app/public-manual-quote";
+import {
+  AdminDisposalDetail,
+  AdminDispositionReview,
+  AdminDispositionsWorkbench,
+  AdminIncidentDetail,
+  AdminIncidentsWorkbench,
+  AdminInspectionTaskDetail,
+  AdminInspectionsWorkbench,
+  AdminOverviewDashboard,
+} from "../app/admin-operations";
+import { NotFound } from "../app/not-found";
 
 const TEST_ACTOR = {
   id: "00000000-0000-0000-0000-000000000001",
@@ -128,6 +139,48 @@ const CASES: Array<{ name: string; build: (locale: "en-US" | "zh-CN") => ReactEl
   { name: "WarehouseReceivingWorkbench (warehouse-receiving)", build: () => createElement(WarehouseReceivingWorkbench, { actor: TEST_ACTOR }) },
   { name: "StaffReport (report-desk)", build: () => createElement(StaffReport, { id: "00000000-0000-0000-0000-000000000001", actor: TEST_ACTOR }) },
   { name: "PublicManualQuotePage (public-manual-quote)", build: (locale) => createElement(PublicManualQuotePage, { token: "test-token", locale }) },
+  {
+    name: "AdminOverviewDashboard (admin-operations)",
+    build: () =>
+      createElement(AdminOverviewDashboard, {
+        deskData: {
+          effectiveLaunchMode: "staging_only",
+          overviewMetrics: {
+            production_orders: 2,
+            test_orders: 1,
+            pending_refunds: 1,
+            pending_manual_quotes: 1,
+            pending_report_reviews: 1,
+            delivered_unreceived: 0,
+            unmatched_packages: 0,
+            open_tickets: 1,
+            open_disputes: 0,
+            exception_orders: 0,
+            sla_overdue: 0,
+            open_incidents: 0,
+            submitted_stocktakes: 0,
+            failed_jobs: 0,
+            awaiting_samples: 1,
+            queued_or_inspecting: 1,
+            qa_review: 0,
+            dispatch_pending: 1,
+            active_customers: 2,
+          },
+          dailyTrend: [{ day: "2026-12-14", total: 2, completed: 1 }],
+        },
+        error: "",
+        reload: () => {},
+        actor: TEST_ACTOR,
+      }),
+  },
+  { name: "AdminInspectionsWorkbench (admin-operations)", build: () => createElement(AdminInspectionsWorkbench, { actor: TEST_ACTOR }) },
+  { name: "AdminInspectionTaskDetail (admin-operations)", build: () => createElement(AdminInspectionTaskDetail, { id: "00000000-0000-0000-0000-000000000001", actor: TEST_ACTOR }) },
+  { name: "AdminDispositionsWorkbench (admin-operations)", build: () => createElement(AdminDispositionsWorkbench, { reloadDesk: () => {}, actor: TEST_ACTOR }) },
+  { name: "AdminDispositionReview (admin-operations)", build: () => createElement(AdminDispositionReview, { id: "00000000-0000-0000-0000-000000000001", actor: TEST_ACTOR }) },
+  { name: "AdminDisposalDetail (admin-operations)", build: () => createElement(AdminDisposalDetail, { id: "00000000-0000-0000-0000-000000000001", actor: TEST_ACTOR }) },
+  { name: "AdminIncidentsWorkbench (admin-operations)", build: () => createElement(AdminIncidentsWorkbench, { actor: TEST_ACTOR }) },
+  { name: "AdminIncidentDetail (admin-operations)", build: () => createElement(AdminIncidentDetail, { id: "00000000-0000-0000-0000-000000000001", actor: TEST_ACTOR }) },
+  { name: "NotFound (not-found)", build: () => createElement(NotFound) },
 ];
 
 for (const entry of CASES) {

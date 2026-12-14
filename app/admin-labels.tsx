@@ -393,6 +393,82 @@ export function roleLabel(roleKey: string, locale?: string): string {
   return locale === "en-US" ? (ROLE_EN[roleKey] ?? roleKey) : (ROLE_ZH[roleKey] ?? roleKey);
 }
 
+export const PURPOSE_EN: Record<string, string> = {
+  inspection: "Inspection fee",
+  dispatch: "Dispatch / return shipping",
+  storage: "Extended storage fee",
+};
+
+export function purposeLabel(key: string, locale?: string): string {
+  return locale === "en-US" ? (PURPOSE_EN[key] ?? key) : (PURPOSE_ZH[key] ?? key);
+}
+
+export const SERVICE_CODE_EN: Record<string, string> = {
+  inspection: "Product inspection",
+  std: "Standard inspection",
+  compare: "Sample comparison (2–3 items)",
+  reference_match: "Golden Sample matching",
+};
+
+export function serviceCodeLabel(key: string, locale?: string): string {
+  return locale === "en-US" ? (SERVICE_CODE_EN[key] ?? key) : (SERVICE_CODE_ZH[key] ?? key);
+}
+
+export const TICKET_CATEGORY_EN: Record<string, string> = {
+  identity_unclear: "Unclaimed parcel review",
+  receipt_mismatch: "Receipt quantity / item mismatch",
+  measurement_dispute: "Inspection result dispute",
+  return_info_incomplete: "Return details needed",
+  damage_or_loss: "Warehouse loss / damage claim",
+  payment_refund: "Payment / reconciliation / refund",
+  privacy_share: "Privacy & report sharing request",
+  non_standard_quote: "Non-standard / manual quote",
+  recovery: "Dual-approval account recovery",
+  delivery_issue: "Delivery / receiving issue",
+  tracking_exception: "Tracking exception",
+  disposal: "Overdue / restricted disposal",
+};
+
+export function ticketCategoryLabel(key: string, locale?: string): string {
+  return locale === "en-US" ? (TICKET_CATEGORY_EN[key] ?? key) : (TICKET_CATEGORY_ZH[key] ?? key);
+}
+
+export const INCIDENT_KIND_EN: Record<string, string> = {
+  loss: "Warehouse loss",
+  damage: "Physical damage",
+  wrong_inspection: "Major inspection error",
+};
+
+export function incidentKindLabel(key: string, locale?: string): string {
+  return locale === "en-US" ? (INCIDENT_KIND_EN[key] ?? key) : (INCIDENT_KIND_ZH[key] ?? key);
+}
+
+export const DISPOSITION_ACTION_EN: Record<string, string> = {
+  to_forwarder: "Ship to forwarder",
+  to_domestic_address: "Ship to China address",
+  return_to_seller: "Return to seller",
+  retain: "Extend storage",
+  reserve_reference: "Reserve as Golden Sample",
+};
+
+export function dispositionActionLabel(key: string, locale?: string): string {
+  return locale === "en-US" ? (DISPOSITION_ACTION_EN[key] ?? key) : (DISPOSITION_ACTION_ZH[key] ?? key);
+}
+
+export const TRACKING_ALERT_KIND_EN: Record<string, string> = {
+  exception: "Carrier exception reported",
+  stalled: "Tracking stalled",
+  delivered_unreceived: "Delivered but not checked in",
+  stale_transit: "Stale transit update",
+  delivery_exception: "Delivery failure / intercept",
+  returned_to_sender: "Returned to sender",
+  sync_failed: "Repeated carrier sync failure",
+};
+
+export function trackingAlertKindLabel(key: string, locale?: string): string {
+  return locale === "en-US" ? (TRACKING_ALERT_KIND_EN[key] ?? key) : (TRACKING_ALERT_KIND_ZH[key] ?? key);
+}
+
 export function auditActionLabel(actionKey: string, locale?: string): string {
   if (locale !== "en-US") return AUDIT_ACTION_ZH[actionKey] ?? actionKey;
   const words = actionKey.replace(/_/g, " ").trim();

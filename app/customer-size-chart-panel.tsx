@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { localizeErrorCode } from "../packages/core/i18n/messages";
 import type { EnabledLocale } from "../packages/core/locale-contract";
+import { useLocale } from "./i18n-client";
 import { request, RequestError, stamp, Table, Tag, useLoad, type Row } from "./ui";
 
 interface Props {
@@ -62,7 +63,8 @@ export function CustomerSizeChartPanel({
   purchaseMaterialsCount,
   onUpdated,
 }: Props) {
-  const zh = locale === "zh-CN";
+  const { locale: ctxLocale } = useLocale();
+  const zh = (locale ?? ctxLocale) === "zh-CN";
   const [expanded, setExpanded] = useState(false);
   const [tab, setTab] = useState<"size_chart" | "purchase">("size_chart");
   const [busy, setBusy] = useState(false);
@@ -235,7 +237,7 @@ export function CustomerSizeChartPanel({
             size_label: manualSize.trim() || "M",
             point_code: manualPointLabel.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "pom_1",
             point_label: manualPointLabel.trim() || "Chest Width",
-            circumference_mode: /half|半围/i.test(manualPointLabel) ? "flat_half" : "linear",
+            circumference_mode: /half|\u534a\u56f4/i.test(manualPointLabel) ? "flat_half" : "linear",
             stretch_state: "natural_relaxed",
             unit: manualUnit,
             target_value: targetNum,
@@ -278,12 +280,12 @@ export function CustomerSizeChartPanel({
       setSelectedSpecId(String(res.spec.id));
       setNoticeMsg(
         res.ocr_failed
-          ? zh
+          ? (zh
             ? `原文件已关联（OCR 当前不可用或未识别 [${res.ocr_error_code ?? "FALLBACK"}]），可对照原件直接手工录入或粘贴表格。`
-            : `Original file attached; OCR unavailable (${res.ocr_error_code ?? "fallback"}) — manual entry remains unblocked.`
-          : zh
+            : `Original file attached; OCR unavailable (${res.ocr_error_code ?? "fallback"}) — manual entry remains unblocked.`)
+          : (zh
             ? "已完成尺码表辅助提取，请并列对照原件确认低置信度与单位/半围项后生效。"
-            : "OCR candidates extracted; compare side-by-side with the original file and confirm.",
+            : "OCR candidates extracted; compare side-by-side with the original file and confirm."),
       );
       specsLoad.reload();
       onUpdated();
@@ -430,12 +432,12 @@ export function CustomerSizeChartPanel({
       setMaterialWarnings(Array.isArray(res.warnings) ? (res.warnings as string[]) : []);
       setNoticeMsg(
         res.ocr_failed
-          ? zh
+          ? (zh
             ? `原件已保存（OCR 未启用/失败 [${res.ocr_error_code ?? "FALLBACK"}]），请在下方手工确认供应商/单号备注；绝不阻断下单。`
-            : `Original attached; OCR unavailable (${res.ocr_error_code ?? "fallback"}) — confirm notes manually below.`
-          : zh
+            : `Original attached; OCR unavailable (${res.ocr_error_code ?? "fallback"}) — confirm notes manually below.`)
+          : (zh
             ? "已保存选填采购资料；提取文字仅作独立候选参考（绝不自动建档或推算 SKU）。"
-            : "Optional purchase material saved; extracted text is candidate-only (never auto-creates SKUs or profiles).",
+            : "Optional purchase material saved; extracted text is candidate-only (never auto-creates SKUs or profiles)."),
       );
       setPurchaseNote("");
       setPurchaseFile(null);
@@ -795,8 +797,8 @@ export function CustomerSizeChartPanel({
                           {draftRows.length > 15 && (
                             <button type="button" className="button sm ghost" onClick={() => setShowAllRows((v) => !v)}>
                               {showAllRows
-                                ? zh ? "仅显示前 15 行" : "Show first 15 rows"
-                                : zh ? `展开全部 ${draftRows.length} 行` : `Show all ${draftRows.length} rows`}
+                                ? (zh ? "仅显示前 15 行" : "Show first 15 rows")
+                                : (zh ? `展开全部 ${draftRows.length} 行` : `Show all ${draftRows.length} rows`)}
                             </button>
                           )}
 
@@ -845,8 +847,8 @@ export function CustomerSizeChartPanel({
                           {(activeEditingSpec.rows ?? []).length > 15 && (
                             <button type="button" className="button sm ghost" onClick={() => setShowAllRows((v) => !v)}>
                               {showAllRows
-                                ? zh ? "仅显示前 15 行" : "Show first 15 rows"
-                                : zh ? `展开全部 ${(activeEditingSpec.rows as Row[]).length} 行` : `Show all ${(activeEditingSpec.rows as Row[]).length} rows`}
+                                ? (zh ? "仅显示前 15 行" : "Show first 15 rows")
+                                : (zh ? `展开全部 ${(activeEditingSpec.rows as Row[]).length} 行` : `Show all ${(activeEditingSpec.rows as Row[]).length} rows`)}
                             </button>
                           )}
                           <button type="button" className="button sm" disabled={busy} onClick={() => void reviseSpecVersion(activeEditingSpec.id)}>

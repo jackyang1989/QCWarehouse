@@ -458,7 +458,7 @@ function QuoteEditor({actor, row, refreshing, reload, detail, detailLoad}: Inqui
           : dispatch === "deferred" ? ["邮件发送已延后，尚未确认送达。", "Email deferred. Delivery is not confirmed."]
           : ["尚未确认邮件发送状态。", "Email status unconfirmed."];
         const version = no + " v" + saved.current_version;
-        setBanner(["已签发并固化报价 " + version + "。" + delivery[0], "Approved and issued " + version + ". The version is locked. " + delivery[1]]);
+        setBanner([`已签发并固化报价 ${version}。${delivery[0]}`, `Approved and issued ${version}. The version is locked. ${delivery[1]}`]);
       } else if (status === "draft") setBanner(["已保存报价草稿 " + no + "。", "Saved quote draft " + no + "."]);
       else if (status === "in_review") setBanner(["报价 " + no + " 已提交独立审批。", "Submitted " + no + " for independent review."]);
       else setBanner(["报价 " + no + " 已撤回。", "Withdrew quote " + no + "."]);
@@ -490,10 +490,10 @@ function QuoteEditor({actor, row, refreshing, reload, detail, detailLoad}: Inqui
           line_items: draftItems,
           discount_cents: 0,
           ...terms,
-          exclusions_en: "Excludes destructive lab testing and international freight.",
           exclusions_zh: "不含破坏性实验室测试及国际段运费。",
-          terms_conditions_en: "Turnaround begins after all parcels arrive and pass intake check-in.",
+          exclusions_en: "Excludes destructive lab testing and international freight.",
           terms_conditions_zh: "交期自全部包裹到仓完成点收建档后起算。",
+          terms_conditions_en: "Turnaround begins after all parcels arrive and pass intake check-in.",
           internal_cost_note: internalCostNote.trim() || null,
           valid_until: validUntil,
         },
