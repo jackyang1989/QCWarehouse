@@ -144,7 +144,7 @@ export function WarehouseShiftHandover() {
         {d.detail?<Work key={d.detail.id+":"+d.detail.execution_generation} w={d.detail} supervisor={d.supervisor} done={done}/>:
           <section className={styles.panel}><h2>{t("收班前清点","Before leaving")}</h2><p>{t("请继续核对设备、待传原件及未结指令。空队列不代表设备或现场已交清。","Check equipment, pending originals and commands. An empty task list is not a physical handover.")}</p></section>}
       </div>}
-      {view==="equipment"&&<Equipment d={d}/>}
+      {view==="equipment"&&<Equipment d={d} done={done}/>}
       {view==="commands"&&<section className={styles.panel}><h2>{t("录像与未结指令","Open capture work")}</h2>
         <div className={styles.hold}>{t("有开始而无停止回执的录像须在原机位复核，不能将断线当作结束。","A recording without a stop receipt needs a check at its source. A disconnect is not a stop receipt.")}</div>
         {!d.commands.rows.length&&<p>{t("未发现未结指令。","No open commands recorded.")}</p>}
@@ -266,14 +266,85 @@ function Work({w,supervisor,done}:{w:Row;supervisor:boolean;done:Done}) {
   </section>;
 }
 
-function Equipment({d}:{d:Row}) {
+function Equipment({d,done}:{d:Row;done:Done}) {
   const {t,state}=useCopy();
+  const whId=d?.warehouse?.id?String(d.warehouse.id):"";
+  const shiftDate=d?.warehouse?.shift_date?String(d.warehouse.shift_date):"";
+  const shiftsLoad=useLoad(whId?`/staff/shifts?warehouse_id=${encodeURIComponent(whId)}&shift_date=${encodeURIComponent(shiftDate)}`:null);
+  const roster:Row[]=Array.isArray(shiftsLoad.data?.shifts)?shiftsLoad.data.shifts:(d?.shifts??[]);
+  const knownUsers=new Map<string,string>();
+  for(const s of [...(d?.shifts??[]),...roster]){
+    if(s?.user_id) knownUsers.set(String(s.user_id),String(s.display_name??s.shift_code??s.user_id));
+  }
+  const updateShiftStatus=async(shiftId:string,nextStatus:"scheduled"|"on_leave"|"completed"|"cancelled")=>{
+    await request(`/staff/shifts/${shiftId}/status`,"PATCH",{status:nextStatus});
+    shiftsLoad.reload();
+    done(t(`排班状态已更新为 ${state(nextStatus)}。`,`Shift status updated to ${state(nextStatus)}.`));
+  };
   return <div className={styles.board}>
-    <section className={styles.panel}><h2>{t("今日排班","Today's shifts")}</h2>
-      {!d.shifts.length&&<p>{t("未记录本日排班，不能推定人员在岗。","No shift on record; presence is unverified.")}</p>}
-      {d.shifts.map((s:Row)=><div className={styles.record} key={s.id}>
-        <strong>{s.display_name} · {s.shift_code}</strong><p>{s.start_time.slice(0,5)} – {s.end_time.slice(0,5)} · {state(s.status)}</p>
-        <small>{s.station_code} · {s.available_minutes} min</small></div>)}
+    <section className={styles.panel}>
+      <div className={styles.row+" "+styles.between}>
+        <h2>{t("今日排班","Today's shifts")}</h2>
+        <button type="button" className="button sm" onClick={shiftsLoad.reload}>{t("刷新排班","Refresh shifts")}</button>
+      </div>
+      {shiftsLoad.error&&<ErrorBlock error={shiftsLoad.error}/>}
+      {!roster.length&&<p>{t("未记录本日排班，不能推定人员在岗。","No shift on record; presence is unverified.")}</p>}
+      {roster.map((s:Row)=><div className={styles.record} key={s.id}>
+        <strong>{(s.display_name||knownUsers.get(String(s.user_id))||String(s.user_id).slice(0,8))} · {s.shift_code}</strong>
+        <p>{String(s.start_time??"").slice(0,5)} – {String(s.end_time??"").slice(0,5)} · {state(s.status)}</p>
+        <small>{s.station_code??t("未绑定工位","No station")} · {s.available_minutes} min{s.notes?` · ${s.notes}`:""}</small>
+        {d?.supervisor&&<div className={styles.row} style={{gap:6,marginTop:6,flexWrap:"wrap"}}>
+          {(["scheduled","completed","on_leave","cancelled"] as const).filter(st=>st!==s.status).map(st=>(
+            <Action sm key={st} run={()=>updateShiftStatus(String(s.id),st)}>{state(st)}</Action>
+          ))}
+        </div>}
+      </div>)}
+      {d?.supervisor&&whId&&<details style={{marginTop:10}}>
+        <summary className="button sm">{t("登记或调整排班","Schedule or update shift")}</summary>
+        <Form label={t("保存排班记录","Save shift record")} run={async f=>{
+          await request("/staff/shifts","PUT",{
+            warehouse_id:whId,
+            user_id:text(f,"user_id"),
+            workstation_id:text(f,"workstation_id")||null,
+            shift_date:text(f,"shift_date"),
+            shift_code:text(f,"shift_code"),
+            start_time:text(f,"start_time"),
+            end_time:text(f,"end_time"),
+            available_minutes:Number(text(f,"available_minutes"))||480,
+            status:text(f,"status"),
+            notes:text(f,"notes")||undefined,
+          });
+          shiftsLoad.reload();
+          done(t("排班记录已保存。","Shift record saved."));
+        }}>
+          <label>{t("员工 ID（可从下拉提示选择）","Staff User ID")}
+            <input name="user_id" required list="qcw-shift-staff-list" placeholder="UUID"/>
+          </label>
+          <datalist id="qcw-shift-staff-list">
+            {[...knownUsers.entries()].map(([uid,lbl])=><option key={uid} value={uid}>{lbl}</option>)}
+          </datalist>
+          {Array.isArray(d?.stations)&&d.stations.length>0&&<label>{t("默认工位（选填）","Workstation (optional)")}
+            <select name="workstation_id" defaultValue="">
+              <option value="">{t("不绑定固定工位","Any workstation")}</option>
+              {d.stations.map((st:Row)=><option key={st.id} value={st.id}>{st.station_code} · {t(st.name_zh,st.name_en)}</option>)}
+            </select>
+          </label>}
+          <label>{t("班次日期","Shift Date")}<input name="shift_date" type="date" required defaultValue={shiftDate}/></label>
+          <label>{t("班次编码","Shift Code")}<input name="shift_code" required defaultValue="DAY-A" pattern="[A-Za-z0-9._-]+"/></label>
+          <label>{t("开始时间 (HH:MM)","Start Time (HH:MM)")}<input name="start_time" required defaultValue="09:00"/></label>
+          <label>{t("结束时间 (HH:MM)","End Time (HH:MM)")}<input name="end_time" required defaultValue="18:00"/></label>
+          <label>{t("可用工时（分钟）","Available Minutes")}<input name="available_minutes" type="number" min={1} max={960} required defaultValue={480}/></label>
+          <label>{t("排班状态","Shift Status")}
+            <select name="status" defaultValue="scheduled">
+              <option value="scheduled">{state("scheduled")}</option>
+              <option value="on_leave">{state("on_leave")}</option>
+              <option value="completed">{state("completed")}</option>
+              <option value="cancelled">{state("cancelled")}</option>
+            </select>
+          </label>
+          <label>{t("备注（选填）","Notes (optional)")}<input name="notes" maxLength={500}/></label>
+        </Form>
+      </details>}
     </section>
     <section className={styles.panel}><h2>{t("机位与设备","Stations and devices")}</h2>
       <small>{t("线上状态只反映设备回执。开班需试机，收班需在原终端确认录像停止与待传文件。","Telemetry is not a physical check. At shift start test the equipment. Before leaving, confirm recording has stopped and inspect pending files on the original device.")}</small>

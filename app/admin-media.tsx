@@ -156,8 +156,8 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
           <Action sm run={async () => setTab("reconcile")}>{tab === "reconcile" ? l("● 守恒对账与恢复", "● Recon & Recovery") : l("守恒对账与恢复", "Recon & Recovery")}</Action>
           {canAccessCaptureSpike && (
             <>
-              <Action sm run={async () => setTab("capture_spike")}>{tab === "capture_spike" ? l("● 早期摄影探针 (189A)", "● Capture Probe (189A)") : l("早期摄影探针 (189A)", "Capture Probe (189A)")}</Action>
-              <Action sm run={async () => setTab("capture_channels")}>{tab === "capture_channels" ? l("● 无线三通道协议 (189)", "● 3-Channel Wireless (189)") : l("无线三通道协议 (189)", "3-Channel Wireless (189)")}</Action>
+              <Action sm run={async () => setTab("capture_spike")}>{tab === "capture_spike" ? l("● 早期摄影探针", "● Capture Probe") : l("早期摄影探针", "Capture Probe")}</Action>
+              <Action sm run={async () => setTab("capture_channels")}>{tab === "capture_channels" ? l("● 无线三通道协议", "● 3-Channel Wireless") : l("无线三通道协议", "3-Channel Wireless")}</Action>
             </>
           )}
         </div>
@@ -527,6 +527,57 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
                 </Action>
               )}
             </div>
+
+            {isSuperAdmin && (
+              <details>
+                <summary className="button sm">{l("登记存储费用单价卡", "Add Storage Cost Rate Card")}</summary>
+                <Form
+                  label={l("发布费用单价卡", "Create Rate Card")}
+                  run={async (f) => {
+                    try {
+                      const res = await request("/staff/admin/media/rate-cards", "POST", {
+                        currency: text(f, "currency").toUpperCase(),
+                        rate_version: text(f, "rate_version"),
+                        storage_gb_month_cents: Number(text(f, "storage_gb_month_cents")) || 0,
+                        ...(text(f, "egress_gb_cents") ? { egress_gb_cents: Number(text(f, "egress_gb_cents")) } : {}),
+                        ...(text(f, "class_a_per_million_cents") ? { class_a_per_million_cents: Number(text(f, "class_a_per_million_cents")) } : {}),
+                        ...(text(f, "class_b_per_million_cents") ? { class_b_per_million_cents: Number(text(f, "class_b_per_million_cents")) } : {}),
+                        ...(text(f, "storage_instance_id") ? { storage_instance_id: text(f, "storage_instance_id") } : {}),
+                      });
+                      setNotice({
+                        tone: "success",
+                        text: l(
+                          `已发布存储费率版本 ${res.rate_version ?? text(f, "rate_version")}。`,
+                          `Created storage rate card version ${res.rate_version ?? text(f, "rate_version")}.`,
+                        ),
+                      });
+                      reloadAll();
+                    } catch (e) {
+                      onErr(e);
+                    }
+                  }}
+                >
+                  <div className="grid two">
+                    <label>{l("费率版本标识", "Rate Version")}<input name="rate_version" required placeholder="2026-Q4-v1" /></label>
+                    <label>{l("计价币种", "Currency")}
+                      <select name="currency" defaultValue="USD">
+                        <option value="USD">USD</option>
+                        <option value="CNY">CNY</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div className="grid two">
+                    <label>{l("月存储单价（分 / GB·月）", "Storage cents / GB·month")}<input name="storage_gb_month_cents" type="number" min={0} required defaultValue={150} /></label>
+                    <label>{l("下行流量单价（分 / GB，选填）", "Egress cents / GB (optional)")}<input name="egress_gb_cents" type="number" min={0} /></label>
+                  </div>
+                  <div className="grid two">
+                    <label>{l("Class A 请求费（分 / 百万次，选填）", "Class A / 1M cents (optional)")}<input name="class_a_per_million_cents" type="number" min={0} /></label>
+                    <label>{l("Class B 请求费（分 / 百万次，选填）", "Class B / 1M cents (optional)")}<input name="class_b_per_million_cents" type="number" min={0} /></label>
+                  </div>
+                  <label>{l("限定存储实例 UUID（留空全局生效）", "Storage Instance UUID (optional)")}<input name="storage_instance_id" /></label>
+                </Form>
+              </details>
+            )}
 
             <Table
               headers={[l("异常类型", "Anomaly Type"), l("严重度", "Severity"), l("详情", "Details"), l("状态", "State"), l("操作", "Action")]}

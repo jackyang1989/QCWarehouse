@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useState } from "react";
 import { useLocale } from "./locale-context";
-import { Empty, ErrorBlock, Form, Panel, request, RequestError, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
+import { Action, Empty, ErrorBlock, Form, Panel, request, RequestError, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
 import { BizTag, StatusBanner } from "./admin-labels";
 import { AdminCaptureVerificationPanel } from "./admin-capture-verification";
 import { AdminCaptureChannelsPanel } from "./admin-capture-channels";
@@ -162,6 +162,7 @@ export function OperationsDesk() {
     <div id="worker-pool-outcomes"><WorkerPoolRuntimePanel overview={workerOverview} reloadQueues={reloadQueues}/></div>
     <SystemHealthAndRecoveryPanel/>
     <LaunchReadinessAndRehearsalPanel/>
+    <OperationsGovernanceSection say={say}/>
   </>;
 }
 
@@ -582,6 +583,308 @@ function WorkerPoolRuntimePanel({overview, reloadQueues}: {overview: ReturnType<
           })}
         </>
       )}
+    </Panel>
+  );
+}
+
+function OperationsGovernanceSection({ say }: { say: (cn: string, en: string) => string }) {
+  const entitiesLoad = useLoad("/staff/admin/legal-entities");
+  const merchantsLoad = useLoad("/staff/admin/merchant-instances");
+  const readinessLoad = useLoad("/staff/admin/opening-readiness");
+  const closureLoad = useLoad("/staff/admin/order-closure-policy");
+  const [govMsg, setGovMsg] = useState("");
+  const [govErr, setGovErr] = useState<string | null>(null);
+  const toErr = (e: unknown) => (e instanceof Error ? e.message : say("操作失败", "Operation failed"));
+
+  const entities = (entitiesLoad.data?.entities ?? []) as Row[];
+  const merchants = (merchantsLoad.data?.instances ?? []) as Row[];
+  const readiness = readinessLoad.data as Row | undefined;
+  const closurePolicy = closureLoad.data as Row | undefined;
+  const reloadAll = () => {
+    entitiesLoad.reload();
+    merchantsLoad.reload();
+    readinessLoad.reload();
+    closureLoad.reload();
+  };
+
+  const readinessCaps = readiness?.capabilities ? Object.entries(readiness.capabilities as Record<string, Row>) : [];
+  const capLabels: Record<string, [string, string]> = {
+    google_oidc: ["Google 登录", "Google Sign-In"],
+    microsoft_oidc: ["Microsoft 登录", "Microsoft Sign-In"],
+    stripe_live: ["Stripe 正式收单", "Stripe Live Payments"],
+    legal_entity: ["营业主体信息", "Legal Entity"],
+    default_warehouse: ["默认公共仓址", "Default Warehouse"],
+    email_primary: ["主发信通道", "Primary Email Channel"],
+    kuaidi100_logistics: ["快递100物流", "Kuaidi100 Logistics"],
+    paypal_manual: ["PayPal 人工核对（备用）", "PayPal Manual (Backup)"],
+    ocr_paddle: ["OCR 辅助识别", "OCR Assist"],
+  };
+  const entityStatusLabels: Record<string, [string, string]> = {
+    draft: ["草稿", "Draft"],
+    active: ["已激活", "Active"],
+    retired: ["已停用", "Retired"],
+  };
+  const merchantStatusLabels: Record<string, [string, string]> = {
+    accepting_new: ["接收新单", "Accepting New"],
+    legacy_only: ["仅存量", "Legacy Only"],
+    paused: ["已暂停", "Paused"],
+    revoked: ["已吊销", "Revoked"],
+    retired: ["已退役", "Retired"],
+  };
+
+  return (
+    <Panel
+      title={say("开业就绪矩阵与商事治理", "Opening Readiness & Commercial Governance")}
+      subtitle={say("管理法定主体、收款商户实例、开业核心检查项与订单关闭策略（高危写操作需近期多因素认证）", "Manage legal entities, payment merchant instances, launch readiness checks, and order closure policy")}
+      badge={<button type="button" className="button sm" onClick={reloadAll}>{say("刷新治理状态", "Refresh Governance")}</button>}
+    >
+      {govErr ? <ErrorBlock error={govErr} /> : null}
+      {govMsg ? <p className="notice ok" role="status">{govMsg}</p> : null}
+
+      <div className="stack-xs">
+        <strong>{say("开业必要能力就绪矩阵", "Opening Readiness Matrix")}</strong>
+        {readinessLoad.error ? (
+          <ErrorBlock error={readinessLoad.error} />
+        ) : !readiness ? (
+          <p className="small muted">{say("正在读取开业就绪检查…", "Loading opening readiness…")}</p>
+        ) : (
+          <>
+            <div className="row wrap small">
+              <Tag tone={readiness.all_required_configured ? "green" : "yellow"}>
+                {readiness.all_required_configured
+                  ? say("必填项已就绪（仍需业务审批放行）", "Required items configured (approval pending)")
+                  : say(`缺少必填项 (${Array.isArray(readiness.missing_required) ? readiness.missing_required.length : 0})`, `Missing required (${Array.isArray(readiness.missing_required) ? readiness.missing_required.length : 0})`)}
+              </Tag>
+              <Tag tone={readiness.opening_approved ? "green" : "gray"}>
+                {readiness.opening_approved ? say("已批准开放经营", "Approved for launch") : say("未最终批准放行", "Not approved for production launch")}
+              </Tag>
+              {readiness.demo_mode && <Tag tone="yellow">{say("演示模式开启", "Demo mode active")}</Tag>}
+            </div>
+            <div className="metric-grid">
+              {readinessCaps.map(([key, entry]) => {
+                const lbl = capLabels[key] ?? [key, key];
+                const ok = Boolean(entry.configured ?? entry.enabled);
+                return (
+                  <div className="metric-card" key={key}>
+                    <span>{say(lbl[0], lbl[1])}</span>
+                    <strong>{ok ? say("已配置", "Configured") : say("未就绪", "Missing")}</strong>
+                    <span className="small muted">
+                      {entry.tier === "required"
+                        ? say("必填能力", "Required")
+                        : entry.tier === "conditional"
+                          ? say("条件开启", "Conditional")
+                          : say("可选能力", "Optional")}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
+      </div>
+
+      <hr />
+
+      <div className="grid two">
+        <div className="stack-xs">
+          <strong>{say("收款主体与主体资质", "Legal Entities")}</strong>
+          {entitiesLoad.error ? <ErrorBlock error={entitiesLoad.error} /> : (
+            <Table
+              headers={[say("编码", "Code"), say("法定名称", "Legal Name"), say("状态", "Status"), say("操作", "Actions")]}
+              empty={say("暂无法定主体记录。", "No legal entities yet.")}
+              rows={entities.map((ent) => {
+                const st = entityStatusLabels[String(ent.status)] ?? [String(ent.status), String(ent.status)];
+                return [
+                  <code className="code" key="c">{String(ent.entity_code ?? "")}</code>,
+                  <span key="n">{String(ent.legal_name ?? ent.public_trade_name ?? "")}{ent.is_default_for_new_orders ? ` (${say("默认", "Default")})` : ""}</span>,
+                  <Tag key="s" tone={ent.status === "active" ? "green" : ent.status === "retired" ? "gray" : "yellow"}>{say(st[0], st[1])}</Tag>,
+                  <div className="row wrap" key="a">
+                    {ent.status === "draft" && (
+                      <Action sm run={async () => {
+                        setGovErr(null); setGovMsg("");
+                        try {
+                          await request(`/staff/admin/legal-entities/${ent.id}/activate`, "POST", {});
+                          setGovMsg(say(`主体 ${ent.entity_code} 已激活。`, `Legal entity ${ent.entity_code} activated.`));
+                          reloadAll();
+                        } catch (e) { setGovErr(toErr(e)); }
+                      }}>{say("激活", "Activate")}</Action>
+                    )}
+                    {ent.status !== "retired" && (
+                      <Action sm run={async () => {
+                        setGovErr(null); setGovMsg("");
+                        try {
+                          await request(`/staff/admin/legal-entities/${ent.id}/retire`, "POST", {});
+                          setGovMsg(say(`主体 ${ent.entity_code} 已停用。`, `Legal entity ${ent.entity_code} retired.`));
+                          reloadAll();
+                        } catch (e) { setGovErr(toErr(e)); }
+                      }}>{say("停用", "Retire")}</Action>
+                    )}
+                  </div>,
+                ];
+              })}
+            />
+          )}
+          <details>
+            <summary className="button sm">{say("新建主体草稿", "New Legal Entity Draft")}</summary>
+            <Form label={say("创建主体草稿", "Create Legal Entity Draft")} run={async (f) => {
+              setGovErr(null); setGovMsg("");
+              await request("/staff/admin/legal-entities", "POST", {
+                entity_code: text(f, "entity_code"),
+                entity_type: text(f, "entity_type"),
+                public_trade_name: text(f, "public_trade_name"),
+                legal_name: text(f, "legal_name"),
+                jurisdiction: text(f, "jurisdiction"),
+                registration_no: text(f, "registration_no") || undefined,
+                tax_id: text(f, "tax_id") || undefined,
+                contact_email: text(f, "contact_email"),
+                service_address: text(f, "service_address"),
+              });
+              setGovMsg(say("主体草稿已创建，请复核后激活。", "Legal entity draft created."));
+              reloadAll();
+            }}>
+              <label>{say("主体编码", "Entity Code")}<input name="entity_code" required minLength={2} maxLength={40} placeholder="QCW-HK-01" /></label>
+              <label>{say("主体类型", "Entity Type")}
+                <select name="entity_type" defaultValue="company">
+                  <option value="company">{say("企业公司", "Company")}</option>
+                  <option value="sole_proprietor">{say("个体工商户", "Sole Proprietor")}</option>
+                  <option value="individual_operator">{say("个人经营者", "Individual Operator")}</option>
+                </select>
+              </label>
+              <label>{say("对外商号", "Public Trade Name")}<input name="public_trade_name" required /></label>
+              <label>{say("法定名称", "Legal Name")}<input name="legal_name" required /></label>
+              <label>{say("注册司法辖区", "Jurisdiction")}<input name="jurisdiction" required placeholder="HK / CN / US" /></label>
+              <label>{say("注册号 / BR 号（公司必填）", "Registration No.")}<input name="registration_no" /></label>
+              <label>{say("税号（选填）", "Tax ID (Optional)")}<input name="tax_id" /></label>
+              <label>{say("公开联系邮箱", "Contact Email")}<input name="contact_email" type="email" required /></label>
+              <label>{say("法律送达地址", "Service Address")}<input name="service_address" required minLength={6} /></label>
+            </Form>
+          </details>
+        </div>
+
+        <div className="stack-xs">
+          <strong>{say("收款商户实例", "Merchant Instances")}</strong>
+          {merchantsLoad.error ? <ErrorBlock error={merchantsLoad.error} /> : (
+            <Table
+              headers={[say("实例", "Instance"), say("渠道/环境", "Provider / Env"), say("状态", "Status"), say("流转", "Transition")]}
+              empty={say("暂无商户实例。", "No merchant instances yet.")}
+              rows={merchants.map((m) => {
+                const st = merchantStatusLabels[String(m.status)] ?? [String(m.status), String(m.status)];
+                return [
+                  <span key="c"><code className="code">{String(m.instance_code ?? "")}</code>{m.is_primary_for_new_orders ? " ★" : ""}</span>,
+                  <span key="p">{`${String(m.provider)} (${String(m.environment)})`}</span>,
+                  <Tag key="s" tone={m.status === "accepting_new" ? "green" : m.status === "paused" ? "yellow" : "gray"}>{say(st[0], st[1])}</Tag>,
+                  <Form key="f" label={say("更新状态", "Update Status")} run={async (f) => {
+                    setGovErr(null); setGovMsg("");
+                    await request(`/staff/admin/merchant-instances/${m.id}/status`, "POST", {
+                      status: text(f, "status"),
+                      reason: text(f, "reason"),
+                    });
+                    setGovMsg(say(`商户 ${m.instance_code} 状态已更新。`, `Merchant ${m.instance_code} status updated.`));
+                    reloadAll();
+                  }}>
+                    <select name="status" defaultValue={String(m.status ?? "accepting_new")}>
+                      <option value="accepting_new">{say("接收新单", "Accepting New")}</option>
+                      <option value="legacy_only">{say("仅存量", "Legacy Only")}</option>
+                      <option value="paused">{say("暂停", "Paused")}</option>
+                      <option value="revoked">{say("吊销", "Revoked")}</option>
+                      <option value="retired">{say("退役", "Retired")}</option>
+                    </select>
+                    <input name="reason" required minLength={3} placeholder={say("变更原因", "Reason")} />
+                  </Form>,
+                ];
+              })}
+            />
+          )}
+          <details>
+            <summary className="button sm">{say("绑定新商户实例", "Add Merchant Instance")}</summary>
+            <Form label={say("创建商户实例", "Create Merchant Instance")} run={async (f) => {
+              setGovErr(null); setGovMsg("");
+              const currencies = text(f, "supported_currencies").split(",").map((s) => s.trim().toUpperCase()).filter((s): s is "USD" | "CNY" => s === "USD" || s === "CNY");
+              await request("/staff/admin/merchant-instances", "POST", {
+                instance_code: text(f, "instance_code"),
+                provider: text(f, "provider"),
+                environment: text(f, "environment"),
+                legal_entity_id: text(f, "legal_entity_id"),
+                external_account_id: text(f, "external_account_id"),
+                supported_currencies: currencies.length ? currencies : ["USD"],
+                settlement_account_masked: text(f, "settlement_account_masked"),
+                status: text(f, "status"),
+                is_primary_for_new_orders: f.get("is_primary_for_new_orders") === "on",
+              });
+              setGovMsg(say("商户实例已创建。", "Merchant instance created."));
+              reloadAll();
+            }}>
+              <label>{say("实例编码", "Instance Code")}<input name="instance_code" required minLength={2} maxLength={40} /></label>
+              <label>{say("支付渠道", "Provider")}
+                <select name="provider" defaultValue="stripe">
+                  <option value="stripe">Stripe</option>
+                  <option value="paypal_manual">{say("PayPal 人工核对（备用）", "PayPal Manual")}</option>
+                  <option value="paypal_auto">{say("PayPal 自动", "PayPal Auto")}</option>
+                </select>
+              </label>
+              <label>{say("运行环境", "Environment")}
+                <select name="environment" defaultValue="live">
+                  <option value="live">{say("正式环境", "Live")}</option>
+                  <option value="sandbox">{say("沙盒测试", "Sandbox")}</option>
+                </select>
+              </label>
+              <label>{say("关联主体", "Legal Entity")}
+                <select name="legal_entity_id" required defaultValue={entities[0]?.id ?? ""}>
+                  <option value="">{say("请选择主体", "Select legal entity")}</option>
+                  {entities.map((e) => <option key={String(e.id)} value={String(e.id)}>{`${e.entity_code} · ${e.legal_name}`}</option>)}
+                </select>
+              </label>
+              <label>{say("外部商户号", "External Account ID")}<input name="external_account_id" required minLength={3} /></label>
+              <label>{say("结算账户掩码", "Masked Settlement Account")}<input name="settlement_account_masked" required placeholder="**** 4242" /></label>
+              <label>{say("支持币种（逗号分隔）", "Currencies (comma separated)")}<input name="supported_currencies" defaultValue="USD,CNY" /></label>
+              <label>{say("初始状态", "Initial Status")}
+                <select name="status" defaultValue="accepting_new">
+                  <option value="accepting_new">{say("接收新单", "Accepting New")}</option>
+                  <option value="legacy_only">{say("仅存量", "Legacy Only")}</option>
+                  <option value="paused">{say("暂停", "Paused")}</option>
+                </select>
+              </label>
+              <label><input type="checkbox" name="is_primary_for_new_orders" /> {say("设为同渠道同环境默认新单实例", "Set as primary for new orders")}</label>
+            </Form>
+          </details>
+        </div>
+      </div>
+
+      <hr />
+
+      <div className="stack-xs">
+        <strong>{say("订单关闭治理策略", "Order Closure Policy")}</strong>
+        {closureLoad.error ? <ErrorBlock error={closureLoad.error} /> : !closurePolicy ? (
+          <p className="small muted">{say("正在加载订单关闭策略…", "Loading order closure policy…")}</p>
+        ) : (
+          <Form label={say("保存订单关闭策略", "Save Order Closure Policy")} run={async (f) => {
+            setGovErr(null); setGovMsg("");
+            await request("/staff/admin/order-closure-policy", "PUT", {
+              auto_close_enabled: f.get("auto_close_enabled") === "on",
+              allow_manual_close: f.get("allow_manual_close") === "on",
+              unarrived_cancel_reminder_days: Number(text(f, "unarrived_cancel_reminder_days")) || 14,
+              scope_decline_expiry_days: Number(text(f, "scope_decline_expiry_days")) || 14,
+              note: text(f, "note") || undefined,
+            });
+            setGovMsg(say("订单关闭策略已更新。", "Order closure policy saved."));
+            closureLoad.reload();
+          }}>
+            <div className="row wrap">
+              <label><input type="checkbox" name="auto_close_enabled" defaultChecked={Boolean(closurePolicy.auto_close_enabled)} /> {say("启用系统自动关闭", "Enable auto-close")}</label>
+              <label><input type="checkbox" name="allow_manual_close" defaultChecked={Boolean(closurePolicy.allow_manual_close)} /> {say("允许管理员人工受控关闭", "Allow controlled manual close")}</label>
+            </div>
+            <div className="grid two">
+              <label>{say("未到货取消提醒天数", "Unarrived cancel reminder (days)")}
+                <input name="unarrived_cancel_reminder_days" type="number" min={1} max={180} defaultValue={Number(closurePolicy.unarrived_cancel_reminder_days ?? 14)} />
+              </label>
+              <label>{say("超期拒绝复核保留天数", "Scope decline expiry (days)")}
+                <input name="scope_decline_expiry_days" type="number" min={1} max={180} defaultValue={Number(closurePolicy.scope_decline_expiry_days ?? 14)} />
+              </label>
+            </div>
+            <label>{say("策略备注", "Policy Note")}<input name="note" defaultValue={String(closurePolicy.note ?? "")} maxLength={500} /></label>
+          </Form>
+        )}
+      </div>
     </Panel>
   );
 }

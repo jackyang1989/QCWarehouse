@@ -78,6 +78,25 @@ export function AdminPaymentsMerchantsHub({ actor }: { actor: Actor }) {
             <a className="button sm" href="/api/v1/staff/admin/payments/reconciliation-by-merchant.csv">
               {copy("导出分商户对账 CSV", "Export merchant CSV")}
             </a>
+            {isSuperAdmin && (
+              <Action sm run={async () => {
+                setErr(undefined);
+                try {
+                  const res = await request("/staff/admin/payments/webhooks/purge-expired", "POST", {});
+                  setNotice({
+                    tone: "success",
+                    text: copy(
+                      `已清理 ${res.purged ?? 0} 条过期 Webhook 原始载荷（保留法定保全记录）。`,
+                      `Purged ${res.purged ?? 0} expired webhook raw payload(s) (legal-hold items retained).`,
+                    ),
+                  });
+                  reload();
+                  reloadRec();
+                } catch (e) { showError(e); }
+              }}>
+                {copy("清理过期 Webhook 载荷 (MFA)", "Purge expired webhook payloads (MFA)")}
+              </Action>
+            )}
           </div>
         }
       >

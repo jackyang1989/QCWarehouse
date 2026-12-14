@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useState } from "react";
 import { useLocale } from "./locale-context";
-import { ErrorBlock, Form, ModalDrawer, Panel, RequestError, Select, Table, Tag, checked, request, text, useLoad, useWorkspaceStamp, type Row } from "./ui";
+import { Action, ErrorBlock, Form, ModalDrawer, Panel, RequestError, Select, Table, Tag, checked, request, text, useLoad, useWorkspaceStamp, type Row } from "./ui";
 import type { Locale } from "./admin-staff-desk";
 
 const base = "/staff/golden-samples";
@@ -64,6 +64,7 @@ export function AdminGoldenDesk({actor}:{actor:Row}) {
   const stamp=useWorkspaceStamp();
   const [q,setQuery]=useState(""), [state,setState]=useState(""), [offset,setOffset]=useState(0);
   const [selected,select]=useState(""), [policy,showPolicy]=useState(false);
+  const [sweepNotice,setSweepNotice]=useState("");
   const params=new URLSearchParams({q,offset:String(offset)});
   if(state==="unassigned") params.set("unassigned","1");
   else if (state) params.set("state",state);
@@ -75,7 +76,16 @@ export function AdminGoldenDesk({actor}:{actor:Row}) {
     </div><div className="actions">
       {canCompare(actor) && <Link className="button" href="/wh/compare">{l("仓库质审与封存","Warehouse QA and seals")}</Link>}
       {data?.capabilities.policy && <button className="button" onClick={()=>showPolicy(true)}>{l("保管费与到期提醒","Fees and reminders")}</button>}
+      {(data?.capabilities.policy || actor.roles.includes("super_admin")) && <Action run={async()=>{
+        const res=await request(base+"/custody/run-sweep","POST",{});
+        setSweepNotice(l(
+          `确认样到期巡检完成：到期 ${res.expired_count ?? 0} 件，催缴提醒入队 ${res.reminders_queued ?? 0} 条。`,
+          `Custody expiry sweep completed: ${res.expired_count ?? 0} expired, ${res.reminders_queued ?? 0} reminder(s) queued.`,
+        ));
+        list.reload();
+      }}>{l("运行到期保管巡检","Run custody expiry sweep")}</Action>}
     </div></div>
+    {sweepNotice && <p className="notice ok" role="status">{sweepNotice}</p>}
     <Panel title={l("保管队列","Custody queue")} badge={<button className="button sm" onClick={list.reload}>{l("刷新","Refresh")}</button>}>
       <Form inline label={l("查找","Find")} run={async f=>{setQuery(text(f,"search"));setOffset(0);list.reload();}}>
         <label>{l("样品、封签、客户、订单或仓库","Item, seal, customer, order or site")}<input type="search" name="search" maxLength={120}/></label>

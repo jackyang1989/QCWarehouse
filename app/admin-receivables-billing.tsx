@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Action, Empty, ErrorBlock, Form, Panel, RequestError, Table, Tag, request, useLoad, type Row } from "./ui";
+import { Action, Empty, ErrorBlock, Form, Panel, RequestError, Table, Tag, request, text, useLoad, type Row } from "./ui";
 import { useLocale } from "./locale-context";
 import { localizeErrorCode } from "../packages/core/i18n/messages";
 
@@ -221,7 +221,20 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
       <Panel
         title={say("应收账单与商户对账", "Receivables and merchant reconciliation")}
         subtitle={say("按收款商户实例与币种核对毛收入、平台网关手续费、渠道实结、人工录得快递/包材成本、原商户退款、争议冻结与账龄分布。", "Review gross receipts, gateway fees, net settlements, carrier and packing costs, refunds, dispute holds and aging by merchant account and currency.")}
-        badge={<button type="button" className="button sm" onClick={refreshReconciliation}>{say("刷新账务", "Refresh billing")}</button>}
+        badge={<div className="row wrap" style={{ gap: 8 }}>
+          <Action sm run={async () => {
+            const res = await request("/staff/billing/reminders/run", "POST", {});
+            setFeedback({
+              source: "refunds",
+              status: say(
+                `催款提醒调度完成：入队 ${res.queued ?? 0} 条，停止 ${res.stopped ?? 0} 条。`,
+                `Billing reminder dispatch finished: ${res.queued ?? 0} queued, ${res.stopped ?? 0} stopped.`,
+              ),
+            });
+            refreshReconciliation();
+          }}>{say("执行到期账单提醒", "Run billing reminders")}</Action>
+          <button type="button" className="button sm" onClick={refreshReconciliation}>{say("刷新账务", "Refresh billing")}</button>
+        </div>}
       >
         {obLoad.error && <ErrorBlock error={obLoad.error} />}
         {recLoad.error && <ErrorBlock error={recLoad.error} />}
@@ -606,6 +619,57 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
             />
           </div>
         )}
+        <details style={{ marginTop: 14 }}>
+          <summary className="button sm">{say("手工财务调账与冲销登记", "Manual Billing Adjustment & Write-off")}</summary>
+          <Form
+            label={say("提交调账凭证", "Record Billing Adjustment")}
+            run={async (f) => {
+              const delta = Number(text(f, "delta_cents"));
+              await request("/staff/billing/adjustments", "POST", {
+                adjustment_kind: text(f, "adjustment_kind"),
+                currency: text(f, "currency"),
+                delta_cents: delta,
+                reason: text(f, "reason"),
+                ...(text(f, "org_id") ? { org_id: text(f, "org_id") } : {}),
+                ...(text(f, "obligation_id") ? { obligation_id: text(f, "obligation_id") } : {}),
+                ...(text(f, "payment_intent_id") ? { payment_intent_id: text(f, "payment_intent_id") } : {}),
+                ...(text(f, "merchant_instance_id") ? { merchant_instance_id: text(f, "merchant_instance_id") } : {}),
+              });
+              setFeedback({
+                source: "refunds",
+                status: say("手工调账分录已记入不可变账本。", "Manual billing adjustment recorded."),
+              });
+              refreshReconciliation();
+            }}
+          >
+            <div className="grid two">
+              <label>{say("调账类型", "Adjustment Kind")}
+                <select name="adjustment_kind" defaultValue="reconciliation_writeoff">
+                  <option value="reconciliation_writeoff">{say("对账平账核销", "Reconciliation write-off")}</option>
+                  <option value="fee_adjustment">{say("网关手续费调整", "Fee adjustment")}</option>
+                  <option value="fx_variance">{say("汇兑损益调整", "FX variance")}</option>
+                  <option value="goodwill_credit">{say("商誉减免贷项", "Goodwill credit")}</option>
+                </select>
+              </label>
+              <label>{say("币种", "Currency")}
+                <select name="currency" defaultValue="USD">
+                  <option value="USD">USD</option>
+                  <option value="CNY">CNY</option>
+                </select>
+              </label>
+            </div>
+            <div className="grid two">
+              <label>{say("变动金额（最小单位分，可正可负非零）", "Delta (minor cents, non-zero integer)")}
+                <input name="delta_cents" type="number" required placeholder="-500" />
+              </label>
+              <label>{say("原因说明", "Reason")}<input name="reason" required minLength={4} maxLength={500} /></label>
+            </div>
+            <div className="grid two">
+              <label>{say("客户组织 UUID（选填）", "Org UUID (optional)")}<input name="org_id" /></label>
+              <label>{say("应收单 UUID（选填）", "Obligation UUID (optional)")}<input name="obligation_id" /></label>
+            </div>
+          </Form>
+        </details>
       </Panel>
     </div>
   );

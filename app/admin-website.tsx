@@ -71,7 +71,7 @@ function SelectControl({
   );
 }
 
-type Tab="pages"|"media"|"seo"|"funnel"|"examples";
+type Tab="pages"|"media"|"seo"|"funnel"|"examples"|"contact_routes";
 type Load=ReturnType<typeof useLoad>;
 type Notice={message:[string,string]; error?:boolean; page?:ReturnType<typeof cmsVersion>&{id:string}};
 type Run=(current:()=>boolean)=>Promise<void>;
@@ -148,20 +148,23 @@ function WebsiteWorkspace({actor}:{actor:Actor}) {
   const mediaLoad=useLoad(tab==="media" ? base+"/media" : null);
   const seoLoad=useLoad(tab==="seo" ? base+"/seo-audit" : null);
   const funnelLoad=useLoad(tab==="funnel" ? base+"/funnel?days="+funnelDays : null);
+  const contactLoad=useLoad(tab==="contact_routes" ? "/staff/admin/public-contact-config" : null);
+  const retiredLoad=useLoad(tab==="contact_routes" ? "/staff/admin/public-retired-routes" : null);
   const overview=ready(overviewLoad) && overviewLoad.data?.page_counts && overviewLoad.data?.media_counts &&
     Number.isInteger(overviewLoad.data.funnel_event_total) ? overviewLoad.data : undefined;
   const pages:Row[]|undefined=ready(pagesLoad) && Array.isArray(pagesLoad.data?.pages) ? pagesLoad.data.pages : undefined;
   const detail=pages && ready(detailLoad) && cmsDetailFor(detailLoad.data,selectedPageId) ? detailLoad.data : undefined;
   const page=detail?.page;
-  const activeLoad=tab==="media"?mediaLoad:tab==="seo"?seoLoad:tab==="funnel"?funnelLoad:pagesLoad;
+  const activeLoad=tab==="media"?mediaLoad:tab==="seo"?seoLoad:tab==="funnel"?funnelLoad:tab==="contact_routes"?contactLoad:pagesLoad;
   const directory=useOperation(err=>{notify(errorNotice(err));if(mustRecheck(err))refresh();});
   const tabs:[Tab,string][]=[
     ["pages",copy("Pages and publishing","页面内容与发布流")],["media",copy("Public media rights","公开媒体与图片授权")],
     ["examples",copy("Report examples","示例报告与撤销")],["seo",copy("SEO and indexing","SEO 与索引健康检查")],
-    ["funnel",copy("Visitor conversion","获客转化漏斗")],
+    ["funnel",copy("Visitor conversion","获客转化漏斗")],["contact_routes",copy("Contact & retired routes","公开联系与下线路由")],
   ];
   function refresh() {
     overviewLoad.reload();
+    if (tab==="contact_routes") {contactLoad.reload();retiredLoad.reload();return;}
     if (tab!=="examples") activeLoad.reload();
     if (selectedPageId && tab==="pages") detailLoad.reload();
   }
@@ -172,6 +175,7 @@ function WebsiteWorkspace({actor}:{actor:Actor}) {
     if(next==="media") mediaLoad.reload();
     if(next==="seo") seoLoad.reload();
     if(next==="funnel") funnelLoad.reload();
+    if(next==="contact_routes") {contactLoad.reload();retiredLoad.reload();}
   }
   function openPage(id:string|null) {
     notify(undefined);select(id);detailLoad.reload();
@@ -245,6 +249,7 @@ function WebsiteWorkspace({actor}:{actor:Actor}) {
         {ready(funnelLoad) && funnelLoad.data?.window_days===funnelDays && funnelLoad.data?.counts ?
           <Funnel funnel={funnelLoad.data}/> : <ReadStatus load={funnelLoad}/>}
     </Panel>}
+    {overview && tab==="contact_routes" && <ContactAndRoutesPanel contactLoad={contactLoad} retiredLoad={retiredLoad} refresh={refresh} notify={notify}/>}
   </div>;
 }
 
@@ -577,5 +582,136 @@ function Funnel({funnel}:{funnel:Row}) {
       {copy("Estimate completion: ","估价完成率：")}{rate(funnel.conversion_rates?.estimate_completion_rate)}{" · "}
       {copy("Checkout clicks after estimates: ","估价后下单点击率：")}{rate(funnel.conversion_rates?.cta_after_estimate_rate)}
     </> : copy("No visitor events were recorded for this period. No conversion rates are shown.","当前窗口没有真实访客行为记录，不显示转化率。")}</div>
+  </div>;
+}
+
+function ContactAndRoutesPanel({contactLoad,retiredLoad,refresh,notify}:{
+  contactLoad:Load;retiredLoad:Load;refresh:()=>void;notify:Notify;
+}) {
+  const {copy}=useWords();
+  const cfg=contactLoad.data as Row|undefined;
+  const routes=(retiredLoad.data?.routes??[]) as Row[];
+  const [err,setErr]=useState<Notice>();
+  return <div className="stack">
+    {err && <ErrorBlock error={copy(...err.message)}/>}
+    <Panel title={copy("Public contact widget and SLA","公开官网联系设置与服务时效")}
+      subtitle={copy("Configure public support email, optional verified WhatsApp link, business hours, and floating help widget (requires recent MFA).","配置官网公开支持邮箱、已认证 WhatsApp 通道、服务时间与悬浮联系提示（需近期多因素认证）。")}>
+      {contactLoad.error ? <ErrorBlock error={cmsError(copy,undefined,403)}/> : !cfg ? <ReadStatus load={contactLoad} retry={refresh}/> :
+        <Form label={copy("Save public contact settings","保存公开联系配置")} run={async f=>{
+          setErr(undefined);
+          try {
+            await request("/staff/admin/public-contact-config","PUT",{
+              support_email:text(f,"support_email"),
+              whatsapp_enabled:f.get("whatsapp_enabled")==="on",
+              whatsapp_verified:f.get("whatsapp_verified")==="on",
+              whatsapp_number:text(f,"whatsapp_number")||undefined,
+              whatsapp_url:text(f,"whatsapp_url")||undefined,
+              business_hours_zh:text(f,"business_hours_zh"),
+              business_hours_en:text(f,"business_hours_en"),
+              response_sla_zh:text(f,"response_sla_zh"),
+              response_sla_en:text(f,"response_sla_en"),
+              timezone:text(f,"timezone"),
+              widget_enabled:f.get("widget_enabled")==="on",
+              widget_notice_zh:text(f,"widget_notice_zh"),
+              widget_notice_en:text(f,"widget_notice_en"),
+            });
+            notify({message:["Public contact settings saved.","公开官网联系配置已保存。"]});
+            refresh();
+          } catch(e) {
+            setErr(errorNotice(e));
+            throw e;
+          }
+        }}>
+          <div className="grid two">
+            <Field name="support_email" label={copy("Public support email","公开客服邮箱")} value={String(cfg.support_email??"")}/>
+            <Field name="timezone" label={copy("Display timezone","对外展示时区")} value={String(cfg.timezone??"Asia/Shanghai")}/>
+          </div>
+          <div className="grid two">
+            <Field name="business_hours_zh" label={copy("Business hours (Chinese)","服务时间（中文）")} value={String(cfg.business_hours_zh??"")}/>
+            <Field name="business_hours_en" label={copy("Business hours (English)","服务时间（英文）")} value={String(cfg.business_hours_en??"")}/>
+          </div>
+          <div className="grid two">
+            <Field name="response_sla_zh" label={copy("Response SLA (Chinese)","响应时效说明（中文）")} value={String(cfg.response_sla_zh??"")}/>
+            <Field name="response_sla_en" label={copy("Response SLA (English)","响应时效说明（英文）")} value={String(cfg.response_sla_en??"")}/>
+          </div>
+          <div className="grid two">
+            <Field name="whatsapp_number" label={copy("WhatsApp display number (optional)","WhatsApp 展示号码（选填）")} value={String(cfg.whatsapp_number??"")}/>
+            <Field name="whatsapp_url" label={copy("WhatsApp link URL (optional)","WhatsApp 跳转链接（选填）")} value={String(cfg.whatsapp_url??"")}/>
+          </div>
+          <div className="grid two">
+            <Field name="widget_notice_zh" label={copy("Widget notice (Chinese)","悬浮提示文案（中文）")} value={String(cfg.widget_notice_zh??"")}/>
+            <Field name="widget_notice_en" label={copy("Widget notice (English)","悬浮提示文案（英文）")} value={String(cfg.widget_notice_en??"")}/>
+          </div>
+          <div className="row wrap">
+            <label><input type="checkbox" name="widget_enabled" defaultChecked={Boolean(cfg.widget_enabled)}/> {copy("Show contact widget on website","在官网展示联系浮窗")}</label>
+            <label><input type="checkbox" name="whatsapp_enabled" defaultChecked={Boolean(cfg.whatsapp_enabled)}/> {copy("Enable WhatsApp entry","开启 WhatsApp 入口")}</label>
+            <label><input type="checkbox" name="whatsapp_verified" defaultChecked={Boolean(cfg.whatsapp_verified)}/> {copy("WhatsApp number verified","WhatsApp 已完成认证")}</label>
+          </div>
+        </Form>}
+    </Panel>
+
+    <Panel title={copy("Retired public routes (301 / 410)","公开下线路由与重定向治理 (301 / 410)")}
+      subtitle={copy("Manage retired marketing URLs outside reserved portals. Redirect with 301 or serve explicit 410 Gone notices.","管理门户保留前缀以外的公开历史路径，配置 301 重定向或 410 已下线说明。")}>
+      {retiredLoad.error ? <ErrorBlock error={cmsError(copy,undefined,403)}/> : !retiredLoad.data ? <ReadStatus load={retiredLoad} retry={refresh}/> : <>
+        <Table
+          headers={[copy("Path","原路径"),copy("HTTP Status","状态码"),copy("Target / Replacement","目标 / 替代路径"),copy("Title","标题"),copy("Action","操作")]}
+          empty={copy("No retired public routes configured.","当前未配置下线路由。")}
+          rows={routes.map(r=>[
+            <code className="code" key="p">{String(r.path??"")}</code>,
+            <Tag key="s" tone={Number(r.http_status)===301?"blue":"yellow"}>{String(r.http_status)}</Tag>,
+            <code className="code" key="t">{String(r.redirect_to||r.replacement_path||"/")}</code>,
+            String(copy(r.title_en??"",r.title_zh??"")),
+            <Action sm key="del" run={async()=>{
+              setErr(undefined);
+              try {
+                await request("/staff/admin/public-retired-routes","DELETE",{path:String(r.path)});
+                notify({message:[`Deleted retired route ${r.path}.`,`已移除下线路由 ${r.path}。`]});
+                refresh();
+              } catch(e) { setErr(errorNotice(e)); }
+            }}>{copy("Remove","删除")}</Action>,
+          ])}
+        />
+        <details style={{marginTop:12}}>
+          <summary className="button sm">{copy("Add or update retired route","新增或更新下线路由")}</summary>
+          <Form label={copy("Save retired route","保存下线路由")} run={async f=>{
+            setErr(undefined);
+            await request("/staff/admin/public-retired-routes","POST",{
+              path:text(f,"path"),
+              http_status:Number(text(f,"http_status")),
+              redirect_to:text(f,"redirect_to")||undefined,
+              title_zh:text(f,"title_zh"),
+              title_en:text(f,"title_en"),
+              reason_zh:text(f,"reason_zh"),
+              reason_en:text(f,"reason_en"),
+              replacement_path:text(f,"replacement_path"),
+            });
+            notify({message:["Retired public route saved.","公开下线路由已保存。"]});
+            refresh();
+          }}>
+            <div className="grid two">
+              <label>{copy("Public path","原公开路径")}<input name="path" required placeholder="/legacy-services"/></label>
+              <label>{copy("HTTP status","状态码")}
+                <select name="http_status" defaultValue="410">
+                  <option value="301">301 (Moved Permanently)</option>
+                  <option value="410">410 (Gone)</option>
+                </select>
+              </label>
+            </div>
+            <div className="grid two">
+              <label>{copy("Redirect target (for 301, optional)","301 重定向目标（选填）")}<input name="redirect_to" placeholder="/services"/></label>
+              <label>{copy("Replacement path (shown on 410 page)","替代引导路径")}<input name="replacement_path" required defaultValue="/"/></label>
+            </div>
+            <div className="grid two">
+              <label>{copy("Title (Chinese)","提示标题（中文）")}<input name="title_zh" required/></label>
+              <label>{copy("Title (English)","提示标题（英文）")}<input name="title_en" required/></label>
+            </div>
+            <div className="grid two">
+              <label>{copy("Reason (Chinese)","下线说明（中文）")}<input name="reason_zh" required/></label>
+              <label>{copy("Reason (English)","下线说明（英文）")}<input name="reason_en" required/></label>
+            </div>
+          </Form>
+        </details>
+      </>}
+    </Panel>
   </div>;
 }

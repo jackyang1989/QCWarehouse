@@ -2065,6 +2065,7 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
     </Panel>}
     {isHome&&<RecentUpdates notices={data.notices} onRead={reload}/>}
     {isHome&&<ProfilePreferences/>}
+    {isHome&&<B2bCompanyProfile/>}
     {isParcels&&<><div className="page-head"><h1>Parcels</h1><p className="muted">Register the seller’s tracking number, link parcels to orders, and inspect carrier events vs warehouse check-in status.</p></div>
     <details className="card" open={Boolean(parcelOrder)||undefined}>
       <summary>Register incoming parcel</summary>
@@ -2481,6 +2482,75 @@ function ProfilePreferences() {
       <small id="display-timezone-hint">{zh?"留空时使用浏览器时区。":"Leave blank to use your browser’s time zone."}</small>
     </Form>}
     {saved&&<p className="notice ok" role="status">{zh?"显示设置已保存。":"Display preferences saved."}</p>}
+  </Panel>;
+}
+
+function B2bCompanyProfile() {
+  const {locale}=useLocale();
+  const zh=locale==="zh-CN";
+  const copy=(cn:string,en:string)=>zh?cn:en;
+  const {data,error,reload}=useLoad("/me/b2b-profile");
+  const [saved,setSaved]=useState(false);
+  const p=(data?.profile??null) as Row|null;
+  const opt=(f:FormData,key:string)=>{const v=text(f,key).trim();return v?v:undefined;};
+  const buildContact=(f:FormData,prefix:string)=>{
+    const out:Record<string,string>={};
+    for(const k of ["name","email","phone","role_label"]){const v=opt(f,`${prefix}_${k}`);if(v)out[k]=v;}
+    return out;
+  };
+  const buildBilling=(f:FormData)=>{
+    const out:Record<string,string>={};
+    for(const k of ["billing_name","tax_id","billing_address","invoice_email","country"]){const v=opt(f,`bill_${k}`);if(v)out[k]=v;}
+    return out;
+  };
+  return <Panel
+    title={copy("企业资质与开票主体档案（选填）","Company & B2B Billing Profile (Optional)")}
+    subtitle={copy("独立维护企业名称、税号、账单开票抬头、商务对接人与常用供应商别名；不会影响个人专属收件码与订单隔离。","Optional company details, tax ID, billing recipient, contacts, and supplier aliases. Receiving code isolation stays unchanged.")}
+    badge={<button type="button" className="button sm" onClick={reload}>{copy("刷新","Refresh")}</button>}
+  >
+    {error&&<ErrorBlock error={error}/>}
+    {!data&&!error&&<p role="status" className="small muted">{copy("正在读取企业资料…","Loading company profile…")}</p>}
+    {p&&<Form key={String(p.profile_version??1)} label={copy("保存企业资料","Save Company Profile")} run={async f=>{
+      setSaved(false);
+      await request("/me/b2b-profile","PUT",{
+        business_name:text(f,"business_name").trim()||null,
+        brand_or_store_name:text(f,"brand_or_store_name").trim()||null,
+        business_country:text(f,"business_country").trim()||null,
+        billing_details:buildBilling(f),
+        primary_business_contact:buildContact(f,"pri"),
+        logistics_aftersales_contact:buildContact(f,"log"),
+        preferred_supplier_aliases:text(f,"preferred_supplier_aliases").split(/[,，]/).map(s=>s.trim()).filter(Boolean),
+        ...(typeof p.profile_version==="number"?{expected_version:p.profile_version}:{}),
+      });
+      setSaved(true);
+      reload();
+    }}>
+      <div className="grid two">
+        <label>{copy("企业名称 / 主体全称","Legal / Business Name")}<input name="business_name" defaultValue={String(p.business_name??"")} maxLength={160}/></label>
+        <label>{copy("品牌或店铺名称","Brand or Store Name")}<input name="brand_or_store_name" defaultValue={String(p.brand_or_store_name??"")} maxLength={160}/></label>
+      </div>
+      <div className="grid two">
+        <label>{copy("所在国家 / 地区","Country / Region")}<input name="business_country" defaultValue={String(p.business_country??"")} maxLength={80}/></label>
+        <label>{copy("常用供应商别名（逗号分隔）","Preferred Supplier Aliases (comma separated)")}<input name="preferred_supplier_aliases" defaultValue={Array.isArray(p.preferred_supplier_aliases)?p.preferred_supplier_aliases.join(", "):""} maxLength={300}/></label>
+      </div>
+      <div className="grid two">
+        <label>{copy("发票抬头名称","Billing Name")}<input name="bill_billing_name" defaultValue={String(p.billing_details?.billing_name??"")} maxLength={160}/></label>
+        <label>{copy("税号 / VAT 编号","Tax ID / VAT")}<input name="bill_tax_id" defaultValue={String(p.billing_details?.tax_id??"")} maxLength={80}/></label>
+      </div>
+      <div className="grid two">
+        <label>{copy("收票邮箱","Invoice Email")}<input name="bill_invoice_email" type="email" defaultValue={String(p.billing_details?.invoice_email??"")} maxLength={160}/></label>
+        <label>{copy("开票地址","Billing Address")}<input name="bill_billing_address" defaultValue={String(p.billing_details?.billing_address??"")} maxLength={240}/></label>
+      </div>
+      <div className="grid two">
+        <label>{copy("首要商务对接人","Primary Business Contact")}<input name="pri_name" defaultValue={String(p.primary_business_contact?.name??"")} maxLength={100}/></label>
+        <label>{copy("商务对接邮箱","Business Contact Email")}<input name="pri_email" type="email" defaultValue={String(p.primary_business_contact?.email??"")} maxLength={160}/></label>
+      </div>
+      <div className="grid two">
+        <label>{copy("物流与售后对接人","Logistics / After-sales Contact")}<input name="log_name" defaultValue={String(p.logistics_aftersales_contact?.name??"")} maxLength={100}/></label>
+        <label>{copy("物流对接电话","Logistics Phone")}<input name="log_phone" defaultValue={String(p.logistics_aftersales_contact?.phone??"")} maxLength={40}/></label>
+      </div>
+    </Form>}
+    {saved&&<p className="notice ok" role="status">{copy("企业与开票档案已保存。","Company and billing profile saved.")}</p>}
   </Panel>;
 }
 

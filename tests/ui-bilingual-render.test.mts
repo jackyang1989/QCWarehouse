@@ -14,6 +14,7 @@ import {
 } from "../app/storage-desk";
 import { OperationsDesk } from "../app/operations-desk";
 import { AdminUnifiedReceivablesPanel } from "../app/admin-receivables-billing";
+import { AdminPaymentsMerchantsHub } from "../app/admin-payments-hub";
 import { AdminMediaCenterDesk } from "../app/admin-media";
 import { AdminExceptionsProfitDesk } from "../app/admin-exceptions";
 import { AdminShippingRatesDesk } from "../app/admin-shipping-rates";
@@ -60,10 +61,14 @@ import {
 import { NotFound } from "../app/not-found";
 
 const req = createRequire(import.meta.url);
+const cssProxy: Record<string, string> = new Proxy({} as Record<string, string>, {
+  get: (_target, prop) => (typeof prop === "symbol" || prop === "__esModule" || prop === "then" ? undefined : prop === "default" ? (cssProxy as unknown as string) : String(prop)),
+});
 (req as any).extensions[".css"] = (mod: { exports: unknown }) => {
-  mod.exports = new Proxy({}, { get: (_target, prop) => String(prop) });
+  mod.exports = cssProxy;
 };
 const { AdminDesk, LogisticsConfiguration, TaskView, WarehouseDispatchBatch, WarehouseItemView, WarehousePackageView, WarehouseScan } = await import("../app/staff");
+const { WarehouseShiftHandover } = await import("../app/warehouse-shift-handover");
 
 const TEST_ACTOR = {
   id: "00000000-0000-0000-0000-000000000001",
@@ -196,6 +201,8 @@ const CASES: Array<{ name: string; build: (locale: "en-US" | "zh-CN") => ReactEl
   { name: "WarehouseScan (staff)", build: () => createElement(WarehouseScan, { actor: TEST_ACTOR }) },
   { name: "WarehousePackageView (staff)", build: () => createElement(WarehousePackageView, { code: "P000001", actor: TEST_ACTOR }) },
   { name: "WarehouseItemView (staff)", build: () => createElement(WarehouseItemView, { code: "S000001", actor: TEST_ACTOR }) },
+  { name: "AdminPaymentsMerchantsHub (admin-payments-hub)", build: () => createElement(AdminPaymentsMerchantsHub, { actor: TEST_ACTOR }) },
+  { name: "WarehouseShiftHandover (warehouse-shift-handover)", build: () => createElement(WarehouseShiftHandover) },
 ];
 
 for (const entry of CASES) {

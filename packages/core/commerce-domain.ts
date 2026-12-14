@@ -201,12 +201,17 @@ function generateProtectedReceivingCode(): string {
 }
 
 async function ensureReceivingCodeHistoryForOrg(db: DB, orgId: string): Promise<void> {
+  await lock(db, `receiving_code_history:${orgId}`);
   await db.query(
     `INSERT INTO customer_receiving_code_history (org_id, user_id, receiving_code, status, created_at)
      SELECT crp.org_id, crp.user_id, crp.receiving_code, 'active', crp.created_at
      FROM customer_receiving_profiles crp
      WHERE crp.org_id = $1
-     ON CONFLICT (receiving_code) DO NOTHING`,
+       AND NOT EXISTS (
+         SELECT 1 FROM customer_receiving_code_history h
+         WHERE h.org_id = crp.org_id AND h.status = 'active'
+       )
+     ON CONFLICT DO NOTHING`,
     [orgId],
   );
 }

@@ -817,6 +817,7 @@ function StaffCommunicationCenter({ actor, isSuperAdmin, viewerId }: { actor: Ac
     <StaffRules viewerId={viewerId} />
     {isSuperAdmin && <StaffChannelConfig />}
     {isSuperAdmin && <StaffNotificationTemplatesTranslation actor={actor} />}
+    {isSuperAdmin && <StaffNotificationTemplatesPanel />}
   </>;
 }
 
@@ -1258,4 +1259,127 @@ function StaffChannelConfig() {
       />
     </>}</StaffReadout>
   </Panel>;
+}
+
+function StaffNotificationTemplatesPanel() {
+  const { copy, term, count } = useStaffWords();
+  const tplLoad = useLoad("/staff/admin/notification-templates");
+  const readinessLoad = useLoad("/staff/admin/email-readiness");
+  const fb = useStaffFeedback();
+
+  const reloadAll = () => {
+    tplLoad.reload();
+    readinessLoad.reload();
+  };
+
+  return (
+    <Panel
+      title={copy("Notification templates & email readiness", "通知模板发布与邮件就绪状态")}
+      subtitle={copy(
+        "Create draft templates with validated variables ({ref}, {link}), publish independently, and verify live email delivery channels.",
+        "维护仅包含安全变量 ({ref}, {link}) 的通知模板草稿，独立审核发布并核对邮件投递通道真实送达状态。",
+      )}
+      badge={<button type="button" className="button sm" onClick={reloadAll}>{copy("Refresh", "刷新")}</button>}
+    >
+      {fb.feedback}
+      <StaffReadout load={readinessLoad} valid={r => !!r.channels && !!r.delivery_stats}>{(readiness) => {
+        const resend = readiness.channels?.resend ?? {};
+        const postmark = readiness.channels?.postmark ?? {};
+        const stats = readiness.delivery_stats ?? {};
+        return (
+          <div className="metric-grid" style={{ marginBottom: 12 }}>
+            <div className="metric-card">
+              <span>{copy("Resend primary channel", "Resend 发信通道")}</span>
+              <strong>{resend.configured ? copy("Configured", "已配置") : copy("Not configured", "未配置")}</strong>
+              <small>
+                {resend.connection_tested ? copy("Conn OK", "连通正常") : copy("Unverified", "未测连通")} ·{" "}
+                {resend.verified_live_delivery ? copy("Live delivered", "已有实发") : copy("No live receipts", "暂无实发回执")}
+              </small>
+            </div>
+            <div className="metric-card">
+              <span>{copy("Postmark backup channel", "Postmark 备用通道")}</span>
+              <strong>{postmark.configured ? copy("Configured", "已配置") : copy("Not configured", "未配置")}</strong>
+              <small>
+                {postmark.connection_tested ? copy("Conn OK", "连通正常") : copy("Unverified", "未测连通")} ·{" "}
+                {postmark.verified_live_delivery ? copy("Live delivered", "已有实发") : copy("No live receipts", "暂无实发回执")}
+              </small>
+            </div>
+            <div className="metric-card">
+              <span>{copy("Live deliveries / deferred", "真实送达 / 延迟重投")}</span>
+              <strong>{count(stats.live_delivered_count ?? 0)} / {count(stats.live_deferred_count ?? 0)}</strong>
+              <small>{copy("Submitted", "已提交")}: {count(stats.live_submitted_count ?? 0)} · {copy("Bounced", "退信")}: {count(stats.live_bounced_count ?? 0)}</small>
+            </div>
+          </div>
+        );
+      }}</StaffReadout>
+
+      <StaffReadout load={tplLoad} valid={r => Array.isArray(r.templates)}>{({ templates }) => (
+        <Table
+          headers={[
+            copy("Template code", "模板编码"),
+            copy("Locale", "语言"),
+            copy("Version", "版本"),
+            copy("Status", "状态"),
+            copy("Subject", "标题模板"),
+            copy("Action", "操作"),
+          ]}
+          empty={copy("No notification templates created yet.", "尚未创建通知模板。")}
+          rows={templates.map((tpl: Row) => [
+            <span className="code" key="c">{String(tpl.template_code ?? "")}</span>,
+            String(tpl.locale ?? ""),
+            `v${tpl.version ?? 1}`,
+            <Tag key="st" tone={tpl.status === "published" ? "green" : tpl.status === "draft" ? "yellow" : "gray"}>{term(String(tpl.status ?? ""))}</Tag>,
+            String(tpl.subject_template ?? ""),
+            tpl.status === "draft" ? (
+              <Action sm key="pub" run={() => fb.run(async () => {
+                await request(`/staff/admin/notification-templates/${tpl.id}/publish`, "POST", {});
+                reloadAll();
+                return [
+                  `Published template ${tpl.template_code} (${tpl.locale}) v${tpl.version}.`,
+                  `模板 ${tpl.template_code} (${tpl.locale}) v${tpl.version} 已发布。`,
+                ];
+              })}>{copy("Publish draft", "发布草稿")}</Action>
+            ) : (
+              <span key="done" className="small muted">{copy("Published", "已生效")}</span>
+            ),
+          ])}
+        />
+      )}</StaffReadout>
+
+      <details style={{ marginTop: 12 }}>
+        <summary className="button sm">{copy("New template draft", "新建通知模板草稿")}</summary>
+        <Form
+          label={copy("Save template draft", "保存模板草稿")}
+          run={async (f) => {
+            await fb.run(async () => {
+              const allowed = ["ref", "link"].filter((v) => f.get(`var_${v}`) === "on");
+              await request("/staff/admin/notification-templates", "POST", {
+                template_code: text(f, "template_code"),
+                locale: text(f, "locale"),
+                subject_template: text(f, "subject_template"),
+                body_template: text(f, "body_template"),
+                allowed_variables: allowed,
+              });
+              reloadAll();
+              return ["Notification template draft created.", "通知模板草稿已创建。"];
+            });
+          }}
+        >
+          <label>{copy("Template code", "模板编码")}<input name="template_code" required minLength={2} maxLength={80} placeholder="order.ready" /></label>
+          <label>{copy("Locale", "语言")}
+            <select name="locale" defaultValue="en-US">
+              <option value="en-US">en-US</option>
+              <option value="zh-CN">zh-CN</option>
+            </select>
+          </label>
+          <label>{copy("Subject template", "邮件标题模板")}<input name="subject_template" required maxLength={200} /></label>
+          <label>{copy("Body template", "邮件正文模板")}<textarea name="body_template" rows={3} required maxLength={2000} /></label>
+          <div className="row wrap">
+            <label><input type="checkbox" name="var_ref" defaultChecked /> {copy("Allow {ref}", "允许 {ref} 单号变量")}</label>
+            <label><input type="checkbox" name="var_link" defaultChecked /> {copy("Allow {link}", "允许 {link} 跳转变量")}</label>
+          </div>
+        </Form>
+      </details>
+    </Panel>
+  );
 }
