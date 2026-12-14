@@ -637,3 +637,239 @@ export async function decideProductionRestoreApproval(
 
   return { approval: updated, ops_runbook_steps: runbook };
 }
+
+export type ScheduledBackupDispatchResult = {
+  policies_checked: number;
+  executed_count: number;
+  alerts_opened_or_updated: number;
+  alerts_resolved: number;
+  affected: number;
+  results: Array<{
+    policy_key: string;
+    schedule_slot: string | null;
+    executed: boolean;
+    healthy: boolean;
+    alert_code: string | null;
+    latest_run_id: string | null;
+    latest_run_status: string | null;
+    execution_error: string | null;
+  }>;
+};
+
+export async function evaluateAndDispatchScheduledBackups(
+  db: Pick<DB, "query">,
+  opts?: {
+    now?: Date;
+    executeBackup?: (
+      policyKey: string,
+      scheduleSlot: string,
+    ) => Promise<{ executed?: boolean; run_id?: string | null; status?: string; error?: string } | void>;
+  },
+): Promise<ScheduledBackupDispatchResult> {
+  const now = opts?.now ?? new Date();
+  const policies = (
+    await db.query<{
+      policy_key: string;
+      schedule_cron: string;
+      timezone: string;
+      target_rpo_seconds: number;
+    }>(
+      `SELECT policy_key, schedule_cron, timezone, target_rpo_seconds
+       FROM backup_policies
+       WHERE enabled = true
+       ORDER BY policy_key ASC`,
+    )
+  ).rows;
+
+  let executedCount = 0;
+  let alertsOpenedOrUpdated = 0;
+  let alertsResolved = 0;
+  const results: ScheduledBackupDispatchResult["results"] = [];
+
+  for (const policy of policies) {
+    let slot: string | null = null;
+    let scheduleError: string | null = null;
+    try {
+      slot = backupScheduleSlot(policy.schedule_cron, policy.timezone, now);
+    } catch (err) {
+      scheduleError = err instanceof Error ? err.message : "BACKUP_INVALID_SCHEDULE";
+    }
+
+    let executed = false;
+    let executionError: string | null = null;
+    if (slot && opts?.executeBackup) {
+      const existingSlot = (
+        await db.query<{ exists: boolean }>(
+          `SELECT EXISTS (
+             SELECT 1 FROM backup_runs WHERE policy_key = $1 AND schedule_slot = $2
+           ) AS exists`,
+          [policy.policy_key, slot],
+        )
+      ).rows[0]?.exists;
+      if (!existingSlot) {
+        try {
+          const execRes = await opts.executeBackup(policy.policy_key, slot);
+          if (!execRes || execRes.executed !== false) {
+            executed = true;
+            executedCount += 1;
+          }
+          if (execRes && typeof execRes.error === "string" && execRes.error.trim()) {
+            executionError = execRes.error.trim();
+          }
+        } catch (err) {
+          executionError = err instanceof Error ? err.message : String(err);
+        }
+      }
+    }
+
+    const latestRun = (
+      await db.query<{
+        id: string;
+        run_code: string;
+        status: string;
+        error_code: string | null;
+        error_summary: string | null;
+        finished_at: Date | null;
+      }>(
+        `SELECT id, run_code, status, error_code, error_summary, finished_at
+         FROM backup_runs
+         WHERE policy_key = $1
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [policy.policy_key],
+      )
+    ).rows[0] ?? null;
+
+    const latestGoodRun = (
+      await db.query<{
+        id: string;
+        run_code: string;
+        status: string;
+        finished_at: Date;
+      }>(
+        `SELECT id, run_code, status, finished_at
+         FROM backup_runs
+         WHERE policy_key = $1
+           AND status IN ('integrity_verified', 'awaiting_restore_drill', 'restore_verified')
+           AND finished_at IS NOT NULL
+         ORDER BY (status = 'restore_verified') DESC, finished_at DESC
+         LIMIT 1`,
+        [policy.policy_key],
+      )
+    ).rows[0] ?? null;
+
+    const ageSeconds = latestGoodRun
+      ? Math.max(0, Math.round((now.getTime() - new Date(latestGoodRun.finished_at).getTime()) / 1000))
+      : null;
+
+    let alertCode: string | null = null;
+    let severity: "warning" | "critical" = "warning";
+    let titleEn = "";
+    let titleZh = "";
+    let summary = "";
+    let runbookHint = "Configure SOURCE_DATABASE_URL, RECOVERY_ISOLATED_ADMIN_URL, and QCW_BACKUP_EXECUTOR_ENABLED=1 on the controlled worker or run manual backup & restore verification.";
+
+    if (scheduleError) {
+      alertCode = "BACKUP_POLICY_SCHEDULE_INVALID";
+      severity = "warning";
+      titleEn = `Backup policy ${policy.policy_key} has an invalid schedule`;
+      titleZh = `备份策略 ${policy.policy_key} 调度配置无效`;
+      summary = `Schedule validation failed (${scheduleError}) for cron='${policy.schedule_cron}' timezone='${policy.timezone}'.`;
+      runbookHint = "Fix schedule_cron or timezone in /admin/backups policy settings.";
+    } else if (executionError) {
+      alertCode = "BACKUP_SCHEDULE_EXECUTION_FAILED";
+      severity = "critical";
+      titleEn = `Scheduled backup execution failed for ${policy.policy_key}`;
+      titleZh = `定时备份执行失败（${policy.policy_key}）`;
+      summary = `Controlled backup dispatch at slot ${slot ?? "n/a"} failed: ${executionError}. Latest good run: ${latestGoodRun?.run_code ?? "none"}.`;
+    } else if (latestRun?.status === "failed") {
+      alertCode = "BACKUP_SCHEDULED_RUN_FAILED";
+      severity = "critical";
+      titleEn = `Latest backup run failed (${policy.policy_key})`;
+      titleZh = `最近一次备份运行失败（${policy.policy_key}）`;
+      summary = `Latest backup run ${latestRun.run_code} failed (${latestRun.error_code ?? "UNKNOWN"}: ${latestRun.error_summary ?? "no details"}).`;
+    } else if (!latestGoodRun) {
+      alertCode = "BACKUP_RPO_MISSING_VERIFIED_RUN";
+      severity = "warning";
+      titleEn = `No verified backup run within RPO (${policy.policy_key})`;
+      titleZh = `尚无满足 RPO 的有效备份记录（${policy.policy_key}）`;
+      summary = `Policy ${policy.policy_key} (target RPO ${policy.target_rpo_seconds}s) has no completed backup run. executor_configured=${Boolean(opts?.executeBackup)}.`;
+    } else if (ageSeconds !== null && ageSeconds > policy.target_rpo_seconds) {
+      alertCode = "BACKUP_RPO_OVERDUE";
+      severity = ageSeconds > policy.target_rpo_seconds * 2 ? "critical" : "warning";
+      titleEn = `Backup RPO overdue (${policy.policy_key})`;
+      titleZh = `系统备份已超过 RPO 时限（${policy.policy_key}）`;
+      summary = `Latest completed backup ${latestGoodRun.run_code} is ${ageSeconds}s old, exceeding target RPO ${policy.target_rpo_seconds}s. executor_configured=${Boolean(opts?.executeBackup)}.`;
+    }
+
+    const dedupKey = `backup_schedule_overdue:${policy.policy_key}`.slice(0, 160);
+    if (alertCode) {
+      await db.query(
+        `INSERT INTO monitoring_alerts (
+           id, dedup_key, domain_key, severity, status, alert_code,
+           title_en, title_zh, summary, runbook_hint,
+           linked_entity_type, linked_entity_id
+         ) VALUES ($1, $2, 'backup_recovery', $3, 'open', $4, $5, $6, $7, $8, 'backup_policy', $9)
+         ON CONFLICT (dedup_key) WHERE status IN ('open', 'acknowledged') DO UPDATE
+         SET severity = CASE
+               WHEN monitoring_alerts.severity = 'critical' OR EXCLUDED.severity = 'critical' THEN 'critical'
+               ELSE EXCLUDED.severity
+             END,
+             alert_code = EXCLUDED.alert_code,
+             title_en = EXCLUDED.title_en,
+             title_zh = EXCLUDED.title_zh,
+             summary = EXCLUDED.summary,
+             runbook_hint = EXCLUDED.runbook_hint,
+             last_seen_at = now(),
+             occurrence_count = monitoring_alerts.occurrence_count + 1,
+             updated_at = now()`,
+        [
+          uuid(),
+          dedupKey,
+          severity,
+          alertCode,
+          titleEn,
+          titleZh,
+          summary,
+          runbookHint,
+          policy.policy_key,
+        ],
+      );
+      alertsOpenedOrUpdated += 1;
+    } else {
+      const resolvedRes = await db.query(
+        `UPDATE monitoring_alerts
+         SET status = 'resolved',
+             resolved_at = now(),
+             resolution_source = 'probe_recovery',
+             updated_at = now()
+         WHERE dedup_key = $1
+           AND status IN ('open', 'acknowledged')`,
+        [dedupKey],
+      );
+      if ((resolvedRes.rowCount ?? 0) > 0) {
+        alertsResolved += resolvedRes.rowCount ?? 0;
+      }
+    }
+
+    results.push({
+      policy_key: policy.policy_key,
+      schedule_slot: slot,
+      executed,
+      healthy: alertCode === null,
+      alert_code: alertCode,
+      latest_run_id: latestRun?.id ?? null,
+      latest_run_status: latestRun?.status ?? null,
+      execution_error: executionError,
+    });
+  }
+
+  return {
+    policies_checked: policies.length,
+    executed_count: executedCount,
+    alerts_opened_or_updated: alertsOpenedOrUpdated,
+    alerts_resolved: alertsResolved,
+    affected: executedCount + alertsOpenedOrUpdated + alertsResolved,
+    results,
+  };
+}

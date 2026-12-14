@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { BilingualEntityPanel } from "./bilingual-editor";
 import { Action, ErrorBlock, Panel, request, Table, Tag, useLoad } from "./ui";
 import type { Actor } from "../packages/core/common";
 
@@ -367,6 +368,35 @@ export function AdminReportTemplatesDesk({ actor }: { actor: Actor }) {
                 </label>
               </div>
             </div>
+
+            {String(activeCopy["zh-CN"]?.report_title || tpl.name_zh || "").trim() && (
+              <div style={{ marginTop: 14 }}>
+                <BilingualEntityPanel
+                  key={String(latestVer.id)}
+                  entityType="report_template_version"
+                  entityId={String(latestVer.id)}
+                  entityLabel={`${String(tpl.name_zh ?? tpl.code)} · v${latestVer.version_no}`}
+                  purposeCode="REPORT_TEXT_LOCALIZE"
+                  actor={actor}
+                  fields={[
+                    {
+                      field_key: "report_title",
+                      label: "报告主标题",
+                      source_text: String(activeCopy["zh-CN"]?.report_title || tpl.name_zh || ""),
+                    },
+                    ...(activeCopy["zh-CN"]?.disclaimer
+                      ? [
+                          {
+                            field_key: "disclaimer",
+                            label: "免责声明",
+                            source_text: String(activeCopy["zh-CN"].disclaimer),
+                          },
+                        ]
+                      : []),
+                  ]}
+                />
+              </div>
+            )}
           </Panel>
 
           <Panel

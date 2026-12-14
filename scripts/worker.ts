@@ -33,9 +33,16 @@ async function runPoolLoop(poolName: QueuePoolName, laneIndex: number, isRunning
 async function runSchedulerLoop(isRunning: () => boolean): Promise<void> {
   const workerId = `pid-${process.pid}:scheduler`;
   await recordWorkerHeartbeat("scheduler", workerId, { status: "running", activeJobs: 0 });
+  const backupExecutor = process.env.QCW_BACKUP_EXECUTOR_ENABLED === "1"
+    ? async () => {
+        const { runDueBackup } = await import("./execute-backup-schedule");
+        await runDueBackup();
+        return { executed: true };
+      }
+    : undefined;
   while (isRunning()) {
     try {
-      await trackingTick({ workerId, forceDue: false });
+      await trackingTick({ workerId, forceDue: false, backupExecutor });
     } catch {
       await recordWorkerHeartbeat("scheduler", workerId, { status: "degraded", activeJobs: 0 });
       console.error("Scheduler tick failed. Check scheduled_job_checkpoints.");

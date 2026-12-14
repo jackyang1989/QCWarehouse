@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { BilingualEntityPanel } from "./bilingual-editor";
 import { useLocale } from "./i18n-client";
 import { Action, ErrorBlock, Panel, request, Table, Tag, useLoad } from "./ui";
 import type { Actor } from "../packages/core/common";
@@ -71,6 +72,7 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
   const copy = (zh: string, en: string) => locale === "zh-CN" ? zh : en;
   const overview = useLoad("/staff/admin/freight/overview");
   const [tab, setTab] = useState<"templates" | "fx" | "zones" | "preview">("templates");
+  const [bilingualTplId, setBilingualTplId] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
 
@@ -524,6 +526,54 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
               ])}
             />
           </Panel>
+
+          {templates.length > 0 && (() => {
+            const activeTpl = templates.find((t) => String(t.id) === bilingualTplId) ?? templates[0];
+            if (!activeTpl) return null;
+            return (
+              <div className="stack" style={{ gap: 8 }}>
+                <label className="row" style={{ gap: 8, alignItems: "center" }}>
+                  <span className="small muted">{copy("选择需翻译的运费模板", "Template for bilingual overlay")}</span>
+                  <select value={String(activeTpl.id)} onChange={(e) => setBilingualTplId(e.target.value)}>
+                    {templates.map((t) => (
+                      <option key={String(t.id)} value={String(t.id)}>
+                        {t.code} · {t.name_zh}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <BilingualEntityPanel
+                  key={String(activeTpl.id)}
+                  entityType="freight_rate_template"
+                  entityId={String(activeTpl.id)}
+                  entityLabel={`${String(activeTpl.code)} · ${String(activeTpl.name_zh ?? "")}`}
+                  purposeCode="KNOWLEDGE_TRANSLATION_DRAFT"
+                  actor={actor}
+                  fields={[
+                    {
+                      field_key: "name",
+                      label: "模板名称",
+                      source_text: String(activeTpl.name_zh ?? ""),
+                    },
+                    {
+                      field_key: "carrier_name",
+                      label: "承运商名称",
+                      source_text: String(activeTpl.carrier_name_zh ?? ""),
+                    },
+                    ...(activeTpl.notes_zh
+                      ? [
+                          {
+                            field_key: "notes",
+                            label: "说明备注",
+                            source_text: String(activeTpl.notes_zh),
+                          },
+                        ]
+                      : []),
+                  ]}
+                />
+              </div>
+            );
+          })()}
         </>
       )}
 

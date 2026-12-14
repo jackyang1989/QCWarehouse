@@ -591,4 +591,118 @@ test("3. Anonymous draft lifecycle: HttpOnly session binding, hash storage, v2 p
     service_groups: [{ group_id: "g1", service_type: "inspection", product_type_code: "t_shirt", base_qty: 1 }],
   }, "POST", 429);
   resetPublicEstimateRateLimiter();
+
+  // Track 2A (QC-AUD-011): GET /catalog exposes M02 measurement point metadata & POST /public/estimate enforces specified/all point parity
+  await admin.fetch("/staff/admin/measurement-templates/seed-init", {}, "POST", 200);
+  const { body: mtList } = await admin.fetch("/staff/admin/measurement-templates");
+  await reviewer.fetch(
+    "/staff/admin/measurement-templates/batch-publish",
+    {
+      ids: (mtList.templates ?? []).map((t: { id: string }) => t.id),
+      note: "Publish measurement templates for Wave 28",
+    },
+    "POST",
+    200,
+  );
+  const { body: catalogAfterSeed } = await visitorA.fetch("/catalog");
+  const tshirtCatalog = catalogAfterSeed.knowledge_catalog.product_types.find((p: { code: string }) => p.code === "t_shirt");
+  assert(tshirtCatalog?.measurement_template_version_id, "Expected M02 measurement_template_version_id on t_shirt catalog projection");
+  assert(Array.isArray(tshirtCatalog.measurement_point_options) && tshirtCatalog.measurement_point_options.length >= 4, "Expected eligible M02 measurement_point_options");
+
+  const tplVerId = String(tshirtCatalog.measurement_template_version_id);
+  const allPointIds = (tshirtCatalog.measurement_point_options as Array<{ point_id: string }>).map((p) => p.point_id);
+  const threePoints = allPointIds.slice(0, 3);
+  const fourPoints = allPointIds.slice(0, 4);
+
+  const { body: spec3Est } = await visitorA.fetch("/public/estimate", {
+    mode: "advanced",
+    locale: "en-US",
+    service_groups: [{
+      group_id: "m02_spec3",
+      service_type: "inspection",
+      product_type_code: "t_shirt",
+      base_qty: 3,
+      preset: "custom",
+      modules: [{
+        module_code: "M02",
+        option_code: "points_3",
+        coverage_mode: "exact_count",
+        coverage_qty: 3,
+        measurement_selection: { mode: "specified", template_version_id: tplVerId, point_ids: threePoints },
+      }],
+    }],
+  }, "POST", 200);
+  assert.equal(spec3Est.groups[0].line_items.find((l: { module_code: string | null }) => l.module_code === "M02")?.option_code, "points_3");
+
+  const { body: spec4Est } = await visitorA.fetch("/public/estimate", {
+    mode: "advanced",
+    locale: "en-US",
+    service_groups: [{
+      group_id: "m02_spec4",
+      service_type: "inspection",
+      product_type_code: "t_shirt",
+      base_qty: 3,
+      preset: "custom",
+      modules: [{
+        module_code: "M02",
+        option_code: "points_3",
+        extra_points: 1,
+        coverage_mode: "exact_count",
+        coverage_qty: 3,
+        measurement_selection: { mode: "specified", template_version_id: tplVerId, point_ids: fourPoints },
+      }],
+    }],
+  }, "POST", 200);
+  const m02Extra = spec4Est.groups[0].line_items.find((l: { module_code: string | null; option_code: string | null }) => l.module_code === "M02" && l.option_code === "extra_point");
+  assert(m02Extra && m02Extra.quantity === 3 && m02Extra.amount_cents > 0, "Expected 3x1 extra_point charge for 4 specified points under points_3");
+
+  const allPack = [8, 5, 3].find((sz) => allPointIds.length >= sz) ?? 3;
+  const allExtra = allPointIds.length - allPack;
+  await visitorA.fetch("/public/estimate", {
+    mode: "advanced",
+    locale: "en-US",
+    service_groups: [{
+      group_id: "m02_all",
+      service_type: "inspection",
+      product_type_code: "t_shirt",
+      base_qty: 2,
+      preset: "custom",
+      modules: [{
+        module_code: "M02",
+        option_code: `points_${allPack}`,
+        ...(allExtra > 0 ? { extra_points: allExtra } : {}),
+        coverage_mode: "exact_count",
+        coverage_qty: 2,
+        measurement_selection: { mode: "all", template_version_id: tplVerId, point_ids: allPointIds },
+      }],
+    }],
+  }, "POST", 200);
+
+  for (const badSelection of [
+    { option_code: "points_3", sel: { mode: "specified", template_version_id: randomUUID(), point_ids: threePoints } },
+    { option_code: "points_3", sel: { mode: "specified", template_version_id: tplVerId, point_ids: [threePoints[0], threePoints[0], threePoints[1]] } },
+    { option_code: "points_3", sel: { mode: "specified", template_version_id: tplVerId, point_ids: [threePoints[0], threePoints[1], "no_such_point"] } },
+    { option_code: "points_3", sel: { mode: "specified", template_version_id: tplVerId, point_ids: fourPoints } },
+    { option_code: "points_3", sel: { mode: "all", template_version_id: tplVerId, point_ids: threePoints } },
+  ]) {
+    const errRes = await visitorA.fetch("/public/estimate", {
+      mode: "advanced",
+      locale: "en-US",
+      service_groups: [{
+        group_id: "m02_bad",
+        service_type: "inspection",
+        product_type_code: "t_shirt",
+        base_qty: 2,
+        preset: "custom",
+        modules: [{
+          module_code: "M02",
+          option_code: badSelection.option_code,
+          coverage_mode: "exact_count",
+          coverage_qty: 2,
+          measurement_selection: badSelection.sel,
+        }],
+      }],
+    }, "POST", 422);
+    assert.equal(errRes.body.error.code, "MEASUREMENT_SCOPE_UNAVAILABLE");
+  }
 });

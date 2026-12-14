@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import type { DB } from "../db";
 import { guard, hash, one, Problem } from "./common";
+import { measurementSelectionSchema, resolvePurchasedMeasurement } from "./measurement-execution";
 import {
   applyPricingBookTranslations,
   calculateUnifiedQuote,
@@ -34,6 +35,7 @@ export const estimatorModuleSelectionSchema = z
     coverage_qty: z.number().int().min(1).max(10_000).optional(),
     coverage_pct: z.number().min(0.1).max(100).optional(),
     extra_points: z.number().int().min(1).max(50).optional(),
+    measurement_selection: measurementSelectionSchema.optional(),
   })
   .strict();
 
@@ -329,6 +331,17 @@ export async function calculatePublicMultiGroupEstimate(
     }
 
     const effectiveModules = resolvePresetModules(grp, bookSnap, catalogCtx.category_slug, catalogCtx.applicable_module_codes);
+    for (const modSel of effectiveModules) {
+      if (modSel.module_code === "M02" && modSel.measurement_selection !== undefined) {
+        await resolvePurchasedMeasurement(
+          db,
+          grp.product_type_code,
+          modSel.option_code ?? "points_3",
+          modSel.extra_points ?? 0,
+          modSel.measurement_selection,
+        );
+      }
+    }
     const anonRefIds =
       grp.service_type === "reference_match"
         ? Array.from({ length: Math.max(1, grp.golden_reference_count) }, (_, i) => `anon_ref_${i + 1}`)

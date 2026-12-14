@@ -3,6 +3,7 @@
 import Link from "next/link";
 import {inquiryHref} from "./inquiry-reference";
 import {useState} from "react";
+import {BilingualEntityPanel} from "./bilingual-editor";
 import {useLocale} from "./locale-context";
 import {Action, ErrorBlock, Field, Form, Panel, Select, Table, Tag, checked, request, text, useLoad, useWorkspaceStamp, type Row} from "./ui";
 import {CopyId, SlaCountdownBadge} from "./admin-labels";
@@ -34,7 +35,7 @@ function useWords():Language {
   return (zh,en)=>locale==="zh-CN"?zh:en;
 }
 
-export function StaffTicketQueue() {
+export function StaffTicketQueue({actor}:{actor?:Row}={}) {
   const l=useWords(), stamp=useWorkspaceStamp();
   const [filters,filter]=useState({tab:"all",q:"",state:"",priority:"",taxonomy_code:"",page:1});
   const [ids,select]=useState<string[]>([]), [message,notice]=useState("");
@@ -63,7 +64,7 @@ export function StaffTicketQueue() {
     <dl className="admin-kv-grid">{stats.map(([name,value])=><div className="admin-kv-item" key={name}><dt>{name}</dt><dd>{value}</dd></div>)}</dl>
     {cfg.data && !cfg.error && <Panel title={l("客户沟通","Customer communication")}>
       <NewCase l={l} config={cfg.data} refresh={refresh}/>
-      <SupportConfig l={l} config={cfg.data} refresh={refresh}/>
+      <SupportConfig l={l} config={cfg.data} refresh={refresh} actor={actor}/>
     </Panel>}
     <Panel title={l("工单队列","Case queue")}>
       <div className="actions">{tabs.map(([id,name])=><button type="button" key={id} className={"button sm"+(filters.tab===id?" primary":"")}
@@ -107,7 +108,7 @@ export function StaffTicketQueue() {
   </>;
 }
 
-function SupportConfig({l,config,refresh}:{l:Language;config:Row;refresh:()=>void}) {
+function SupportConfig({l,config,refresh,actor}:{l:Language;config:Row;refresh:()=>void;actor?:Row}) {
   const [mode,setMode]=useState("category"), [selected,select]=useState(""), [notice,show]=useState("");
   const category=mode==="category";
   const records:Row[]=category ? config.categories : config.quick_replies;
@@ -157,6 +158,38 @@ function SupportConfig({l,config,refresh}:{l:Language;config:Row;refresh:()=>voi
       <label className="check"><input type="checkbox" name="enabled" defaultChecked={record?.enabled??true}/>{l("启用","Enabled")}</label>
       <label className="check"><input type="checkbox" required/>{l("已核对以上设置，保存后用于新工单或回复","I verified these settings for future cases or replies.")}</label>
     </Form>
+    {record && (
+      <div style={{marginTop:12}}>
+        <BilingualEntityPanel
+          key={`${mode}:${String(record.id)}`}
+          entityType={category ? "support_category" : "support_macro"}
+          entityId={String(record.id)}
+          entityLabel={category
+            ? `${String(record.code ?? "")} · ${String(record.name_zh ?? record.name_en ?? "")}`
+            : `${String(record.code ?? "")} · ${String(record.title_zh ?? record.title_en ?? "")}`}
+          purposeCode="KNOWLEDGE_TRANSLATION_DRAFT"
+          actor={actor}
+          fields={category
+            ? [{
+                field_key: "name",
+                label: l("分类名称","Category name"),
+                source_text: String(record.name_zh ?? ""),
+              }]
+            : [
+                {
+                  field_key: "title",
+                  label: l("回复标题","Reply title"),
+                  source_text: String(record.title_zh ?? ""),
+                },
+                {
+                  field_key: "body",
+                  label: l("回复正文","Reply body"),
+                  source_text: String(record.body_zh ?? ""),
+                },
+              ]}
+        />
+      </div>
+    )}
   </details>;
 }
 

@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { DB } from "../db";
 import { requireStaffMfa } from "./auth";
 import { audit, guard, lock, one, role, type Actor } from "./common";
+import { eligibleMeasurementPoints } from "./measurement-execution";
 import { resolvePublishedMeasurementForProductType } from "./measurement-templates";
 
 export const KNOWLEDGE_READ_ROLES = [
@@ -1573,11 +1574,40 @@ export async function getPublicCatalogKnowledge(db: DB) {
     [...productTypes.map((p) => p.id), ...modules.map((m) => m.id)],
   );
 
-  const enrichedProductTypes = productTypes.map((pt) => ({
-    ...pt,
-    name_zh: overlayMap.get(`catalog_product_type:${pt.id}:name:zh-CN`) ?? pt.name_zh,
-    name_en: overlayMap.get(`catalog_product_type:${pt.id}:name:en-US`) ?? pt.name_en,
-  }));
+  const enrichedProductTypes = await Promise.all(
+    productTypes.map(async (pt) => {
+      const base = {
+        ...pt,
+        name_zh: overlayMap.get(`catalog_product_type:${pt.id}:name:zh-CN`) ?? pt.name_zh,
+        name_en: overlayMap.get(`catalog_product_type:${pt.id}:name:en-US`) ?? pt.name_en,
+      };
+      const applicableModules = Array.isArray(pt.applicable_module_codes) ? pt.applicable_module_codes : [];
+      if (!applicableModules.includes("M02")) return base;
+      const measurementTpl = await resolvePublishedMeasurementForProductType(db, pt.code, null, true).catch(() => null);
+      const measurementPoints =
+        measurementTpl && "measurement_template_version_id" in measurementTpl
+          ? eligibleMeasurementPoints(measurementTpl.points ?? [])
+          : [];
+      if (!measurementTpl || !("measurement_template_version_id" in measurementTpl) || measurementPoints.length === 0) {
+        return base;
+      }
+      return {
+        ...base,
+        measurement_template_version_id: measurementTpl.measurement_template_version_id,
+        measurement_point_options: measurementPoints.map(
+          ({ point_id, marker_code, name_zh, name_en, method_zh, method_en, unit }) => ({
+            point_id,
+            marker_code,
+            name_zh,
+            name_en,
+            method_zh,
+            method_en,
+            unit,
+          }),
+        ),
+      };
+    }),
+  );
   const enrichedModules = modules.map((m) => ({
     ...m,
     name_zh: overlayMap.get(`inspection_module:${m.id}:name:zh-CN`) ?? m.name_zh,

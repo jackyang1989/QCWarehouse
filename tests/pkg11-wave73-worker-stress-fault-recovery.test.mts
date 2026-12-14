@@ -551,7 +551,7 @@ test("T73-5 (AI17 / PAGE-M15): AI translation fault isolation, secret/PII redact
   assert.equal(aiEntry.payload_summary.recipient_email, undefined, "Customer email PII must be stripped from payload_summary");
   assert(aiEntry.payload_summary.job_id);
   assert.deepEqual(jobsRes.body.scheduled_jobs.map((job: { job_key: string }) => job.job_key).sort(), [
-    "checkout_expiration", "expired_ocr_cleanup", "expired_upload_cleanup", "golden_custody_sweep",
+    "checkout_expiration", "controlled_backup_schedule", "expired_ocr_cleanup", "expired_upload_cleanup", "golden_custody_sweep",
     "monitoring_alert_dispatch", "monitoring_daily_check", "monitoring_monthly_check", "monitoring_probe_sweep", "monitoring_weekly_check",
     "ordinary_storage_cycle", "scheduled_campaigns", "stale_media_cleanup", "stripe_settlement", "tracking_subscribe", "tracking_sync",
   ]);

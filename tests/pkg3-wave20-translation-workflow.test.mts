@@ -2500,4 +2500,288 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     await admin2.fetch(`/staff/admin/ai/prompts/${replacement.id}/publish`,{});
     await verifyBlockedPair(retired,"AI_ROUTE_OR_PROMPT_INACTIVE");
   });
+
+  await suite.test("T13: all remaining S12 dynamic translation entities (reports/freight/storage/notifications/support/labels/terms) support AI draft, placeholders, human lock, SoD publish & manual fallback", async () => {
+    const instRes = await admin1.fetch(
+      "/staff/admin/ai/instances",
+      {
+        instance_key: "w20-t13",
+        display_name: "W20 T13 All-Entities AI",
+        adapter_type: "openai_compatible",
+        api_protocol: "openai_chat_completions",
+        environment: "production",
+        base_url: `${aiOrigin}/v1`,
+        data_region_policy: "US-ZDR",
+        allowed_purposes: [
+          "REPORT_TEXT_LOCALIZE",
+          "KNOWLEDGE_TRANSLATION_DRAFT",
+          "NOTIFICATION_TRANSLATE",
+          "SUPPORT_OUTBOUND_TRANSLATE",
+          "CMS_TEMPLATE_TRANSLATION_DRAFT",
+        ],
+      },
+      "POST",
+      201,
+    );
+    await admin1.fetch(`/staff/admin/ai/instances/${instRes.instance.id}/secrets`, { secret_name: "api_key", secret_value: "sk-w20-t13" }, "POST", 201);
+    await admin1.fetch(`/staff/admin/ai/instances/${instRes.instance.id}/probe`, {}, "POST", 200);
+    await admin2.fetch(`/staff/admin/ai/instances/${instRes.instance.id}/approve`, {}, "POST", 200);
+    const modRes = await admin1.fetch(
+      `/staff/admin/ai/instances/${instRes.instance.id}/models`,
+      { requested_model_id: "gpt-4o-mini", supports_structured_output: true },
+      "POST",
+      201,
+    );
+    await admin1.fetch(
+      `/staff/admin/ai/models/${modRes.model.id}/rates`,
+      { currency: "USD", input_micros_per_1k_tokens: 150, output_micros_per_1k_tokens: 600, rate_source: "official_schedule" },
+      "POST",
+      201,
+    );
+    await admin1.fetch(`/staff/admin/ai/models/${modRes.model.id}/test`, { target_locale: "en-US" }, "POST", 200);
+    await admin2.fetch(`/staff/admin/ai/models/${modRes.model.id}/approve`, {}, "POST", 200);
+
+    const evalCandidatesByPurpose: Record<string, Record<string, string>> = {
+      REPORT_TEXT_LOCALIZE: {
+        "EVAL-UNINSPECTED-BOUNDARY":
+          "Wash fastness and chemical composition were not inspected; sample S-10023 shows a suspected slight oil stain with no visible open seams.",
+        "EVAL-CARE-LABEL-BOUNDARY":
+          "Care label states 95% cotton, 5% spandex (transcribed from visible label only; no fiber testing performed).",
+        "EVAL-SAMPLING-SCOPE":
+          "Only the 5 received samples were visually inspected and measured; no pass/fail judgment is made on unshipped bulk inventory.",
+      },
+      SUPPORT_OUTBOUND_TRANSLATE: {
+        "EVAL-SUPPORT-REFUND-VAR":
+          "Refund {amount} for order {order_no} will return to the original payment method without affecting the other two retained samples.",
+      },
+      KNOWLEDGE_TRANSLATION_DRAFT: {
+        "EVAL-POM-HALF-CHEST":
+          "Flat 1/2 chest width measured 2.5 cm below armhole, tolerance -0.5 cm to +0.5 cm.",
+      },
+    };
+
+    for (const pCode of [
+      "REPORT_TEXT_LOCALIZE",
+      "KNOWLEDGE_TRANSLATION_DRAFT",
+      "NOTIFICATION_TRANSLATE",
+      "SUPPORT_OUTBOUND_TRANSLATE",
+      "CMS_TEMPLATE_TRANSLATION_DRAFT",
+    ]) {
+      const existingPrompts = (await admin1.fetch(`/staff/admin/ai/prompts?purpose_code=${pCode}`)).prompts;
+      const publishedPrompt = existingPrompts.find((p: { status: string }) => p.status === "published") ?? existingPrompts[0];
+      assert(publishedPrompt, `Expected prompt for ${pCode}`);
+      if (publishedPrompt.status !== "published") {
+        await admin2.fetch(`/staff/admin/ai/prompts/${publishedPrompt.id}/publish`, {}, "POST", 200);
+      }
+      const route = await admin1.fetch(
+        "/staff/admin/ai/routes",
+        {
+          purpose_code: pCode,
+          primary_instance_id: instRes.instance.id,
+          primary_model_id: modRes.model.id,
+          prompt_version_id: publishedPrompt.id,
+          requires_human_confirmation: true,
+        },
+        "POST",
+        201,
+      );
+      if (evalCandidatesByPurpose[pCode]) {
+        const ev = await admin1.fetch(
+          "/staff/admin/ai/evals/run",
+          { purpose_code: pCode, route_version_id: route.route.id, candidates_by_case_code: evalCandidatesByPurpose[pCode] },
+          "POST",
+          201,
+        );
+        await reviewer.fetch(`/staff/admin/ai/evals/${ev.eval_run.id}/review`, { decision: "approved", notes: "T13 route check" }, "POST", 200);
+      }
+      await admin2.fetch(`/staff/admin/ai/routes/${route.route.id}/publish`, {}, "POST", 200);
+    }
+
+    const cases = [
+      {
+        entityType: "report_template_version",
+        purposeCode: "REPORT_TEXT_LOCALIZE",
+        sourceLocale: "zh-CN",
+        targetLocale: "en-US",
+        fieldKey: "report_title",
+        sourceText: "标准成衣质检报告（视觉与尺码抽检）",
+        placeholders: [] as string[],
+        humanEdit: "Standard Garment QC Report (Visual & Measurement Check)",
+      },
+      {
+        entityType: "freight_rate_template",
+        purposeCode: "KNOWLEDGE_TRANSLATION_DRAFT",
+        sourceLocale: "zh-CN",
+        targetLocale: "en-US",
+        fieldKey: "name",
+        sourceText: "顺丰标准陆运模板",
+        placeholders: [] as string[],
+        humanEdit: "SF Express Standard Ground Freight Template",
+      },
+      {
+        entityType: "storage_policy_version",
+        purposeCode: "KNOWLEDGE_TRANSLATION_DRAFT",
+        sourceLocale: "zh-CN",
+        targetLocale: "en-US",
+        fieldKey: "notes",
+        sourceText: "报告发布后享 15 天免费仓储看护期",
+        placeholders: [] as string[],
+        humanEdit: "15 free storage days apply after reviewed report publication",
+      },
+      {
+        entityType: "notification_template",
+        purposeCode: "NOTIFICATION_TRANSLATE",
+        sourceLocale: "en-US",
+        targetLocale: "zh-CN",
+        fieldKey: "body_template",
+        sourceText: "Inspection report ready for {{ref}}. Review at {{link}}",
+        placeholders: ["ref", "link"],
+        humanEdit: "质检报告 {{ref}} 已就绪，请访问 {{link}} 查看",
+      },
+      {
+        entityType: "support_category",
+        purposeCode: "KNOWLEDGE_TRANSLATION_DRAFT",
+        sourceLocale: "zh-CN",
+        targetLocale: "en-US",
+        fieldKey: "name",
+        sourceText: "尺寸复核与尺码异议",
+        placeholders: [] as string[],
+        humanEdit: "Measurement Review & Tolerance Dispute",
+      },
+      {
+        entityType: "support_macro",
+        purposeCode: "KNOWLEDGE_TRANSLATION_DRAFT",
+        sourceLocale: "zh-CN",
+        targetLocale: "en-US",
+        fieldKey: "body",
+        sourceText: "已为您登记核实请求，客服将在 1 个工作日内同步复测进度。",
+        placeholders: [] as string[],
+        humanEdit: "Your verification request is logged; support will share the recheck progress within 1 business day.",
+      },
+      {
+        entityType: "label_template",
+        purposeCode: "CMS_TEMPLATE_TRANSLATION_DRAFT",
+        sourceLocale: "zh-CN",
+        targetLocale: "en-US",
+        fieldKey: "name",
+        sourceText: "逐件实物唯一条码标签",
+        placeholders: [] as string[],
+        humanEdit: "Per-Item Serialized Barcode Label",
+      },
+      {
+        entityType: "terms_version",
+        purposeCode: "CMS_TEMPLATE_TRANSLATION_DRAFT",
+        sourceLocale: "en-US",
+        targetLocale: "zh-CN",
+        fieldKey: "content_md",
+        sourceText: "All inspection services cover visual and non-destructive dimensional checks only.",
+        placeholders: [] as string[],
+        humanEdit: "所有质检服务仅涵盖非破坏性的外观目测与尺寸核验。",
+      },
+    ];
+
+    for (const c of cases) {
+      const entityId = randomUUID();
+      const reqRes = await admin1.fetch(
+        `${actions}/request`,
+        {
+          mode: "single_field",
+          purpose_code: c.purposeCode,
+          entity_type: c.entityType,
+          entity_id: entityId,
+          source_locale: c.sourceLocale,
+          target_locale: c.targetLocale,
+          fields: [{
+            field_key: c.fieldKey,
+            source_revision: 1,
+            source_text: c.sourceText,
+            placeholders: c.placeholders,
+          }],
+        },
+        "POST",
+        200,
+      );
+      assert.equal(reqRes.queued, true, `Expected AI translation job queued for ${c.entityType}`);
+      while (await workPoolOnce("translation_batch", { workerId: "w20-t13" })) {}
+
+      const rowsRes = await admin1.fetch(
+        `${editor}?entity_type=${encodeURIComponent(c.entityType)}&entity_id=${entityId}`,
+      );
+      const aiDraft = rowsRes.translations.find((r: { field_key: string; locale: string }) => r.field_key === c.fieldKey && r.locale === c.targetLocale);
+      assert(aiDraft && typeof aiDraft.translated_text === "string" && aiDraft.translated_text.length > 0, `Expected AI draft text for ${c.entityType}`);
+      for (const ph of c.placeholders) {
+        assert(aiDraft.translated_text.includes(ph), `Expected placeholder ${ph} preserved in AI draft for ${c.entityType}`);
+      }
+
+      // Human edit + lock + SoD review + publish-entity
+      await admin1.fetch(
+        `${actions}/${aiDraft.id}/apply-candidate`,
+        { edited_text: c.humanEdit, lock_human: true, submit_for_review: true },
+        "POST",
+        200,
+      );
+      const pending = (await reviewer.fetch(`${editor}?entity_type=${encodeURIComponent(c.entityType)}&entity_id=${entityId}`))
+        .translations.sort((a: { revision: number }, b: { revision: number }) => b.revision - a.revision)[0];
+      assert.equal(pending.human_locked, true);
+      await reviewer.fetch(`${editor}/${pending.id}/decide`, { decision: "approve" }, "POST", 200);
+      const pubRes = await reviewer.fetch(
+        `${actions}/publish-entity`,
+        {
+          entity_type: c.entityType,
+          entity_id: entityId,
+          required_fields: [c.fieldKey],
+          required_locales: [c.targetLocale],
+          source_locale: c.sourceLocale,
+        },
+        "POST",
+        200,
+      );
+      assert.equal(pubRes.published_count, 1);
+    }
+
+    // Manual fallback when purpose route is absent/disabled (INSPECTION_REQUIREMENT_TRANSLATE has no published route here)
+    const manualEntityId = randomUUID();
+    const fallbackRes = await admin1.fetch(
+      `${actions}/request`,
+      {
+        mode: "single_field",
+        purpose_code: "INSPECTION_REQUIREMENT_TRANSLATE",
+        entity_type: "support_macro",
+        entity_id: manualEntityId,
+        source_locale: "zh-CN",
+        target_locale: "en-US",
+        fields: [{ field_key: "title", source_revision: 1, source_text: "人工备用翻译标题", placeholders: [] }],
+      },
+      "POST",
+      409,
+    );
+    assert.equal(fallbackRes.error.code, "AI_ROUTE_NOT_CONFIGURED");
+    await admin1.fetch(editor, {
+      entity_type: "support_macro",
+      entity_id: manualEntityId,
+      field_key: "title",
+      source_revision: 1,
+      source_text: "人工备用翻译标题",
+      source_locale: "zh-CN",
+      locale: "en-US",
+      translated_text: "Manual Fallback Translation Title",
+      translator_kind: "human",
+      submit_for_review: true,
+    }, "POST", 201);
+    const manualRow = (await reviewer.fetch(`${editor}?entity_type=support_macro&entity_id=${manualEntityId}`)).translations[0];
+    await reviewer.fetch(`${editor}/${manualRow.id}/decide`, { decision: "approve" }, "POST", 200);
+    const pubManual = await reviewer.fetch(
+      `${actions}/publish-entity`,
+      {
+        entity_type: "support_macro",
+        entity_id: manualEntityId,
+        required_fields: ["title"],
+        required_locales: ["en-US"],
+        source_locale: "zh-CN",
+      },
+      "POST",
+      200,
+    );
+    assert.equal(pubManual.published_count, 1);
+  });
 });

@@ -32,7 +32,8 @@ const { ADMIN_DIRECT_ROUTE_ROLES } = await import("../packages/core/authz-contra
 const { verifyControlledBackup } = await import("../scripts/verify-controlled-backup");
 const { registerTestAllowedStorageEndpointOrigin } = await import("../packages/core/storage-hub");
 const { seal } = await import("../packages/core/crypto");
-const { collectDomainWatermarkSnapshot, countResurrectedTombstoneZombies } = await import("../packages/core/backup-recovery-center");
+const { collectDomainWatermarkSnapshot, countResurrectedTombstoneZombies, evaluateAndDispatchScheduledBackups } = await import("../packages/core/backup-recovery-center");
+const { trackingTick } = await import("../packages/core/worker");
 
 function sha256(v: string | Buffer) {
   return createHash("sha256").update(v).digest("hex");
@@ -1105,4 +1106,95 @@ test("T74-8 controlled capture loss: recover only an unlocked pre-upload claim, 
       else process.env[key] = value;
     }
   }
+});
+
+test("Batch 2 Track 2C: controlled_backup_schedule checkpoint evaluates RPO, emits honest alert without synthetic runs, dispatches executor once per slot, and resolves on fresh verified run", async () => {
+  const checkpoint = (
+    await pool.query<{ job_key: string; pool: string; interval_seconds: number }>(
+      `SELECT job_key, pool, interval_seconds FROM scheduled_job_checkpoints WHERE job_key = 'controlled_backup_schedule'`,
+    )
+  ).rows[0];
+  assert.deepEqual(checkpoint, {
+    job_key: "controlled_backup_schedule",
+    pool: "scheduler",
+    interval_seconds: 60,
+  });
+
+  // Reset primary_system_backup alerts cleanly before evaluating overdue state
+  await pool.query(
+    `UPDATE backup_policies SET enabled = true, schedule_cron = '0 3 * * *', timezone = 'Asia/Shanghai', target_rpo_seconds = 3600 WHERE policy_key = 'primary_system_backup'`,
+  );
+  const runsBefore = Number(
+    (await pool.query<{ n: number }>(`SELECT COUNT(*)::int AS n FROM backup_runs`)).rows[0]!.n,
+  );
+  // Simulate overdue / failed state without any executor configured
+  const offSlotNow = new Date("2026-12-20T05:15:00+08:00");
+  const eval1 = await evaluateAndDispatchScheduledBackups(pool, { now: offSlotNow });
+  assert.equal(eval1.policies_checked >= 1, true);
+  assert.equal(eval1.executed_count, 0);
+  assert.equal(eval1.alerts_opened_or_updated >= 1, true);
+  assert.equal(
+    Number((await pool.query<{ n: number }>(`SELECT COUNT(*)::int AS n FROM backup_runs`)).rows[0]!.n),
+    runsBefore,
+    "Scheduled evaluator must never insert synthetic backup_runs rows",
+  );
+  const openAlert = (
+    await pool.query<{ domain_key: string; status: string; alert_code: string; summary: string }>(
+      `SELECT domain_key, status, alert_code, summary FROM monitoring_alerts WHERE dedup_key = 'backup_schedule_overdue:primary_system_backup' AND status IN ('open', 'acknowledged')`,
+    )
+  ).rows[0];
+  assert.equal(openAlert?.domain_key, "backup_recovery");
+  assert.equal(openAlert?.status, "open");
+
+  // Matching cron slot (03:00 Asia/Shanghai) invokes executeBackup callback once per slot and resolves alert on fresh verified run
+  const dueSlotNow = new Date("2026-12-20T03:00:00+08:00");
+  let execCalls = 0;
+  const eval2 = await evaluateAndDispatchScheduledBackups(pool, {
+    now: dueSlotNow,
+    executeBackup: async (policyKey, slot) => {
+      execCalls += 1;
+      assert.equal(policyKey, "primary_system_backup");
+      assert.equal(slot, "2026-12-20T03:00");
+      await pool.query(
+        `INSERT INTO backup_runs (
+           id, run_code, policy_key, trigger_kind, status, schedule_slot, execution_format,
+           db_dump_sha256, manifest_sha256, missing_objects_count, finished_at, created_at
+         ) VALUES ($1, $2, 'primary_system_backup', 'scheduled', 'restore_verified', $3, 'aes256gcm-v1', $4, $5, 0, $6, $6)`,
+        [
+          randomUUID(),
+          `BKP-SCHED-${randomUUID().slice(0, 8)}`,
+          slot,
+          sha256(`sched-dump-${slot}`),
+          sha256(`sched-manifest-${slot}`),
+          dueSlotNow,
+        ],
+      );
+      return { executed: true };
+    },
+  });
+  assert.equal(execCalls, 1);
+  assert.equal(eval2.executed_count, 1);
+  assert.equal(eval2.alerts_resolved >= 1, true);
+
+  const resolvedAlert = (
+    await pool.query<{ status: string; resolution_source: string | null }>(
+      `SELECT status, resolution_source FROM monitoring_alerts WHERE dedup_key = 'backup_schedule_overdue:primary_system_backup' ORDER BY updated_at DESC LIMIT 1`,
+    )
+  ).rows[0];
+  assert.equal(resolvedAlert?.status, "resolved");
+  assert.equal(resolvedAlert?.resolution_source, "probe_recovery");
+
+  // Replay inside the same slot must NOT execute a duplicate backup
+  const eval3 = await evaluateAndDispatchScheduledBackups(pool, {
+    now: dueSlotNow,
+    executeBackup: async () => {
+      execCalls += 1;
+      return { executed: true };
+    },
+  });
+  assert.equal(execCalls, 1);
+  assert.equal(eval3.executed_count, 0);
+
+  // Worker scheduler tick processes controlled_backup_schedule cleanly
+  await trackingTick({ workerId: "w74-sched", forceDue: true });
 });

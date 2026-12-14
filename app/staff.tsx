@@ -2474,6 +2474,25 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
           <pre className="card-soft" style={{whiteSpace:"pre-wrap",fontFamily:"var(--font-mono)",fontSize:13,lineHeight:1.65,maxHeight:"56vh",overflow:"auto",padding:16}}>
             {previewLegal.content_md??"（该记录仅返回元数据，未附带 Markdown 正文）"}
           </pre>
+          {String(previewLegal.content_md??"").trim().length>0&&(
+            <div style={{marginTop:14}}>
+              <BilingualEntityPanel
+                key={String(previewLegal.id)}
+                entityType="terms_version"
+                entityId={String(previewLegal.id)}
+                entityLabel={`${LEGAL_KIND_ZH[previewLegal.kind]??previewLegal.kind} (${previewLegal.version})`}
+                purposeCode="CMS_TEMPLATE_TRANSLATION_DRAFT"
+                sourceLocale="en-US"
+                targetLocale="zh-CN"
+                actor={actor}
+                fields={[{
+                  field_key:"content_md",
+                  label:"条款正文 (Markdown)",
+                  source_text:String(previewLegal.content_md),
+                }]}
+              />
+            </div>
+          )}
         </Panel>
       )}
 

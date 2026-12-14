@@ -3,6 +3,7 @@
 import { useState } from "react";
 import Link from "next/link";
 import { Action, ErrorBlock, Panel, Table, Tag, stamp, useWorkspaceStamp, useLoad, request, type Row } from "./ui";
+import { BilingualEntityPanel } from "./bilingual-editor";
 import { useLocale } from "./locale-context";
 import { resolvePortalRoute } from "../packages/core/portal-routes";
 import { storageClockDisplay } from "./storage-clock-display";
@@ -16,6 +17,7 @@ export function AdminStoragePolicyDesk({ actor }: { actor: Row }) {
   const clockErr = error || (denied ? copy("无法读取仓储记录。", "Storage records are unavailable.") : "");
   const clockData = clockErr || refreshing ? undefined : data;
   const [busy, setBusy] = useState(false);
+  const [bilingualVerId, setBilingualVerId] = useState("");
 
   const versions: Row[] = policyData?.versions ?? [];
   const clocks: Row[] = clockData?.items ?? [];
@@ -90,6 +92,46 @@ export function AdminStoragePolicyDesk({ actor }: { actor: Row }) {
           empty="No storage policy versions created yet."
         />
       </Panel>
+
+      {versions.length > 0 && (() => {
+        const activeVer = versions.find((v) => String(v.id) === bilingualVerId)
+          ?? versions.find((v) => v.status === "published")
+          ?? versions[0];
+        if (!activeVer) return null;
+        const summarySource = String(
+          activeVer.notes?.trim()
+            || `${activeVer.policy_code} ${activeVer.semantic_version}（普通 ${activeVer.ordinary_free_days} 天 / 批量 ${activeVer.bulk_free_days} 天 / 等待 ${activeVer.waiting_default_days} 天免租）`,
+        );
+        return (
+          <div className="stack" style={{ gap: 8 }}>
+            <label className="row" style={{ gap: 8, alignItems: "center" }}>
+              <span className="small muted">{copy("选择保管政策版本（双语译文）", "Policy version for bilingual overlay")}</span>
+              <select value={String(activeVer.id)} onChange={(e) => setBilingualVerId(e.target.value)}>
+                {versions.map((v) => (
+                  <option key={String(v.id)} value={String(v.id)}>
+                    {v.semantic_version} ({v.status})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <BilingualEntityPanel
+              key={String(activeVer.id)}
+              entityType="storage_policy_version"
+              entityId={String(activeVer.id)}
+              entityLabel={`${String(activeVer.policy_code)} · ${String(activeVer.semantic_version)}`}
+              purposeCode="KNOWLEDGE_TRANSLATION_DRAFT"
+              actor={actor}
+              fields={[
+                {
+                  field_key: "notes",
+                  label: copy("Policy summary & notes", "保管政策说明与备注"),
+                  source_text: summarySource,
+                },
+              ]}
+            />
+          </div>
+        );
+      })()}
 
       {reviews.length > 0 && <Panel title={`${copy("仓储记录待核对", "Storage records under review")} (${reviews.length})`}
         subtitle={copy("请对照原协议和计费记录核实。不按现行政策追溯补算。", "Check the original agreement and entries. Do not apply current terms retroactively.")}>

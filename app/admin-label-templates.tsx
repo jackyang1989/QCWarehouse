@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { BilingualEntityPanel } from "./bilingual-editor";
 import { Action, Tag, request, useLoad } from "./ui";
 import { StatusBanner } from "./admin-labels";
 import type { LayoutBlock } from "../packages/core/print-bridge-protocol";
@@ -529,6 +530,24 @@ export function AdminLabelTemplatesDesk({ actor }: { actor: ActorProp }) {
                     )}
                   </div>
                 )}
+
+                <div style={{ marginTop: 12 }}>
+                  <BilingualEntityPanel
+                    key={String(detailData.template.id)}
+                    entityType="label_template"
+                    entityId={String(detailData.template.id)}
+                    entityLabel={`${String(detailData.template.template_code)} · ${String(detailData.template.name_zh ?? "")}`}
+                    purposeCode="CMS_TEMPLATE_TRANSLATION_DRAFT"
+                    actor={actor}
+                    fields={[
+                      {
+                        field_key: "name",
+                        label: "标签模板名称",
+                        source_text: String(detailData.template.name_zh ?? ""),
+                      },
+                    ]}
+                  />
+                </div>
               </>
             )}
           </div>

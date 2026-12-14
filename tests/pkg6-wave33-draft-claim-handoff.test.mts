@@ -1030,4 +1030,56 @@ test("TASK-201B (4/4) PUB-07, PUB-08 & 228A: Price Book v2 diff, discontinued mo
   );
   assert.equal(singleOverClaim.body.reprice_summary.manual_quote_required, true);
   assert.equal(singleOverClaim.body.reprice_summary.total_cents, null);
+
+  // Track 2A handoff: M02 specified measurement_selection saved in anonymous draft survives preview + claim_new into cart group snapshot
+  const anonM02Client = new Client();
+  const { body: catPayload } = await anonM02Client.fetch("/catalog", undefined, "GET", 200);
+  const tshirtInfo = catPayload.knowledge_catalog.product_types.find((p: { code: string }) => p.code === "t_shirt");
+  assert(tshirtInfo?.measurement_template_version_id && tshirtInfo?.measurement_point_options?.length >= 4);
+  const m02Selection = {
+    mode: "specified" as const,
+    template_version_id: String(tshirtInfo.measurement_template_version_id),
+    point_ids: (tshirtInfo.measurement_point_options as Array<{ point_id: string }>).slice(0, 4).map((p) => p.point_id),
+  };
+  const m02Draft = await anonM02Client.fetch(
+    "/public/estimate-drafts",
+    {
+      mode: "advanced",
+      locale: "en-US",
+      source_route: "/pricing",
+      service_groups: [
+        {
+          group_id: "g_m02_claim",
+          service_type: "inspection",
+          product_type_code: "t_shirt",
+          base_qty: 4,
+          preset: "custom",
+          modules: [
+            {
+              module_code: "M02",
+              option_code: "points_3",
+              extra_points: 1,
+              coverage_mode: "exact_count",
+              coverage_qty: 4,
+              measurement_selection: m02Selection,
+            },
+          ],
+        },
+      ],
+    },
+    "POST",
+    201,
+  );
+  await registerCustomerViaOnboarding(anonM02Client, `w33-m02-${randomUUID().slice(0, 8)}@qcw.test`, termsIds);
+  await anonM02Client.fetch("/me/draft-claims/preview", { draft_token: m02Draft.body.draft_token }, "POST", 200);
+  const m02Claimed = await anonM02Client.fetch(
+    "/me/draft-claims",
+    { draft_token: m02Draft.body.draft_token, strategy: "claim_new" },
+    "POST",
+    201,
+  );
+  const claimedM02Cov = m02Claimed.body.bundle.service_groups[0].module_coverages.find(
+    (c: { module_code: string }) => c.module_code === "M02",
+  );
+  assert.deepEqual(claimedM02Cov?.pricing_snapshot?.measurement_selection, m02Selection);
 });

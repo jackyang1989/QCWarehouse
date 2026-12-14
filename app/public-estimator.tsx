@@ -28,6 +28,22 @@ type KnowledgeGroup = {
   count: number;
 };
 
+type MeasurementPointOption = {
+  point_id: string;
+  marker_code: string;
+  name_en: string;
+  name_zh: string;
+  method_zh: string;
+  method_en: string;
+  unit: string;
+};
+
+type MeasurementSelectionDraft = {
+  mode: "specified" | "all";
+  template_version_id: string;
+  point_ids: string[];
+};
+
 type KnowledgeProductType = {
   code: string;
   group_code: string;
@@ -38,6 +54,8 @@ type KnowledgeProductType = {
   billing_unit: string;
   applicable_module_codes: string[];
   quote_mode: string;
+  measurement_template_version_id?: string;
+  measurement_point_options?: MeasurementPointOption[];
 };
 
 type KnowledgeModule = {
@@ -102,7 +120,20 @@ type EstimatorModuleSelection = {
   coverage_qty?: number;
   coverage_pct?: number;
   extra_points?: number;
+  measurement_selection?: MeasurementSelectionDraft;
 };
+
+function resolveEstimatorM02Tier(
+  pointCount: number,
+  options?: Record<string, { manual_quote?: boolean; unit_cents?: number }>,
+): { option_code: string; extra_points?: number } | null {
+  if (!Number.isInteger(pointCount) || pointCount < 3) return null;
+  const pack = [8, 5, 3].find((sz) => pointCount >= sz && options?.[`points_${sz}`] && !options[`points_${sz}`].manual_quote);
+  if (!pack) return null;
+  const extra = pointCount - pack;
+  if (extra > 50 || (extra > 0 && (!options?.extra_point || options.extra_point.manual_quote))) return null;
+  return { option_code: `points_${pack}`, ...(extra > 0 ? { extra_points: extra } : {}) };
+}
 
 type EstimatorGroupDraft = {
   group_id: string;
@@ -307,6 +338,7 @@ export function PublicModularEstimator({
   const [draftPointer, setDraftPointer] = useState<StoredDraftPointer | null>(null);
   const [draftBusy, setDraftBusy] = useState(false);
   const [draftNotice, setDraftNotice] = useState<string | null>(null);
+  const [m02PointDrafts, setM02PointDrafts] = useState<Record<string, { mode: "preset" | "specified" | "all"; point_ids: string[] }>>({});
   const [priceChangedBanner, setPriceChangedBanner] = useState<PriceChange | null>(null);
   const [expiredRecoverable, setExpiredRecoverable] = useState<RecoverableInput | null>(null);
 
@@ -472,10 +504,30 @@ export function PublicModularEstimator({
   }, [groups, locale, mode, promoCodes, reloadTick]);
 
   function updateGroup(idx: number, patch: Partial<EstimatorGroupDraft>) {
+    const targetGroup = groups[idx];
+    const clearingMeasurement = Boolean(
+      targetGroup &&
+        ((patch.product_type_code && patch.product_type_code !== targetGroup.product_type_code) ||
+          patch.preset === "basic" ||
+          patch.preset === "standard"),
+    );
+    if (targetGroup && clearingMeasurement) {
+      setM02PointDrafts((prev) => {
+        if (!prev[targetGroup.group_id]) return prev;
+        const copy = { ...prev };
+        delete copy[targetGroup.group_id];
+        return copy;
+      });
+    }
     setGroups((prev) =>
       prev.map((g, i) => {
         if (i !== idx) return g;
         const next = { ...g, ...patch };
+        if (patch.product_type_code && patch.product_type_code !== g.product_type_code) {
+          next.modules = next.modules.map((m) =>
+            m.measurement_selection !== undefined ? { ...m, measurement_selection: undefined } : m,
+          );
+        }
         if (patch.service_type === "compare" && next.base_qty < 2) next.base_qty = 2;
         if (patch.preset === "basic" || patch.preset === "standard") next.modules = [];
         return next;
@@ -491,7 +543,21 @@ export function PublicModularEstimator({
     setGroups((prev) => {
       const target = prev[idx];
       if (!target) return prev;
-      const copy: EstimatorGroupDraft = { ...target, group_id: newGroupId(), modules: target.modules.map((m) => ({ ...m })) };
+      const copy: EstimatorGroupDraft = {
+        ...target,
+        group_id: newGroupId(),
+        modules: target.modules.map((m) => ({
+          ...m,
+          ...(m.measurement_selection
+            ? {
+                measurement_selection: {
+                  ...m.measurement_selection,
+                  point_ids: [...m.measurement_selection.point_ids],
+                },
+              }
+            : {}),
+        })),
+      };
       const out = [...prev];
       out.splice(idx + 1, 0, copy);
       return out;
@@ -1028,9 +1094,77 @@ export function PublicModularEstimator({
                                 {kMod.conflicts_with_codes.length > 0 && ` · ${isZh ? "互斥" : "Conflicts"}: ${kMod.conflicts_with_codes.join(",")}`}
                               </div>
                             )}
-                            {activeSel && (
+                            {activeSel && (() => {
+                              const availablePoints = pt?.measurement_point_options ?? [];
+                              const tplVerId = pt?.measurement_template_version_id;
+                              const supportsPointPicker = mod.code === "M02" && Boolean(tplVerId && availablePoints.length > 0);
+                              const uiDraft = m02PointDrafts[grp.group_id];
+                              const m02Mode: "preset" | "specified" | "all" = supportsPointPicker
+                                ? (activeSel.measurement_selection?.mode ?? uiDraft?.mode ?? "preset")
+                                : "preset";
+                              const checkedPointIds = activeSel.measurement_selection?.point_ids ?? uiDraft?.point_ids ?? [];
+                              const resolvedM02Tier = resolveEstimatorM02Tier(checkedPointIds.length, mod.options);
+                              const setM02Mode = (nextMode: "preset" | "specified" | "all") => {
+                                if (!tplVerId) return;
+                                if (nextMode === "preset") {
+                                  setM02PointDrafts((prev) => ({ ...prev, [grp.group_id]: { mode: "preset", point_ids: [] } }));
+                                  updateGroupModule(idx, "M02", { measurement_selection: undefined });
+                                  return;
+                                }
+                                const nextIds =
+                                  nextMode === "all"
+                                    ? availablePoints.map((p) => p.point_id)
+                                    : (checkedPointIds.length > 0 ? checkedPointIds : availablePoints.slice(0, 3).map((p) => p.point_id));
+                                setM02PointDrafts((prev) => ({ ...prev, [grp.group_id]: { mode: nextMode, point_ids: nextIds } }));
+                                const tier = resolveEstimatorM02Tier(nextIds.length, mod.options);
+                                updateGroupModule(
+                                  idx,
+                                  "M02",
+                                  tier
+                                    ? {
+                                        option_code: tier.option_code,
+                                        extra_points: tier.extra_points,
+                                        measurement_selection: { mode: nextMode, template_version_id: tplVerId, point_ids: nextIds },
+                                      }
+                                    : { measurement_selection: undefined },
+                                );
+                              };
+                              const toggleM02Point = (pointId: string, checked: boolean) => {
+                                if (!tplVerId) return;
+                                const nextSet = new Set(checkedPointIds);
+                                if (checked) nextSet.add(pointId);
+                                else nextSet.delete(pointId);
+                                const nextIds = availablePoints.filter((p) => nextSet.has(p.point_id)).map((p) => p.point_id);
+                                setM02PointDrafts((prev) => ({ ...prev, [grp.group_id]: { mode: "specified", point_ids: nextIds } }));
+                                const tier = resolveEstimatorM02Tier(nextIds.length, mod.options);
+                                updateGroupModule(
+                                  idx,
+                                  "M02",
+                                  tier
+                                    ? {
+                                        option_code: tier.option_code,
+                                        extra_points: tier.extra_points,
+                                        measurement_selection: { mode: "specified", template_version_id: tplVerId, point_ids: nextIds },
+                                      }
+                                    : { measurement_selection: undefined },
+                                );
+                              };
+                              return (
                               <div style={{ display: "grid", gap: 6, marginTop: 8 }}>
-                                {optEntries.length > 1 && (
+                                {supportsPointPicker && (
+                                  <select
+                                    aria-label={isZh ? "选择测量点位" : "M02 measurement scope"}
+                                    value={m02Mode}
+                                    onChange={(e) => setM02Mode(e.target.value as "preset" | "specified" | "all")}
+                                  >
+                                    <option value="preset">{isZh ? "按标准组合" : "Standard package"}</option>
+                                    <option value="specified">{isZh ? "自行指定点位" : "Choose specific points"}</option>
+                                    <option value="all">
+                                      {isZh ? `全部适用点位（${availablePoints.length} 点）` : `All applicable points (${availablePoints.length})`}
+                                    </option>
+                                  </select>
+                                )}
+                                {optEntries.length > 1 && m02Mode === "preset" && (
                                   <select
                                     aria-label={`${mod.code} option`}
                                     value={activeSel.option_code ?? mod.default_option}
@@ -1093,7 +1227,7 @@ export function PublicModularEstimator({
                                       style={{ width: 90 }}
                                     />
                                   )}
-                                  {mod.code === "M02" && activeSel.option_code !== "extra_point" && (
+                                  {mod.code === "M02" && activeSel.option_code !== "extra_point" && m02Mode === "preset" && (
                                     <input
                                       type="number"
                                       min={0}
@@ -1109,8 +1243,44 @@ export function PublicModularEstimator({
                                     />
                                   )}
                                 </div>
+                                {supportsPointPicker && m02Mode !== "preset" && (
+                                  <fieldset className="field stack-xs" style={{ marginTop: 4, padding: 8, borderRadius: 6, border: "1px solid var(--line, #e2e8f0)" }}>
+                                    <legend className="small">{isZh ? "逐件测量点位清单" : "Measurements per item"}</legend>
+                                    <div style={{ display: "grid", gap: 4 }}>
+                                      {availablePoints.map((point) => (
+                                        <label key={point.point_id} className="row" style={{ gap: 6, alignItems: "flex-start" }}>
+                                          {m02Mode === "specified" && (
+                                            <input
+                                              type="checkbox"
+                                              checked={checkedPointIds.includes(point.point_id)}
+                                              onChange={(e) => toggleM02Point(point.point_id, e.target.checked)}
+                                            />
+                                          )}
+                                          <span className="small">
+                                            <strong>{point.marker_code} · {isZh ? point.name_zh : point.name_en} ({point.unit})</strong>
+                                            <span className="muted" style={{ display: "block", fontSize: 11 }}>{isZh ? point.method_zh : point.method_en}</span>
+                                          </span>
+                                        </label>
+                                      ))}
+                                    </div>
+                                    <p role="status" className="small muted" style={{ margin: 0 }}>
+                                      {resolvedM02Tier
+                                        ? isZh
+                                          ? `每件 ${checkedPointIds.length} 点 · 档位 ${resolvedM02Tier.option_code}${resolvedM02Tier.extra_points ? ` + ${resolvedM02Tier.extra_points} 加点` : ""}`
+                                          : `${checkedPointIds.length} points/item · tier ${resolvedM02Tier.option_code}${resolvedM02Tier.extra_points ? ` + ${resolvedM02Tier.extra_points} extra` : ""}`
+                                        : checkedPointIds.length < 3
+                                          ? isZh
+                                            ? `已选 ${checkedPointIds.length} 点。请选择至少 3 点，少于 3 点需人工核价。`
+                                            : `${checkedPointIds.length} selected. Select at least 3 points or request a manual quote for fewer.`
+                                          : isZh
+                                            ? "当前点位数量无适用线上报价。"
+                                            : "No online rate matches this point count."}
+                                    </p>
+                                  </fieldset>
+                                )}
                               </div>
-                            )}
+                              );
+                            })()}
                           </div>
                         );
                       })}

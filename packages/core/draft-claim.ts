@@ -688,6 +688,7 @@ export async function evaluateDraftAgainstLiveCatalog(
           coverage_qty: m.coverage_mode === "exact_count" ? m.coverage_qty : undefined,
           coverage_pct: m.coverage_mode === "percentage" ? m.coverage_pct : undefined,
           extra_points: m.extra_points,
+          ...(m.measurement_selection !== undefined ? { measurement_selection: m.measurement_selection } : {}),
         })),
         golden_sample_ids: boundRefId
           ? [boundRefId]
@@ -903,6 +904,7 @@ function buildModuleCoveragesForClaim(
         coverage_mode: mod.coverage_mode,
         ...(mod.coverage_pct !== undefined ? { coverage_pct: mod.coverage_pct } : {}),
         ...(mod.extra_points !== undefined ? { extra_points: mod.extra_points } : {}),
+        ...(mod.measurement_selection !== undefined ? { measurement_selection: mod.measurement_selection } : {}),
       },
     });
   }

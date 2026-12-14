@@ -242,7 +242,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="admin-incident") content=<AdminIncidentDetail key={route.id} id={route.id} actor={a}/>;
   else if(route.view==="admin-disposition-review") content=<AdminDispositionReview key={route.id} id={route.id.toLowerCase()} actor={a}/>;
   else if(route.view==="admin-disposal") content=<AdminDisposalDetail key={route.id} id={route.id} actor={a}/>;
-  else if(route.view==="staff-tickets") content=<StaffTicketQueue/>;
+  else if(route.view==="staff-tickets") content=<StaffTicketQueue actor={a}/>;
   else if(route.view==="staff-ticket") content=<StaffTicket key={route.id} id={route.id} actor={a}/>;
   else if(route.view==="staff-order") content=<AdminOrderDetailWorkbench key={route.id} number={route.id} actor={a}/>;
   else if(route.view==="order-inspect") content=<OrderInspectionRouter key={route.id} orderRef={route.id} actor={a}/>;

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useLocale } from "./i18n-client";
 import { useSearchParams } from "next/navigation";
 import { useId, useRef, useState } from "react";
+import { BilingualEntityPanel } from "./bilingual-editor";
 import { PlatformIcon } from "./chrome";
 import type { Actor } from "../packages/core/common";
 import { t } from "../packages/core/i18n/messages";
@@ -585,7 +586,7 @@ export function StaffNotificationInbox({ actor, area }: { actor: Actor; area: "w
         )} {t(locale, "bell.todoNotice")}</p>
       </div>
       <StaffPersonalInbox key={actor.id} />
-      {!warehouse && canReadScopedHistory && <StaffCommunicationCenter key={actor.id + ":" + isSuperAdmin} isSuperAdmin={isSuperAdmin} viewerId={actor.id} />}
+      {!warehouse && canReadScopedHistory && <StaffCommunicationCenter key={actor.id + ":" + isSuperAdmin} actor={actor} isSuperAdmin={isSuperAdmin} viewerId={actor.id} />}
       {!warehouse && !canReadScopedHistory && <CustomStaffRules key={actor.id} viewerId={actor.id} />}
     </>
   );
@@ -677,7 +678,71 @@ function StaffNoticeDetail({ id, close }: { id: string; close: () => void }) {
   </Panel>;
 }
 
-function StaffCommunicationCenter({ isSuperAdmin, viewerId }: { isSuperAdmin: boolean; viewerId: string }) {
+function StaffNotificationTemplatesTranslation({ actor }: { actor: Actor }) {
+  const { copy } = useStaffWords();
+  const list = useLoad("/staff/admin/notifications/templates");
+  const [selectedId, setSelectedId] = useState("");
+  const rows: Row[] = Array.isArray(list.data?.templates) ? list.data.templates : [];
+  const activeTpl = rows.find((r) => String(r.id) === selectedId) ?? rows[0] ?? null;
+  if (list.error || (!rows.length && !list.refreshing)) return null;
+  if (!activeTpl) return null;
+  const sourceLocale: EnabledLocale = activeTpl.locale === "zh-CN" ? "zh-CN" : "en-US";
+  const targetLocale: EnabledLocale = sourceLocale === "en-US" ? "zh-CN" : "en-US";
+  const placeholderMatches = [
+    ...(Array.isArray(activeTpl.allowed_variables)
+      ? activeTpl.allowed_variables.map((v: string) => String(v).replace(/^\{\{|\}\}$/g, "").replace(/^\{|\}$/g, "").trim()).filter(Boolean)
+      : []),
+    ...Array.from(String(activeTpl.subject_template ?? "").matchAll(/\{\{?([a-zA-Z0-9_]+)\}?\}/g), (m) => m[1]),
+    ...Array.from(String(activeTpl.body_template ?? "").matchAll(/\{\{?([a-zA-Z0-9_]+)\}?\}/g), (m) => m[1]),
+  ];
+  const placeholders = [...new Set(placeholderMatches)];
+  return (
+    <Panel
+      title={copy("Notification template localization", "通知模板多语种翻译与审校")}
+      subtitle={copy(
+        "Manage AI translation drafts or manual copy overlays while keeping {{placeholder}} tokens intact.",
+        "为通知主题与正文生成多语种草稿或手工维护译文，保留 {{变量}} 占位符完整。",
+      )}
+    >
+      <label className="row" style={{ gap: 8, alignItems: "center", marginBottom: 10 }}>
+        <span className="small muted">{copy("Template version", "选择模板版本")}</span>
+        <select value={String(activeTpl.id)} onChange={(e) => setSelectedId(e.target.value)}>
+          {rows.map((r) => (
+            <option key={String(r.id)} value={String(r.id)}>
+              {r.template_code} v{r.version} ({r.locale} · {r.status})
+            </option>
+          ))}
+        </select>
+      </label>
+      <BilingualEntityPanel
+        key={String(activeTpl.id)}
+        entityType="notification_template"
+        entityId={String(activeTpl.id)}
+        entityLabel={`${String(activeTpl.template_code)} v${activeTpl.version} (${String(activeTpl.locale)})`}
+        purposeCode="NOTIFICATION_TRANSLATE"
+        sourceLocale={sourceLocale}
+        targetLocale={targetLocale}
+        actor={actor}
+        fields={[
+          {
+            field_key: "subject_template",
+            label: copy("Subject template", "主题模板"),
+            source_text: String(activeTpl.subject_template ?? ""),
+            placeholders,
+          },
+          {
+            field_key: "body_template",
+            label: copy("Body template", "正文模板"),
+            source_text: String(activeTpl.body_template ?? ""),
+            placeholders,
+          },
+        ]}
+      />
+    </Panel>
+  );
+}
+
+function StaffCommunicationCenter({ actor, isSuperAdmin, viewerId }: { actor: Actor; isSuperAdmin: boolean; viewerId: string }) {
   const { copy, term, count } = useStaffWords();
   const [channel, filterChannel] = useState("all");
   const [traceId, selectTrace] = useState<string | null>(null);
@@ -751,6 +816,7 @@ function StaffCommunicationCenter({ isSuperAdmin, viewerId }: { isSuperAdmin: bo
     <StaffCampaigns reload={reload} />
     <StaffRules viewerId={viewerId} />
     {isSuperAdmin && <StaffChannelConfig />}
+    {isSuperAdmin && <StaffNotificationTemplatesTranslation actor={actor} />}
   </>;
 }
 

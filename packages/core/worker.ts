@@ -23,6 +23,7 @@ import { executeBillingPaymentReminderOutbox } from "./payment-links";
 import { processDueScheduledCampaigns } from "./notifications-center";
 import { dispatchNextQueuedWhatsAppForWorker } from "./whatsapp-cloud";
 import { workNextPrivacyExportFromPool } from "./privacy-closure";
+import { evaluateAndDispatchScheduledBackups } from "./backup-recovery-center";
 import { runScheduledMonitoringDispatch, runScheduledMonitoringSweep, runScheduledPeriodicOpsCheck } from "./monitoring-center";
 import {
   ALL_MANAGED_OUTBOX_EVENTS,
@@ -619,7 +620,15 @@ async function workOneQueuedWhatsApp(): Promise<boolean> {
   return dispatchNextQueuedWhatsAppForWorker(QUEUE_EXECUTION_POOLS.delivery_notification.maxAttempts);
 }
 
-export function buildScheduledHandlers(onWork?: () => void): Record<string, ScheduledJobHandler> {
+export function buildScheduledHandlers(
+  onWork?: () => void,
+  opts?: {
+    backupExecutor?: (
+      policyKey: string,
+      scheduleSlot: string,
+    ) => Promise<{ executed?: boolean; run_id?: string | null; status?: string; error?: string } | void>;
+  },
+): Record<string, ScheduledJobHandler> {
   const mark = (worked: boolean) => {
     if (worked) onWork?.();
     return { affected: worked ? 1 : 0 };
@@ -680,14 +689,29 @@ export function buildScheduledHandlers(onWork?: () => void): Record<string, Sche
       if (affected > 0) onWork?.();
       return { affected };
     },
+    controlled_backup_schedule: async () => {
+      const res = await evaluateAndDispatchScheduledBackups(pool, { executeBackup: opts?.backupExecutor });
+      if (res.affected > 0) onWork?.();
+      return { affected: res.affected };
+    },
   };
 }
 
-export async function trackingTick(opts?: { workerId?: string; forceDue?: boolean }): Promise<boolean> {
+export async function trackingTick(opts?: {
+  workerId?: string;
+  forceDue?: boolean;
+  backupExecutor?: (
+    policyKey: string,
+    scheduleSlot: string,
+  ) => Promise<{ executed?: boolean; run_id?: string | null; status?: string; error?: string } | void>;
+}): Promise<boolean> {
   let anyWorkDone = false;
-  const handlers = buildScheduledHandlers(() => {
-    anyWorkDone = true;
-  });
+  const handlers = buildScheduledHandlers(
+    () => {
+      anyWorkDone = true;
+    },
+    { backupExecutor: opts?.backupExecutor },
+  );
   await runScheduledJobCheckpoints(opts?.workerId ?? "worker:scheduler", handlers, {
     forceDue: opts?.forceDue ?? true,
   });
