@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import test from "node:test";
 import { createElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -56,6 +57,12 @@ import {
   AdminOverviewDashboard,
 } from "../app/admin-operations";
 import { NotFound } from "../app/not-found";
+
+const req = createRequire(import.meta.url);
+(req as any).extensions[".css"] = (mod: { exports: unknown }) => {
+  mod.exports = new Proxy({}, { get: (_target, prop) => String(prop) });
+};
+const { LogisticsConfiguration, TaskView, WarehouseDispatchBatch } = await import("../app/staff");
 
 const TEST_ACTOR = {
   id: "00000000-0000-0000-0000-000000000001",
@@ -181,6 +188,9 @@ const CASES: Array<{ name: string; build: (locale: "en-US" | "zh-CN") => ReactEl
   { name: "AdminIncidentsWorkbench (admin-operations)", build: () => createElement(AdminIncidentsWorkbench, { actor: TEST_ACTOR }) },
   { name: "AdminIncidentDetail (admin-operations)", build: () => createElement(AdminIncidentDetail, { id: "00000000-0000-0000-0000-000000000001", actor: TEST_ACTOR }) },
   { name: "NotFound (not-found)", build: () => createElement(NotFound) },
+  { name: "WarehouseDispatchBatch (staff)", build: () => createElement(WarehouseDispatchBatch, { id: "00000000-0000-0000-0000-000000000001", actor: TEST_ACTOR }) },
+  { name: "TaskView (staff)", build: () => createElement(TaskView, { id: "00000000-0000-0000-0000-000000000001", actor: TEST_ACTOR }) },
+  { name: "LogisticsConfiguration (staff)", build: () => createElement(LogisticsConfiguration) },
 ];
 
 for (const entry of CASES) {
