@@ -74,6 +74,11 @@ export function AdminOverviewDashboard({
   const isTracking = hasStaffAccess(actor.roles ?? [], staffAccess.tracking);
   const isSuper = (actor.roles ?? []).includes("super_admin");
   const opening = useLoad(isSuper ? "/staff/admin/setup" : null);
+  const monitoring = useLoad(isSuper ? "/staff/admin/monitoring/overview" : null);
+  const mon = monitoring.data;
+  const monStatus = String(mon?.overall_status ?? "unknown");
+  const monTone: "green" | "yellow" | "red" | "gray" =
+    monStatus === "healthy" ? "green" : monStatus === "critical" || monStatus === "degraded" ? "red" : "yellow";
   const pending = opening.error ? undefined : opening.data?.commercial?.missing?.length;
   const { locale } = useLocale();
   const isZh = locale === "zh-CN";
@@ -210,7 +215,7 @@ export function AdminOverviewDashboard({
               ? copy("核对进度", "Check status")
               : copy(`商业前置待处理 ${pending} 项`, `${pending} business prerequisites open`)}
           </Link>}
-          <button type="button" className="button sm" onClick={() => { reload(); if (isSuper) opening.reload(); }}>{copy("刷新全景状态", "Refresh overview")}</button>
+          <button type="button" className="button sm" onClick={() => { reload(); if (isSuper) { opening.reload(); monitoring.reload(); } }}>{copy("刷新全景状态", "Refresh overview")}</button>
         </div>
       </div>
 
@@ -258,24 +263,77 @@ export function AdminOverviewDashboard({
         </>
       )}
 
+      {isSuper && (
+        <Panel
+          title={copy("系统健康与运维脉搏", "System Health & Ops Pulse")}
+          subtitle={copy("按 §73.1 原则：未知、过期或未验证检查严禁标为绿色正常。", "Per operational rules: unknown, stale, or failed probes never display as green healthy.")}
+          badge={<div className="actions">
+            <Link className="button sm" href="/admin/monitoring">{copy("监控详情", "Monitoring")}</Link>
+            <Link className="button sm" href="/admin/operations">{copy("后台任务", "Jobs")}</Link>
+            <Link className="button sm" href="/admin/backups">{copy("备份恢复", "Backups")}</Link>
+          </div>}
+        >
+          {mon ? (
+            <div className="metric-strip">
+              <div className="metric">
+                <span>{copy("实时探针健康度", "Observed health")}</span>
+                <strong><Tag tone={monTone}>{monStatus === "healthy" ? copy("正常", "Healthy") : monStatus === "critical" ? copy("严重告警", "Critical") : monStatus === "degraded" ? copy("降级", "Degraded") : copy("待验证/未知", "Unknown / Stale")}</Tag></strong>
+                <small>{copy(`过期检查项 ${mon.stale_domains_count ?? 0} / 13`, `${mon.stale_domains_count ?? 0} / 13 stale domains`)}</small>
+              </div>
+              <div className="metric">
+                <span>{copy("未关闭 / 严重告警", "Open / Critical alerts")}</span>
+                <strong>{mon.open_alerts_count ?? 0} / {mon.critical_alerts_count ?? 0}</strong>
+                <small>{copy("未关闭告警均须探针恢复关闭", "Alerts close only after probe recovery")}</small>
+              </div>
+              <div className="metric">
+                <span>{copy("主机临时磁盘", "Host Temp Disk")}</span>
+                <strong>{mon.host_runtime?.tmp_disk_measured === true ? `${mon.host_runtime.tmp_free_mb} MiB (${mon.host_runtime.tmp_free_pct}%)` : copy("未实测", "Not measured")}</strong>
+                <small>RSS {mon.host_runtime?.rss_mb ?? "—"} MiB · load1={mon.host_runtime?.load_avg_1m ?? 0}</small>
+              </div>
+              <div className="metric">
+                <span>{copy("业务控制域快捷入口", "Operational Control Links")}</span>
+                <div className="actions" style={{ marginTop: 4 }}>
+                  <Link className="button sm" href="/admin/exceptions">{copy("异常与利润", "Exceptions")}</Link>
+                  <Link className="button sm" href="/admin/finance">{copy("财务分析", "Finance")}</Link>
+                  <Link className="button sm" href="/admin/storage/locations">{copy("库位容量", "Storage")}</Link>
+                  <Link className="button sm" href="/admin/dispatch">{copy("调度复验", "Dispatch")}</Link>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <p className="muted small" role="status">{monitoring.error ? copy(`运维监控读取受限：${monitoring.error}`, `Monitoring probe error: ${monitoring.error}`) : copy("正在加载系统健康探针…", "Loading system health probes…")}</p>
+          )}
+        </Panel>
+      )}
+
       <form
         className="admin-toolbar"
         onSubmit={e => {
           e.preventDefault();
-          const clean = jumpNo.trim().toUpperCase();
-          if (/^QW-?[A-Z0-9]{4,16}$/.test(clean)) location.assign(`/admin/orders/${clean}`);
+          const raw = jumpNo.trim();
+          const clean = raw.toUpperCase();
+          if (!raw) return;
+          if (/^QW-?[A-Z0-9]{4,16}$/.test(clean)) {
+            location.assign(`/admin/orders/${clean}`);
+          } else if (/@|^QCW/i.test(raw)) {
+            location.assign(`/admin/customers?q=${encodeURIComponent(raw)}`);
+          } else if (/^(?:S[A-Z0-9-]{4,}|DSP-?)/i.test(clean)) {
+            location.assign(`/admin/media?q=${encodeURIComponent(clean)}`);
+          } else {
+            location.assign(`/admin/orders?query=${encodeURIComponent(raw)}`);
+          }
         }}
       >
         <label>
-          {copy("快捷直达订单详情工作台", "Quick jump to order detail")}
+          {copy("全局业务对象直达检索", "Universal Business Object Lookup")}
           <input
             value={jumpNo}
             onChange={e => setJumpNo(e.target.value)}
-            placeholder={copy("输入完整订单号，如 QW261121835，按回车直达详情", "Enter full order number, e.g. QW261121835, press Enter")}
+            placeholder={copy("输入订单号 QW-、客户邮箱/QCW 码、实物 S- 或关键词", "Enter order QW-, customer email/QCW, sample S-, or keyword")}
           />
         </label>
         <div className="actions">
-          <button type="submit" className="button primary sm" disabled={!/^QW-?[A-Z0-9]{4,16}$/i.test(jumpNo.trim())}>{copy("打开订单详情", "Open order detail")}</button>
+          <button type="submit" className="button primary sm" disabled={!jumpNo.trim()}>{copy("直达查询", "Lookup")}</button>
           {isOrders && <Link className="button sm" href="/admin/customers">{copy("客户档案", "Customers")} ({m?.active_customers ?? "—"})</Link>}
           {isFinance && <Link className="button sm" href="/admin/payments">{copy("支付流水与对账", "Payments & recon")}</Link>}
           {isFinance && <Link className="button sm" href="/admin/refunds">{copy("退款审批台", "Refund approvals")}</Link>}

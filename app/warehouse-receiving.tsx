@@ -140,7 +140,7 @@ export function WarehouseReceivingWorkbench({ actor }: { actor: Actor }) {
         </div>
         <div className="head-actions">
           <Link className="button" href="/wh/identify">
-            {copy("前往拆包核身工作台 (H16)", "Open Unpack & ID Desk (H16)")}
+            {copy("前往拆包核身工作台", "Open Unpack & ID Desk")}
           </Link>
           <Link className="button" href="/wh/scan">
             {copy("全局扫码查询", "Global Barcode Scan")}
@@ -298,7 +298,7 @@ export function WarehouseReceivingWorkbench({ actor }: { actor: Actor }) {
               )}
               {" · "}
               <Link className="button sm primary" href={`/wh/identify?package=${scanResult.package.id}`}>
-                {copy("打开拆包核身 (H16)", "Open Unpack & ID (H16)")}
+                {copy("打开拆包核身", "Open Unpack & ID")}
               </Link>
             </StatusBanner>
           )}
@@ -435,7 +435,7 @@ export function WarehouseReceivingWorkbench({ actor }: { actor: Actor }) {
             {copy("已隔离异常包", "Quarantined")} ({packages.filter((p) => p.state === "quarantined").length})
           </button>
           <button type="button" className={queueTab === "exceptions" ? "button primary sm" : "button sm"} onClick={() => setQueueTab("exceptions")}>
-            {copy("待处理 WH-02 异常", "Open WH-02 Exceptions")} ({openExceptions.length})
+            {copy("待处理收货异常", "Open Receiving Exceptions")} ({openExceptions.length})
           </button>
         </div>
 
@@ -451,7 +451,7 @@ export function WarehouseReceivingWorkbench({ actor }: { actor: Actor }) {
               <span key="tk" className="code">{ex.ticket_no ?? "—"}</span>,
               ex.observed_summary,
             ])}
-            empty={copy("当前无待处理的 WH-02 收货异常。", "No open WH-02 receiving exceptions.")}
+            empty={copy("当前无待处理的收货异常。", "No open receiving exceptions.")}
           />
         ) : (
           <Table

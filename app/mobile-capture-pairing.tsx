@@ -250,9 +250,31 @@ export function MobileCapturePairing({ actorId }: { actorId: string }) {
           {resolvedRemembered && !sessionId && (
             <div className="stack-sm">
               <div className="actions">
+                {selectedDeviceRow?.pairing_id && (
+                  <button
+                    type="button"
+                    className="button sm primary"
+                    onClick={async () => {
+                      setQrErr(null);
+                      try {
+                        await request("/staff/capture/sessions/reconnect", "POST", {
+                          pairing_id: String(selectedDeviceRow.pairing_id),
+                        });
+                        reloadSession();
+                      } catch (ex) {
+                        setQrErr(ex instanceof Error ? ex.message : say("一键重连失败，请改用扫码配对。", "One-tap reconnect failed. Try scanning the PC QR code."));
+                      }
+                    }}
+                  >
+                    {say(
+                      `一键重连上次工位${selectedDeviceRow.paired_station_code ? ` (${selectedDeviceRow.paired_station_code})` : ""}`,
+                      `One-Tap Reconnect${selectedDeviceRow.paired_station_code ? ` (${selectedDeviceRow.paired_station_code})` : ""}`,
+                    )}
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="button sm primary"
+                  className={`button sm ${selectedDeviceRow?.pairing_id ? "" : "primary"}`}
                   onClick={() => {
                     setQrErr(null);
                     setQrOpen(!qrOpen);

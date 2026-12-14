@@ -43,7 +43,15 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
   const mobilePickJobs = useLoad(canPickPack ? "/staff/mobile/pick-pack/jobs" : null);
   const mobileStocktakes = useLoad(canStocktake ? "/staff/mobile/stocktakes" : null);
   const [selectedPickJobId, setSelectedPickJobId] = useState("");
+  const [selectedCartonId, setSelectedCartonId] = useState("");
+  const [selectedPackItemIds, setSelectedPackItemIds] = useState<string[]>([]);
   const [selectedStocktakeId, setSelectedStocktakeId] = useState("");
+  const [receivingTrackScan, setReceivingTrackScan] = useState("");
+  const [moveItemScan, setMoveItemScan] = useState("");
+  const [moveBinScan, setMoveBinScan] = useState("");
+  const [pickScanCode, setPickScanCode] = useState("");
+  const [stocktakeItemScan, setStocktakeItemScan] = useState("");
+  const [stocktakeLocScan, setStocktakeLocScan] = useState("");
   const [notice, setNotice] = useState<string>();
   const [err, setErr] = useState<string>();
   const [scanResult, setScanResult] = useState<Row | null>(null);
@@ -108,6 +116,21 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
   );
   const currentModeCode = String(d?.active_session?.mode ?? "handheld_mobile");
   const showSection = (tab: typeof activeTab) => activeTab === "all" || activeTab === tab;
+  const scanCodeFrom = (res: Row): string =>
+    String(res?.decoded_code ?? res?.code ?? (res?.scan_result as Row | undefined)?.code ?? "").trim();
+  const pickJobs: Row[] = (mobilePickJobs.data?.items ?? d?.active_pick_pack_jobs_preview ?? []) as Row[];
+  const activePickJob: Row | null =
+    pickJobs.find((j) => String(j.id) === selectedPickJobId) ?? pickJobs[0] ?? null;
+  const activePickJobId = activePickJob ? String(activePickJob.id) : "";
+  const activeJobItems: Row[] = Array.isArray(activePickJob?.items) ? (activePickJob.items as Row[]) : [];
+  const activeJobCartons: Row[] = Array.isArray(activePickJob?.cartons) ? (activePickJob.cartons as Row[]) : [];
+  const activeCarton: Row | null =
+    activeJobCartons.find((c) => String(c.id) === selectedCartonId) ?? activeJobCartons[0] ?? null;
+  const activeCartonId = activeCarton ? String(activeCarton.id) : "";
+  const stocktakesList: Row[] = (mobileStocktakes.data?.stocktakes ?? d?.active_stocktakes_preview ?? []) as Row[];
+  const activeStocktake: Row | null =
+    stocktakesList.find((st) => String(st.id) === selectedStocktakeId) ?? stocktakesList[0] ?? null;
+  const activeStocktakeId = activeStocktake ? String(activeStocktake.id) : "";
   const currentModeLabel =
     currentModeCode === "fixed_capture_station"
       ? copy("固定摄影机位", "Fixed photo station")
@@ -297,15 +320,17 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
 
           <details className="panel" style={{ marginBottom: 12 }}>
             <summary className="small muted" style={{ cursor: "pointer", fontWeight: 600 }}>
-              {copy("PC 端工作台直达入口", "PC Workbench Quick Links")}
+              {copy("下一步岗位联动与 PC 交接直达", "Workflow Handoff & PC Quick Links")}
             </summary>
             <div className="actions" style={{ marginTop: 8 }}>
-              {(
-                d?.pc_handoff_links ?? [
-                  { code: "capture", label_zh: copy("PC 质检与摄影台", "PC QC & Photo Desk"), label_en: "PC QC & Photo Desk", href: "/wh/execute" },
-                ]
-              ).map((lnk: Row) => (
-                <Link key={lnk.code} className="button sm" href={lnk.href}>
+              <Link className="button sm" href="/wh/camera">{copy("无线摄影配对", "Wireless Camera")}</Link>
+              <Link className="button sm" href="/wh/receiving">{copy("连续收货", "Receiving")}</Link>
+              <Link className="button sm" href="/wh/inspection">{copy("质检执行", "Inspection")}</Link>
+              <Link className="button sm" href="/wh/packing">{copy("拣货打包", "Pick & Pack")}</Link>
+              <Link className="button sm" href="/wh/dispatch-desk">{copy("发运交接", "Dispatch Desk")}</Link>
+              <Link className="button sm" href="/wh/shift-handover">{copy("班次交接", "Shift Handover")}</Link>
+              {(d?.pc_handoff_links ?? []).map((lnk: Row) => (
+                <Link key={lnk.code} className="button sm ghost" href={lnk.href}>
                   {isZh ? lnk.label_zh : (lnk.label_en ?? lnk.label_zh)}
                 </Link>
               ))}
@@ -477,7 +502,17 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
 
                 {showSection("receiving") && d.capabilities?.receiving_intake?.enabled && (
                   <Panel title={copy("连续扫码收货", "Continuous Receiving Check-In")}>
+                    <div style={{ marginBottom: 8 }}>
+                      <MobileBarcodeCamera onResult={(res) => {
+                        const code = scanCodeFrom(res);
+                        if (code) {
+                          setReceivingTrackScan(code);
+                          setNotice(copy(`已识别运单号：${code}`, `Scanned waybill: ${code}`));
+                        }
+                      }} />
+                    </div>
                     <Form
+                      key={`rcv-${receivingTrackScan}`}
                       label={copy("确认收货入库", "Confirm Check-In")}
                       run={async (f) => {
                         setErr(undefined);
@@ -489,6 +524,7 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                           outer_condition: text(f, "outer_condition") || "intact",
                           ...(note ? { condition_note: note } : {}),
                         });
+                        setReceivingTrackScan("");
                         setNotice(
                           copy(
                             `收货已确认，包裹状态：${res.parcel?.state ?? "checked_in"}。`,
@@ -499,7 +535,7 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                       }}
                     >
                       <div className="grid two">
-                        <label>{copy("卖家快递单号", "Seller tracking no.")}<input name="tracking_no" required minLength={5} /></label>
+                        <label>{copy("卖家快递单号", "Seller tracking no.")}<input name="tracking_no" defaultValue={receivingTrackScan} placeholder={copy("扫码或输入快递单号", "Scan or enter waybill")} required minLength={5} /></label>
                         <label>{copy("外箱状态", "Outer condition")}<select name="outer_condition" defaultValue="intact">
                           <option value="intact">{copy("完好", "Intact")}</option>
                           <option value="crushed">{copy("挤压变形", "Crushed")}</option>
@@ -525,7 +561,24 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                     title={copy("移动端上架与移库", "Mobile Putaway & Bin Move")}
                     badge={<Link className="button sm" href="/wh/putaway">{copy("打开 PC 上架台 →", "Open PC Putaway Desk →")}</Link>}
                   >
+                    <div className="grid two" style={{ marginBottom: 8 }}>
+                      <div>
+                        <div className="small muted" style={{ marginBottom: 4 }}>{copy("1. 扫实物条码", "1. Scan Item Code")}</div>
+                        <MobileBarcodeCamera onResult={(res) => {
+                          const code = scanCodeFrom(res);
+                          if (code) setMoveItemScan(code);
+                        }} />
+                      </div>
+                      <div>
+                        <div className="small muted" style={{ marginBottom: 4 }}>{copy("2. 扫目标库位", "2. Scan Target Bin")}</div>
+                        <MobileBarcodeCamera onResult={(res) => {
+                          const code = scanCodeFrom(res);
+                          if (code) setMoveBinScan(code);
+                        }} />
+                      </div>
+                    </div>
                     <Form
+                      key={`move-${moveItemScan}-${moveBinScan}`}
                       label={copy("确认上架 / 移库", "Confirm Move")}
                       run={async (f) => {
                         setErr(undefined);
@@ -536,6 +589,8 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                           location_code: text(f, "location_code").trim(),
                           ...(reason ? { reason } : {}),
                         });
+                        setMoveItemScan("");
+                        setMoveBinScan("");
                         setNotice(
                           copy(
                             `已完成${action === "move" ? "移库" : "上架"}，库位与冻结校验通过。`,
@@ -552,10 +607,10 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                             <option value="move">{copy("库内移位", "Bin move")}</option>
                           </select>
                         </label>
-                        <label>{copy("实物条码", "Item code")}<input name="item_code" placeholder={copy("如 S12345", "e.g. S12345")} required /></label>
+                        <label>{copy("实物条码", "Item code")}<input name="item_code" defaultValue={moveItemScan} placeholder={copy("如 S12345", "e.g. S12345")} required /></label>
                       </div>
                       <div className="grid two">
-                        <label>{copy("目标库位编码", "Target bin code")}<input name="location_code" placeholder={copy("如 A-01-01-01", "e.g. A-01-01-01")} required /></label>
+                        <label>{copy("目标库位编码", "Target bin code")}<input name="location_code" defaultValue={moveBinScan} placeholder={copy("如 A-01-01-01", "e.g. A-01-01-01")} required /></label>
                         <label>{copy("移库说明", "Move reason")}<input name="reason" placeholder={copy("可选", "Optional")} /></label>
                       </div>
                     </Form>
@@ -571,32 +626,83 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                     </div>}
                   >
                     {mobilePickJobs.error && <ErrorBlock error={mobilePickJobs.error} />}
-                    <Table
-                      headers={[copy("任务编号", "Job ID"), copy("订单 / 状态", "Order / Status"), copy("选定", "Pick")]}
-                      empty={copy("暂无待拣货/打包任务。", "No active pick-pack jobs.")}
-                      rows={(mobilePickJobs.data?.items ?? d.active_pick_pack_jobs_preview ?? []).slice(0, 8).map((j: Row) => [
-                        <span key="id" className="code">{String(j.id).slice(0, 8)}</span>,
-                        <span key="o">{String(j.order_public_no ?? j.batch_code ?? "—")} · {String(j.status ?? "")}</span>,
-                        <Action sm key="s" run={async () => setSelectedPickJobId(String(j.id))}>
-                          {selectedPickJobId === String(j.id) ? copy("● 已选", "● Selected") : copy("选择", "Select")}
-                        </Action>,
-                      ])}
-                    />
+                    {pickJobs.length > 0 ? (
+                      <div className="capture-role-grid" style={{ marginBottom: 10 }}>
+                        {pickJobs.slice(0, 8).map((j: Row) => {
+                          const jid = String(j.id);
+                          const selected = activePickJobId === jid;
+                          return (
+                            <button
+                              key={jid}
+                              type="button"
+                              className={`capture-role-card${selected ? " is-selected" : ""}`}
+                              onClick={() => {
+                                setSelectedPickJobId(jid);
+                                setSelectedPackItemIds([]);
+                                setSelectedCartonId("");
+                              }}
+                            >
+                              <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 4 }}>
+                                <strong>{String(j.job_code ?? j.order_public_no ?? j.batch_code ?? jid.slice(0, 8))}</strong>
+                                <Tag tone={selected ? "blue" : "outline"}>{String(j.status ?? "open")}</Tag>
+                              </div>
+                              <div className="small muted">
+                                {copy(`待检打包 ${j.item_count ?? 0} 件 · ${Array.isArray(j.cartons) ? j.cartons.length : 0} 箱`, `${j.item_count ?? 0} item(s) · ${Array.isArray(j.cartons) ? j.cartons.length : 0} carton(s)`)}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="muted small" style={{ marginBottom: 10 }}>{copy("暂无待拣货/打包任务。", "No active pick-pack jobs.")}</p>
+                    )}
+
+                    {activePickJob && activeJobItems.length > 0 && (
+                      <div className="card stack-xs" style={{ marginBottom: 10 }}>
+                        <strong className="small">{copy("点击实物条目直接代入条码并扫码核对：", "Tap an item to prefill barcode for pick scan:")}</strong>
+                        <div className="actions">
+                          {activeJobItems.map((it: Row) => {
+                            const code = String(it.item_code ?? "");
+                            return (
+                              <button
+                                key={String(it.id)}
+                                type="button"
+                                className={`button sm ${pickScanCode === code ? "primary" : ""}`}
+                                onClick={() => setPickScanCode(code)}
+                              >
+                                {code} {it.bin_code ? `@ ${it.bin_code}` : ""} {it.packed_carton_no ? `✓ ${it.packed_carton_no}` : ""}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    <div style={{ marginBottom: 8 }}>
+                      <MobileBarcodeCamera onResult={(res) => {
+                        const code = scanCodeFrom(res);
+                        if (code) setPickScanCode(code);
+                      }} />
+                    </div>
+
                     <Form
-                      key={selectedPickJobId || d.active_pick_pack_jobs_preview?.[0]?.id || "pick"}
+                      key={`pick-${activePickJobId}-${pickScanCode}`}
                       label={copy("提交拣货扫码", "Submit Pick Scan")}
                       run={async (f) => {
                         setErr(undefined);
+                        const jobId = activePickJobId;
+                        if (!jobId) throw new Error(copy("请先选择一个拣货打包任务。", "Select a pick-pack job first."));
                         const note = text(f, "note").trim();
                         await request("/staff/mobile/inventory/pick", "POST", {
-                          job_id: text(f, "job_id").trim(),
+                          job_id: jobId,
                           scanned_code: text(f, "scanned_code").trim(),
                           ...(note ? { note } : {}),
                         });
+                        setPickScanCode("");
                         setNotice(
                           copy(
-                            "拣货扫码核验通过；可直接下方装箱封箱或转 PC 打包台称重计费。",
-                            "Pick scan verified; pack/seal below or continue on the PC packing desk.",
+                            "拣货扫码核验通过；可直接下方选择实物装箱或封箱称重。",
+                            "Pick scan verified; select items below to pack or seal carton.",
                           ),
                         );
                         mobilePickJobs.reload();
@@ -604,30 +710,63 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                       }}
                     >
                       <div className="grid two">
-                        <label>{copy("拣货任务编号", "Pick job ID")}
-                          <input name="job_id" defaultValue={selectedPickJobId || d.active_pick_pack_jobs_preview?.[0]?.id || ""} placeholder={copy("填入任务编号", "Enter job ID")} required />
+                        <label>{copy("当前作业任务", "Active Pick-Pack Job")}
+                          <input value={activePickJob ? `${activePickJob.job_code ?? activePickJobId.slice(0, 8)} (${activePickJob.status ?? ""})` : copy("未选择任务", "No job selected")} readOnly />
                         </label>
-                        <label>{copy("实物条码", "Item code")}<input name="scanned_code" placeholder={copy("扫入 S- 实物码", "Scan S- item code")} required /></label>
+                        <label>{copy("实物条码", "Item code")}<input name="scanned_code" defaultValue={pickScanCode} placeholder={copy("扫入或点选 S- 实物码", "Scan or tap S- item code")} required /></label>
                       </div>
                       <label>{copy("拣货备注", "Pick note")}<input name="note" placeholder={copy("可选", "Optional")} /></label>
                     </Form>
+
                     <details style={{ marginTop: 10 }}>
-                      <summary className="button sm">{copy("移动端装箱登重 (Pack Carton)", "Mobile Pack Carton")}</summary>
+                      <summary className="button sm">{copy("移动端选择实物装箱登重", "Mobile Pack Carton (Tap Items)")}</summary>
+                      <div className="stack-xs" style={{ marginTop: 8 }}>
+                        {activeJobItems.length > 0 ? (
+                          <div className="card stack-xs">
+                            <span className="small muted">{copy("勾选装入本箱的实物（无需手输编号）：", "Check items to pack into this carton:")}</span>
+                            {activeJobItems.map((it: Row) => {
+                              const iid = String(it.id);
+                              const checked = selectedPackItemIds.includes(iid);
+                              return (
+                                <label key={iid} className="check">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() =>
+                                      setSelectedPackItemIds((prev) =>
+                                        prev.includes(iid) ? prev.filter((x) => x !== iid) : [...prev, iid],
+                                      )
+                                    }
+                                  />{" "}
+                                  <span className="code">{it.item_code}</span>{" "}
+                                  {it.bin_code && <span className="small muted">({it.bin_code})</span>}{" "}
+                                  {it.packed_carton_no && <Tag tone="blue">{it.packed_carton_no}</Tag>}
+                                </label>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <p className="small muted">{copy("请先点选上方打包任务以加载待装箱实物明细。", "Select a pick-pack job above to load items.")}</p>
+                        )}
+                      </div>
                       <Form
-                        key={`pack-${selectedPickJobId || "none"}`}
+                        key={`pack-${activePickJobId || "none"}`}
                         idempotent
                         label={copy("提交装箱记录", "Save Carton Pack")}
                         run={async (f, key) => {
                           setErr(undefined);
-                          const itemIds = text(f, "item_ids").split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+                          if (!activePickJobId) throw new Error(copy("请先选择一个打包任务。", "Select a pick-pack job first."));
+                          if (selectedPackItemIds.length === 0) {
+                            throw new Error(copy("请至少勾选 1 件待装箱实物。", "Select at least one item to pack."));
+                          }
                           const weightG = Number(text(f, "actual_weight_g"));
                           const lenCm = Number(text(f, "length_cm"));
                           const widCm = Number(text(f, "width_cm"));
                           const hgtCm = Number(text(f, "height_cm"));
                           const res = await request("/staff/mobile/inventory/pack", "POST", {
-                            job_id: text(f, "job_id").trim(),
+                            job_id: activePickJobId,
                             payload: {
-                              item_ids: itemIds,
+                              item_ids: selectedPackItemIds,
                               ...(weightG > 0 ? { actual_weight_g: weightG } : {}),
                               ...(lenCm > 0 ? { length_cm: lenCm } : {}),
                               ...(widCm > 0 ? { width_cm: widCm } : {}),
@@ -635,6 +774,8 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                               weigh_source: text(f, "weigh_source") || "manual_verified",
                             },
                           }, key);
+                          setSelectedPackItemIds([]);
+                          if (res.carton?.id) setSelectedCartonId(String(res.carton.id));
                           setNotice(copy(
                             `装箱已保存（纸箱号：${res.carton?.carton_no ?? res.carton?.id ?? "已登记"}）。`,
                             `Carton saved (${res.carton?.carton_no ?? res.carton?.id ?? "recorded"}).`,
@@ -643,14 +784,6 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                           home.reload();
                         }}
                       >
-                        <div className="grid two">
-                          <label>{copy("打包任务编号", "Pick-pack job ID")}
-                            <input name="job_id" required defaultValue={selectedPickJobId || d.active_pick_pack_jobs_preview?.[0]?.id || ""} />
-                          </label>
-                          <label>{copy("装入实物 UUID（逗号分隔）", "Item UUIDs (comma separated)")}
-                            <input name="item_ids" required placeholder="uuid-1, uuid-2" />
-                          </label>
-                        </div>
                         <div className="grid two">
                           <label>{copy("实际毛重（克）", "Actual weight (g)")}<input name="actual_weight_g" type="number" min={1} max={1000000} /></label>
                           <label>{copy("称重方式", "Weigh source")}
@@ -667,21 +800,25 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                         </div>
                       </Form>
                     </details>
+
                     <details style={{ marginTop: 8 }}>
                       <summary className="button sm">{copy("移动端封箱确认 (Seal Carton)", "Mobile Seal Carton")}</summary>
                       <Form
-                        key={`seal-${selectedPickJobId || "none"}`}
+                        key={`seal-${activePickJobId || "none"}-${activeCartonId || "none"}`}
                         idempotent
                         label={copy("确认封箱", "Seal Carton")}
                         run={async (f, key) => {
                           setErr(undefined);
+                          if (!activePickJobId) throw new Error(copy("请先选择一个打包任务。", "Select a pick-pack job first."));
+                          const cartonId = text(f, "carton_id").trim() || activeCartonId;
+                          if (!cartonId) throw new Error(copy("请选择待封箱的纸箱。", "Select a carton to seal."));
                           const weightG = Number(text(f, "actual_weight_g"));
                           const lenCm = Number(text(f, "length_cm"));
                           const widCm = Number(text(f, "width_cm"));
                           const hgtCm = Number(text(f, "height_cm"));
                           await request("/staff/mobile/inventory/seal", "POST", {
-                            job_id: text(f, "job_id").trim(),
-                            carton_id: text(f, "carton_id").trim(),
+                            job_id: activePickJobId,
+                            carton_id: cartonId,
                             payload: {
                               ...(weightG > 0 ? { actual_weight_g: weightG } : {}),
                               ...(lenCm > 0 ? { length_cm: lenCm } : {}),
@@ -695,14 +832,18 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                           home.reload();
                         }}
                       >
-                        <div className="grid two">
-                          <label>{copy("打包任务编号", "Pick-pack job ID")}
-                            <input name="job_id" required defaultValue={selectedPickJobId || d.active_pick_pack_jobs_preview?.[0]?.id || ""} />
-                          </label>
-                          <label>{copy("纸箱 UUID", "Carton ID")}
-                            <input name="carton_id" required placeholder="carton UUID" />
-                          </label>
-                        </div>
+                        <label>{copy("选择待封箱纸箱", "Select Carton")}
+                          <select name="carton_id" defaultValue={activeCartonId} required>
+                            {activeJobCartons.length === 0 && (
+                              <option value="">{copy("暂无可选纸箱（请先在上方完成装箱）", "No cartons yet (pack items above first)")}</option>
+                            )}
+                            {activeJobCartons.map((c: Row) => (
+                              <option key={String(c.id)} value={String(c.id)}>
+                                {c.carton_no} · {c.status} · {c.item_count ?? 0}{copy("件", " item(s)")}{c.actual_weight_g ? ` · ${c.actual_weight_g}g` : ""}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
                         <div className="grid two">
                           <label>{copy("复核毛重（克，选填）", "Weight (g, optional)")}<input name="actual_weight_g" type="number" min={1} /></label>
                           <label>{copy("长 (cm，选填)", "Length (cm, optional)")}<input name="length_cm" type="number" step="0.1" /></label>
@@ -859,32 +1000,66 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                   </div>}
                 >
                   {mobileStocktakes.error && <ErrorBlock error={mobileStocktakes.error} />}
-                  <Table
-                    headers={[copy("盘点单", "Stocktake"), copy("状态", "Status"), copy("操作", "Action")]}
-                    empty={copy("当前无待执行移动盘点单。", "No stocktakes available.")}
-                    rows={(mobileStocktakes.data?.stocktakes ?? d.active_stocktakes_preview ?? []).slice(0, 8).map((st: Row) => [
-                      <span key="c" className="code">{String(st.stocktake_no ?? st.id).slice(0, 16)}</span>,
-                      String(st.status ?? ""),
-                      <Action sm key="pick" run={async () => setSelectedStocktakeId(String(st.id))}>
-                        {selectedStocktakeId === String(st.id) ? copy("● 已选", "● Selected") : copy("选择", "Select")}
-                      </Action>,
-                    ])}
-                  />
+                  {stocktakesList.length > 0 ? (
+                    <div className="capture-role-grid" style={{ marginBottom: 10 }}>
+                      {stocktakesList.slice(0, 8).map((st: Row) => {
+                        const sid = String(st.id);
+                        const selected = activeStocktakeId === sid;
+                        return (
+                          <button
+                            key={sid}
+                            type="button"
+                            className={`capture-role-card${selected ? " is-selected" : ""}`}
+                            onClick={() => setSelectedStocktakeId(sid)}
+                          >
+                            <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 4 }}>
+                              <strong>{String(st.stocktake_no ?? st.scope ?? sid.slice(0, 8))}</strong>
+                              <Tag tone={selected ? "blue" : "outline"}>{String(st.state ?? st.status ?? "")}</Tag>
+                            </div>
+                            <div className="small muted">
+                              {copy(`待盘 ${st.pending_count ?? 0} / 共 ${st.item_count ?? 0} 件`, `${st.pending_count ?? 0} pending / ${st.item_count ?? 0} item(s)`)}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="muted small" style={{ marginBottom: 10 }}>{copy("当前无待执行移动盘点单。", "No stocktakes available.")}</p>
+                  )}
+                  <div className="grid two" style={{ marginBottom: 8 }}>
+                    <div>
+                      <div className="small muted" style={{ marginBottom: 4 }}>{copy("1. 扫实物条码", "1. Scan Item Code")}</div>
+                      <MobileBarcodeCamera onResult={(res) => {
+                        const code = scanCodeFrom(res);
+                        if (code) setStocktakeItemScan(code);
+                      }} />
+                    </div>
+                    <div>
+                      <div className="small muted" style={{ marginBottom: 4 }}>{copy("2. 扫实盘库位", "2. Scan Actual Bin")}</div>
+                      <MobileBarcodeCamera onResult={(res) => {
+                        const code = scanCodeFrom(res);
+                        if (code) setStocktakeLocScan(code);
+                      }} />
+                    </div>
+                  </div>
                   <div className="ops-columns">
                     <Form
-                      key={selectedStocktakeId || d.active_stocktakes_preview?.[0]?.id || "stk"}
+                      key={`stk-scan-${activeStocktakeId}-${stocktakeItemScan}-${stocktakeLocScan}`}
                       label={copy("登记盘点实扫", "Record Count Scan")}
                       run={async (f) => {
                         setErr(undefined);
+                        if (!activeStocktakeId) throw new Error(copy("请先选择一个盘点单。", "Select a stocktake first."));
                         const actualLoc = text(f, "actual_location").trim();
                         const note = text(f, "note").trim();
                         const res = await request("/staff/mobile/inventory/stocktake", "POST", {
-                          stocktake_id: text(f, "stocktake_id").trim(),
+                          stocktake_id: activeStocktakeId,
                           item_code: text(f, "item_code").trim(),
                           status: text(f, "status") || "matched",
                           ...(actualLoc ? { actual_location: actualLoc } : {}),
                           ...(note ? { note } : {}),
                         });
+                        setStocktakeItemScan("");
+                        setStocktakeLocScan("");
                         setNotice(
                           copy(
                             `盘点扫描已写入服务端（状态：${res.scan?.state ?? "已登记"}）。`,
@@ -896,10 +1071,10 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                       }}
                     >
                       <div className="grid two">
-                        <label>{copy("盘点单编号", "Stocktake ID")}
-                          <input name="stocktake_id" defaultValue={selectedStocktakeId || d.active_stocktakes_preview?.[0]?.id || ""} placeholder={copy("填入盘点单编号", "Enter stocktake ID")} required />
+                        <label>{copy("当前盘点单", "Selected Stocktake")}
+                          <input value={activeStocktake ? `${activeStocktake.stocktake_no ?? activeStocktake.scope ?? activeStocktakeId.slice(0, 8)} (${activeStocktake.state ?? activeStocktake.status ?? ""})` : copy("未选择盘点单", "No stocktake selected")} readOnly />
                         </label>
-                        <label>{copy("实物条码", "Item code")}<input name="item_code" placeholder={copy("如 S12345", "e.g. S12345")} required /></label>
+                        <label>{copy("实物条码", "Item code")}<input name="item_code" defaultValue={stocktakeItemScan} placeholder={copy("如 S12345", "e.g. S12345")} required /></label>
                       </div>
                       <div className="grid two">
                         <label>{copy("盘点结果", "Count status")}
@@ -910,18 +1085,20 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                             <option value="found">{copy("找回实盘", "Found")}</option>
                           </select>
                         </label>
-                        <label>{copy("实盘库位编码", "Actual bin code")}<input name="actual_location" placeholder={copy("移位或找回必填", "Required if relocated/found")} /></label>
+                        <label>{copy("实盘库位编码", "Actual bin code")}<input name="actual_location" defaultValue={stocktakeLocScan} placeholder={copy("移位或找回必填", "Required if relocated/found")} /></label>
                       </div>
                       <label>{copy("说明", "Note")}<input name="note" placeholder={copy("可选", "Optional")} /></label>
                     </Form>
 
                     <Form
+                      key={`stk-submit-${activeStocktakeId}`}
                       label={copy("提交盘点复核", "Submit for Review")}
                       run={async (f) => {
                         setErr(undefined);
+                        if (!activeStocktakeId) throw new Error(copy("请先选择一个盘点单。", "Select a stocktake first."));
                         const reason = text(f, "reason").trim();
                         await request("/staff/mobile/inventory/stocktake/submit", "POST", {
-                          stocktake_id: text(f, "stocktake_id").trim(),
+                          stocktake_id: activeStocktakeId,
                           ...(reason ? { reason } : {}),
                         });
                         setNotice(
@@ -930,12 +1107,13 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                             "Stocktake submitted; an independent reviewer must approve variances on PC.",
                           ),
                         );
+                        mobileStocktakes.reload();
                         home.reload();
                       }}
                     >
                       <div className="grid two">
-                        <label>{copy("待提交盘点单编号", "Stocktake ID to submit")}
-                          <input name="stocktake_id" defaultValue={d.active_stocktakes_preview?.[0]?.id ?? ""} placeholder={copy("填入盘点单编号", "Enter stocktake ID")} required />
+                        <label>{copy("待提交盘点单", "Stocktake to submit")}
+                          <input value={activeStocktake ? `${activeStocktake.stocktake_no ?? activeStocktake.scope ?? activeStocktakeId.slice(0, 8)}` : copy("未选择盘点单", "No stocktake selected")} readOnly />
                         </label>
                         <label>{copy("提交说明", "Submission note")}<input name="reason" placeholder={copy("可选", "Optional")} /></label>
                       </div>
@@ -953,12 +1131,16 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                   <div className="ops-columns">
                     {d.capabilities?.outbound_handover?.waybill_register_enabled && (
                       <Form
+                        key={`wb-${activePickJobId}-${activeCartonId}`}
                         label={copy("登记纸箱运单", "Register Carton Waybill")}
                         run={async (f) => {
                           setErr(undefined);
+                          if (!activePickJobId) throw new Error(copy("请先在「拣货打包」或下拉框选择作业任务。", "Select an outbound job first."));
+                          const cartonId = text(f, "carton_id").trim() || activeCartonId;
+                          if (!cartonId) throw new Error(copy("请选择要登记运单的纸箱。", "Select a carton first."));
                           await request("/staff/mobile/inventory/waybill", "POST", {
-                            job_id: text(f, "job_id").trim(),
-                            carton_id: text(f, "carton_id").trim(),
+                            job_id: activePickJobId,
+                            carton_id: cartonId,
                             payload: {
                               external_channel: text(f, "external_channel") || "cainiao_merchant",
                               carrier_code: text(f, "carrier_code").trim(),
@@ -971,12 +1153,31 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                               "Carton waybill registered (stays on hand until handover scan).",
                             ),
                           );
+                          mobilePickJobs.reload();
                           home.reload();
                         }}
                       >
                         <div className="grid two">
-                          <label>{copy("出库任务编号", "Outbound job ID")}<input name="job_id" defaultValue={d.active_pick_pack_jobs_preview?.[0]?.id ?? ""} required /></label>
-                          <label>{copy("纸箱编号", "Carton ID")}<input name="carton_id" required /></label>
+                          <label>{copy("选择出库任务", "Select Outbound Job")}
+                            <select value={activePickJobId} onChange={(e) => { setSelectedPickJobId(e.target.value); setSelectedCartonId(""); }}>
+                              {pickJobs.length === 0 && <option value="">{copy("暂无任务", "No jobs")}</option>}
+                              {pickJobs.map((j: Row) => (
+                                <option key={String(j.id)} value={String(j.id)}>
+                                  {j.job_code ?? String(j.id).slice(0, 8)} · {j.status}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label>{copy("选择纸箱", "Select Carton")}
+                            <select name="carton_id" defaultValue={activeCartonId} required>
+                              {activeJobCartons.length === 0 && <option value="">{copy("暂无可用纸箱", "No cartons")}</option>}
+                              {activeJobCartons.map((c: Row) => (
+                                <option key={String(c.id)} value={String(c.id)}>
+                                  {c.carton_no} · {c.status}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
                         </div>
                         <div className="grid two">
                           <label>{copy("承运商代码", "Carrier code")}<input name="carrier_code" placeholder={copy("如 zto / sf", "e.g. zto / sf")} required /></label>
@@ -994,15 +1195,19 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
 
                     {d.capabilities?.outbound_handover?.handover_scan_enabled && (
                       <Form
+                        key={`ho-${activePickJobId}-${activeCartonId}`}
                         idempotent
                         label={handoverMethod ? copy("核验签收并交接", "Verify & Hand Over") : copy("确认交接承运商", "Confirm Handover")}
                         run={async (f, key) => {
                           setErr(undefined);
+                          if (!activePickJobId) throw new Error(copy("请先选择一个出库任务。", "Select an outbound job first."));
+                          const cartonId = text(f, "carton_id").trim() || activeCartonId;
+                          if (!cartonId) throw new Error(copy("请选择要交接的纸箱。", "Select a carton first."));
                           await request("/staff/mobile/inventory/handover", "POST", {
-                            job_id: text(f, "job_id").trim(),
-                            carton_id: text(f, "carton_id").trim(),
+                            job_id: activePickJobId,
+                            carton_id: cartonId,
                             payload: isPickupMethod(handoverMethod) ?
-                              await sign(text(f, "job_id"), text(f, "carton_id"), f, handoverMethod, key, text(f, "scanned_carton_code")) : {
+                              await sign(activePickJobId, cartonId, f, handoverMethod, key, text(f, "scanned_carton_code")) : {
                                 scanned_carton_code: text(f, "scanned_carton_code"),
                                 tracking_no: text(f, "tracking_no"),
                                 carrier_code: text(f, "carrier_code") || undefined,
@@ -1016,12 +1221,31 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                               "Outbound handover committed and inventory updated.",
                             ),
                           );
+                          mobilePickJobs.reload();
                           home.reload();
                         }}
                       >
                         <div className="grid two">
-                          <label>{copy("出库任务编号", "Outbound job ID")}<input name="job_id" defaultValue={d.active_pick_pack_jobs_preview?.[0]?.id ?? ""} required /></label>
-                          <label>{copy("纸箱编号", "Carton ID")}<input name="carton_id" required /></label>
+                          <label>{copy("选择出库任务", "Select Outbound Job")}
+                            <select value={activePickJobId} onChange={(e) => { setSelectedPickJobId(e.target.value); setSelectedCartonId(""); }}>
+                              {pickJobs.length === 0 && <option value="">{copy("暂无任务", "No jobs")}</option>}
+                              {pickJobs.map((j: Row) => (
+                                <option key={String(j.id)} value={String(j.id)}>
+                                  {j.job_code ?? String(j.id).slice(0, 8)} · {j.status}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label>{copy("选择交接纸箱", "Select Carton")}
+                            <select name="carton_id" defaultValue={activeCartonId} required>
+                              {activeJobCartons.length === 0 && <option value="">{copy("暂无可用纸箱", "No cartons")}</option>}
+                              {activeJobCartons.map((c: Row) => (
+                                <option key={String(c.id)} value={String(c.id)}>
+                                  {c.carton_no} {c.tracking_no ? `(${c.tracking_no})` : `(${c.status})`}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
                         </div>
                         <div className="grid two">
                           <label>{copy("实扫箱号 / 内部箱标", "Scanned carton code")}<input name="scanned_carton_code" placeholder={copy("如 CTN-...", "e.g. CTN-...")} required /></label>

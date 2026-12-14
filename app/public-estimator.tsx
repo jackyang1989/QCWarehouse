@@ -1001,7 +1001,7 @@ export function PublicModularEstimator({
                     <div className="pub-filter-pills">
                       {(
                         [
-                          ["basic", isZh ? "Basic 基础必检 (M01)" : "Basic (M01)"],
+                          ["basic", isZh ? "Basic 基础必检" : "Basic"],
                           ["standard", isZh ? "Standard + 3 点实测" : "Standard (+3 POM)"],
                           ["custom", isZh ? "Custom 自由勾选模块" : "Custom Modules"],
                         ] as const

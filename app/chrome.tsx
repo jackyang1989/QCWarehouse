@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { BRAND_ASSETS, BRAND_NAME, BRAND_TAGLINE } from "../packages/core/brand";
 import { t } from "../packages/core/i18n/messages";
@@ -414,19 +415,28 @@ const navigationSections = {
     ["workspace.groupAccount",["/account","/account/billing","/account/notifications","/support"]],
   ],
   warehouse: [
-    ["workspace.groupWarehouse",["/wh","/wh/scan","/wh/mobile-capture","/wh/notifications"]],
+    ["workspace.groupWarehouse",["/wh","/wh/scan","/wh/mobile-capture","/wh/shift-handover","/wh/notifications"]],
     ["workspace.groupIntake",["/wh/receiving","/wh/identify","/wh/intake","/wh/packages","/wh/samples","/wh/putaway","/wh/storage","/wh/stocktakes"]],
     ["workspace.groupInspection",["/wh/inspection","/wh/execute","/wh/compare","/wh/sync","/wh/review"]],
-    ["workspace.groupDispatch",["/wh/dispatch","/wh/packing","/wh/dispatch-desk","/wh/logistics","/wh/shift-handover"]],
+    ["workspace.groupDispatch",["/wh/dispatch","/wh/packing","/wh/dispatch-desk","/wh/logistics"]],
   ],
   admin: [
-    ["workspace.groupAdmin",["/admin","/admin/orders","/admin/customers","/admin/tickets","/admin/inquiries","/admin/instructions","/admin/notifications","/admin/dispositions","/admin/logistics","/admin/incidents","/admin/privacy"]],
-    ["workspace.groupInspection",["/admin/inspections","/admin/media","/admin/golden-samples","/admin/dispatch"]],
-    ["workspace.groupFinance",["/admin/refunds","/admin/payments","/admin/finance","/admin/reconciliation","/admin/exceptions"]],
-    ["workspace.groupConfiguration",["/admin/setup","/admin/catalog","/admin/pricing","/admin/knowledge","/admin/measurement-templates","/admin/website","/admin/templates","/admin/report-templates","/admin/label-templates","/admin/translations","/admin/settings","/admin/settings/regions","/admin/shipping-rates","/admin/storage-policy","/admin/config","/admin/legal"]],
-    ["workspace.groupFacilities",["/admin/warehouses","/admin/storage/locations","/admin/workstations","/admin/devices"]],
-    ["workspace.groupPeople",["/admin/users","/admin/invitations","/admin/roles"]],
-    ["workspace.groupSystem",["/admin/audit","/admin/operations","/admin/monitoring","/admin/backups","/admin/integrations","/admin/integrations/payments","/admin/integrations/ocr","/admin/integrations/logistics","/admin/integrations/email","/admin/integrations/storage","/admin/integrations/ai","/admin/integrations/whatsapp"]],
+    ["workspace.groupAdminOverview",["/admin","/admin/exceptions","/admin/setup"]],
+    ["workspace.groupAdminOrders",["/admin/orders","/admin/inquiries","/admin/instructions","/admin/dispositions"]],
+    ["workspace.groupAdminCustomers",["/admin/customers","/admin/privacy"]],
+    ["workspace.groupAdminSupport",["/admin/tickets"]],
+    ["workspace.groupAdminInspection",["/admin/inspections","/admin/media","/admin/dispatch"]],
+    ["workspace.groupAdminWarehouse",["/admin/warehouses","/admin/storage/locations","/admin/golden-samples","/admin/incidents"]],
+    ["workspace.groupAdminLogistics",["/admin/shipping-rates","/admin/logistics"]],
+    ["workspace.groupAdminFinance",["/admin/finance","/admin/payments","/admin/refunds","/admin/reconciliation"]],
+    ["workspace.groupAdminCommercial",["/admin/catalog","/admin/pricing","/admin/storage-policy","/admin/website"]],
+    ["workspace.groupAdminKnowledge",["/admin/knowledge","/admin/measurement-templates","/admin/templates","/admin/report-templates"]],
+    ["workspace.groupAdminNotifications",["/admin/notifications"]],
+    ["workspace.groupAdminIntegrations",["/admin/integrations","/admin/integrations/payments","/admin/integrations/ai","/admin/integrations/ocr","/admin/integrations/storage","/admin/integrations/email","/admin/integrations/whatsapp","/admin/integrations/logistics"]],
+    ["workspace.groupAdminDevices",["/admin/workstations","/admin/devices","/admin/label-templates"]],
+    ["workspace.groupAdminSecurity",["/admin/users","/admin/invitations","/admin/roles"]],
+    ["workspace.groupAdminSystem",["/admin/monitoring","/admin/operations","/admin/backups","/admin/audit"]],
+    ["workspace.groupAdminSettings",["/admin/config","/admin/settings/regions","/admin/translations","/admin/legal","/admin/settings"]],
   ],
 } satisfies Record<string,[string,string[]][]>;
 
@@ -457,6 +467,96 @@ export function workspacePosition(path:string,links:NavigationLink[]) {
   return {currentLink,parentLink};
 }
 
+export function StaffGlobalOmnibox({
+  area,
+  locale,
+}: {
+  area: "admin" | "warehouse";
+  locale: EnabledLocale;
+}) {
+  const router = useRouter();
+  const [query, setQuery] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [online, setOnline] = useState(true);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    setOnline(window.navigator.onLine);
+    const onOnline = () => setOnline(true);
+    const onOffline = () => setOnline(false);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
+
+  async function submitLookup(raw: string) {
+    const code = raw.trim();
+    if (!code || busy) return;
+    setBusy(true);
+    try {
+      const scanRes = await request("/staff/scan/" + encodeURIComponent(code)).catch(() => null);
+      if (scanRes && typeof scanRes.link === "string" && scanRes.link) {
+        if (area === "admin" && scanRes.kind === "order" && scanRes.order_id) {
+          router.push(`/admin/orders/${scanRes.order_id}`);
+        } else {
+          router.push(scanRes.link);
+        }
+        setQuery("");
+        return;
+      }
+      if (area === "warehouse") {
+        router.push(`/wh/scan?code=${encodeURIComponent(code)}`);
+      } else if (/^QW[-A-Z0-9]+$/i.test(code)) {
+        router.push(`/admin/orders?query=${encodeURIComponent(code.toUpperCase())}`);
+      } else if (/@|^QCW/i.test(code)) {
+        router.push(`/admin/customers?q=${encodeURIComponent(code)}`);
+      } else if (/^(?:S[A-Z0-9-]{4,}|DSP-?)/i.test(code)) {
+        router.push(`/admin/media?q=${encodeURIComponent(code.toUpperCase())}`);
+      } else {
+        router.push(`/admin/orders?query=${encodeURIComponent(code)}`);
+      }
+      setQuery("");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="workspace-omnibox-wrap">
+      <form
+        className="workspace-omnibox"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submitLookup(query);
+        }}
+      >
+        <input
+          type="search"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder={t(locale, "workspace.omniboxPlaceholder")}
+          aria-label={t(locale, "workspace.omniboxPlaceholder")}
+          disabled={busy}
+        />
+        <button type="submit" className="button sm" disabled={busy || !query.trim()}>
+          {busy ? "…" : t(locale, "workspace.omniboxGo")}
+        </button>
+      </form>
+      <span
+        className={`workspace-net-pill ${online ? "online" : "offline"}`}
+        role="status"
+        title={t(locale, online ? "workspace.networkOnline" : "workspace.networkOffline")}
+      >
+        <span className="workspace-net-dot" aria-hidden="true" />
+        <span className="workspace-net-text">{t(locale, online ? "workspace.networkOnline" : "workspace.networkOffline")}</span>
+      </span>
+    </div>
+  );
+}
+
 export function WorkspaceNavigation({
   area,title,links,path,demo=false,mobileOpen=false,onCloseMobile,collapsed=false,onToggleCollapse,panelRef,switcher,
 }:{
@@ -485,6 +585,25 @@ export function WorkspaceNavigation({
   const toggleLabel = t(locale, collapsed ? "workspace.expandSidebar" : "workspace.collapseSidebar");
   const localRef = useRef<HTMLElement | null>(null);
   const asideRef = panelRef ?? localRef;
+  const [menuFilter, setMenuFilter] = useState("");
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    try {
+      const raw = window.sessionStorage.getItem(`qcw_nav_groups_${area}`);
+      if (raw) setCollapsedGroups(JSON.parse(raw) as Record<string, boolean>);
+    } catch {}
+  }, [area]);
+
+  const toggleGroup = useCallback((groupKey: string) => {
+    setCollapsedGroups((prev) => {
+      const next = { ...prev, [groupKey]: !prev[groupKey] };
+      try {
+        window.sessionStorage.setItem(`qcw_nav_groups_${area}`, JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  }, [area]);
 
   useEffect(() => {
     const aside = asideRef.current;
@@ -507,6 +626,8 @@ export function WorkspaceNavigation({
     observer.observe(aside);
     return () => observer.disconnect();
   }, [current, asideRef, locale, mobileOpen, collapsed]);
+
+  const normalizedFilter = menuFilter.trim().toLowerCase();
 
   return <aside
     className={`workspace-sidebar${mobileOpen?" mobile-open":""}${collapsed?" collapsed":""}`}
@@ -560,13 +681,63 @@ export function WorkspaceNavigation({
       </div>
     </div>
     {mobileOpen && switcher}
+    {area==="admin" && !collapsed && (
+      <div className="workspace-nav-filter">
+        <input
+          type="search"
+          value={menuFilter}
+          onChange={(e)=>setMenuFilter(e.target.value)}
+          placeholder={t(locale,"workspace.filterMenu")}
+          aria-label={t(locale,"workspace.filterMenu")}
+        />
+        {menuFilter && (
+          <button
+            type="button"
+            className="workspace-nav-filter-clear"
+            aria-label={t(locale,"workspace.clearMenuFilter")}
+            onClick={()=>setMenuFilter("")}
+          >✕</button>
+        )}
+      </div>
+    )}
     <nav className="workspace-nav" aria-label={title}>
-      {sections.filter(([,group])=>group.length>0).map(([name,group])=><div className="workspace-nav-group" key={name}>
-        <p>{t(locale,name)}</p>
-        {group.map(([href,label])=><Link key={href} href={href} aria-current={href===current?"page":undefined} title={collapsed?label:undefined} onClick={onCloseMobile}>
-          <PlatformIcon name={navIcons[href]??"orders"}/><span>{label}</span>
-        </Link>)}
-      </div>)}
+      {sections.filter(([,group])=>group.length>0).map(([name,group])=>{
+        const groupLabel = t(locale, name);
+        const hasCurrent = group.some(([href]) => href === current);
+        const matchesFilter = (href: string, label: string) =>
+          !normalizedFilter ||
+          label.toLowerCase().includes(normalizedFilter) ||
+          href.toLowerCase().includes(normalizedFilter) ||
+          groupLabel.toLowerCase().includes(normalizedFilter);
+        const matchedCount = normalizedFilter ? group.filter(([href, label]) => matchesFilter(href, label)).length : group.length;
+        const isOpen = collapsed || Boolean(normalizedFilter && matchedCount > 0) || hasCurrent || !collapsedGroups[name];
+        return (
+          <div className="workspace-nav-group" key={name} hidden={Boolean(normalizedFilter && matchedCount === 0)}>
+            <button
+              type="button"
+              className="workspace-nav-group-toggle"
+              aria-expanded={isOpen}
+              onClick={() => toggleGroup(name)}
+            >
+              <span className="workspace-nav-group-label">{groupLabel}</span>
+              {area==="admin" && <span className="workspace-nav-group-count">{group.length}</span>}
+              <span className="workspace-nav-group-chevron" aria-hidden="true">{isOpen ? "▾" : "▸"}</span>
+            </button>
+            <div className="workspace-nav-group-items" hidden={!isOpen}>
+              {group.map(([href,label])=><Link
+                key={href}
+                href={href}
+                aria-current={href===current?"page":undefined}
+                title={collapsed?label:undefined}
+                hidden={Boolean(normalizedFilter && !matchesFilter(href, label))}
+                onClick={onCloseMobile}
+              >
+                <PlatformIcon name={navIcons[href]??"orders"}/><span>{label}</span>
+              </Link>)}
+            </div>
+          </div>
+        );
+      })}
     </nav>
     {isStaff&&demo&&<div className="sidebar-note">
       <b>{t(locale,"workspace.demoNoteTitle")}</b>

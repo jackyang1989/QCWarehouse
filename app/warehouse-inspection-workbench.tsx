@@ -161,7 +161,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
   const storageKey = `qcw_wb_queue_${actor?.id ?? "staff"}_${id}`;
 
   const [selectedPoint, setSelectedPoint] = useState<InspectionTarget | null>(null);
-  const [captureLayoutMode, setCaptureLayoutMode] = useState<CaptureConsoleLayoutMode>("collapsed");
+  const [captureLayoutMode, setCaptureLayoutMode] = useState<CaptureConsoleLayoutMode>("docked");
   const [captureDockWidthPx, setCaptureDockWidthPx] = useState<number>(420);
   const [focusRequest, setFocusRequest] = useState<typeof selectedPoint>(null);
   const [editingEvidenceId, setEditingEvidenceId] = useState<string | null>(null);

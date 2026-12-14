@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { Action, ErrorBlock, Panel, request, Tag, useLoad, type Row } from "./ui";
 import { CAPTURE_HEARTBEAT_MAX_AGE_MS, formatRecDuration, PcBrowserPreview, playCaptureFeedbackTone } from "./capture-browser-preview";
@@ -88,7 +89,7 @@ export function PcCaptureConsole({
 
   const scopeKey = workstationId || "*";
   const hydratedScopeRef = useRef<string | null>(null);
-  const [layoutMode, setLayoutMode] = useState<CaptureConsoleLayoutMode>("collapsed");
+  const [layoutMode, setLayoutMode] = useState<CaptureConsoleLayoutMode>("docked");
   const [dockedWidthPx, setDockedWidthPx] = useState<number>(420);
   const [selectedSessionId, setSelectedSessionId] = useState<string>("");
   const [countdownSec, setCountdownSec] = useState<0 | 3 | 5 | 10 | 15>(5);
@@ -113,12 +114,14 @@ export function PcCaptureConsole({
   } | null>(null);
   const pairingStatus = useLoad(issuedChallenge ? `/staff/capture/pairing-challenges/${issuedChallenge.challengeId}` : null);
   const devReqLoad = useLoad(pairingOpen ? "/staff/device-requests" : null);
+  const syncQueueLoad = useLoad("/staff/sync/queue");
 
   // Lightbox preview modal for recent captured media
   const [lightboxMedia, setLightboxMedia] = useState<Row | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const d = ctxLoad.data;
+  const pairings: Row[] = d?.pairings ?? [];
   const sessions: Row[] = d?.sessions ?? [];
   const availableWorkstations: Row[] = d?.available_workstations ?? [];
   const taskCtx: Row | null = d?.task_context ?? null;
@@ -131,6 +134,10 @@ export function PcCaptureConsole({
   const pendingImports: Row[] = d?.pending_gallery_imports ?? [];
   const localQueue: Row[] = d?.local_upload_queue ?? [];
   const readyMedia: Row[] = d?.recent_task_media ?? [];
+  const syncItems: Row[] = syncQueueLoad.data?.items ?? [];
+  const offlinePairings = pairings.filter(
+    (p) => !sessions.some((s) => s.device_id === p.device_id && isSessionHeartbeatFresh(s)),
+  );
   const presetRec = d?.preset_recommendation;
 
   const { reload: reloadCtx } = ctxLoad;
@@ -142,7 +149,7 @@ export function PcCaptureConsole({
   useEffect(() => {
     if (!d?.preferences || hydratedScopeRef.current === scopeKey) return;
     hydratedScopeRef.current = scopeKey;
-    const nextMode = (d.preferences.layout_mode ?? "collapsed") as CaptureConsoleLayoutMode;
+    const nextMode = (d.preferences.layout_mode ?? "docked") as CaptureConsoleLayoutMode;
     const nextWidth = Number(d.preferences.docked_width_px ?? 420);
     setLayoutMode(nextMode);
     setDockedWidthPx(nextWidth);
@@ -591,6 +598,25 @@ export function PcCaptureConsole({
                     <div className="small muted">{s.device_code} · {labelFor(s.camera_permission_state)}</div>
                     <div className="actions" style={{ marginTop: 2 }}>
                       {recommended && <Tag tone="blue">{say("★ 推荐", "★ Rec")}</Tag>}
+                      {!fresh && s.pairing_id && (
+                        <button
+                          type="button"
+                          className="button sm primary"
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            setErr(null);
+                            try {
+                              await request("/staff/capture/sessions/reconnect", "POST", { pairing_id: s.pairing_id });
+                              setBanner(say(`已发送 ${s.device_code} 会话重连。`, `Reconnected session for ${s.device_code}.`));
+                              reloadCtx();
+                            } catch (ex) {
+                              setErr(ex instanceof Error ? ex.message : say("重连失败", "Reconnect failed"));
+                            }
+                          }}
+                        >
+                          {say("重连", "Reconnect")}
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="button sm ghost"
@@ -624,6 +650,36 @@ export function PcCaptureConsole({
                 )}
               </div>
             )
+          )}
+
+          {offlinePairings.length > 0 && (
+            <div className="panel stack-xs" style={{ margin: 0, padding: 10 }}>
+              <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                <strong className="small">{say(`已记住配对设备 (${offlinePairings.length})`, `Saved paired devices (${offlinePairings.length})`)}</strong>
+                <span className="small muted">{say("免重扫码一键恢复工位控制会话", "1-click session restore without re-scanning QR")}</span>
+              </div>
+              <div className="actions">
+                {offlinePairings.map((p) => (
+                  <button
+                    key={String(p.id)}
+                    type="button"
+                    className="button sm"
+                    onClick={async () => {
+                      setErr(null);
+                      try {
+                        await request("/staff/capture/sessions/reconnect", "POST", { pairing_id: p.id });
+                        setBanner(say(`已重连 ${p.device_code} (${labelFor(String(p.camera_role ?? ""))}).`, `Reconnected ${p.device_code} (${labelFor(String(p.camera_role ?? ""))}).`));
+                        reloadCtx();
+                      } catch (ex) {
+                        setErr(ex instanceof Error ? ex.message : say("重连失败", "Reconnect failed"));
+                      }
+                    }}
+                  >
+                    {p.device_code} · {p.station_code ?? labelFor(String(p.camera_role ?? ""))} ({say("重连", "Reconnect")})
+                  </button>
+                ))}
+              </div>
+            </div>
           )}
 
           {/* 3. Live Viewfinder Stage (rotation transforms ONLY the <video>, never UI controls) */}
@@ -952,6 +1008,30 @@ export function PcCaptureConsole({
                 </div>
               </details>
             )}
+
+            <details>
+              <summary className="small muted" style={{ cursor: "pointer" }}>
+                {say(
+                  `待传与证据同步队列 (${syncItems.length}) · 就绪 ${syncItems.filter((i) => i.processing_state === "ready").length} / 处理中 ${syncItems.filter((i) => ["processing", "awaiting_upload", "pending"].includes(String(i.processing_state))).length} / 异常 ${syncItems.filter((i) => ["failed", "quarantined"].includes(String(i.processing_state))).length}`,
+                  `Evidence sync queue (${syncItems.length}) · Ready ${syncItems.filter((i) => i.processing_state === "ready").length} / Pending ${syncItems.filter((i) => ["processing", "awaiting_upload", "pending"].includes(String(i.processing_state))).length} / Issues ${syncItems.filter((i) => ["failed", "quarantined"].includes(String(i.processing_state))).length}`,
+                )}
+              </summary>
+              <div className="stack-xs" style={{ marginTop: 6 }}>
+                <div className="actions">
+                  <button type="button" className="button sm" onClick={syncQueueLoad.reload}>
+                    {say("刷新队列", "Refresh queue")}
+                  </button>
+                  <Link className="button sm" href="/wh/sync">
+                    {say("打开完整同步队列 →", "Open Sync Queue →")}
+                  </Link>
+                </div>
+                {syncItems.slice(0, 6).map((item) => (
+                  <div key={String(item.id)} className="small muted">
+                    <code>{item.capture_key}</code> · {labelFor(String(item.processing_state))} ({item.media_kind})
+                  </div>
+                ))}
+              </div>
+            </details>
           </div>
         </div>
       )}

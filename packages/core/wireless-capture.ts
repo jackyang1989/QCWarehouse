@@ -1525,8 +1525,20 @@ export async function listBrowserCaptureDevices(db: DB, actor: Actor) {
   await requireStaffPermission(db, actor, "capture_channel.control");
   const scoped = await resolveScopedWarehouses(db, actor);
   const result = await db.query(
-    `select d.id, d.device_code, w.warehouse_code
-     from warehouse_devices d join warehouses w on w.id = d.warehouse_id
+    `select d.id, d.device_code, w.warehouse_code,
+            ap.id as pairing_id, ap.camera_role as paired_camera_role, ws.station_code as paired_station_code
+     from warehouse_devices d
+     join warehouses w on w.id = d.warehouse_id
+     left join lateral (
+       select p.id, p.camera_role, p.workstation_id
+       from capture_device_pairings p
+       where p.device_id = d.id
+         and p.status = 'active'
+         and p.device_auth_generation = d.auth_generation
+       order by p.last_connected_at desc nulls last, p.created_at desc
+       limit 1
+     ) ap on true
+     left join workstations ws on ws.id = ap.workstation_id
      where d.approval_status = 'approved' and d.device_role = 'camera' and w.status = 'active'
        and ($1::uuid[] is null or d.warehouse_id = any($1::uuid[]))
      order by d.device_code limit 100`, [scoped]);

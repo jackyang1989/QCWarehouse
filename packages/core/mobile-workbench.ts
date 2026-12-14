@@ -563,7 +563,13 @@ async function listScopedStocktakesInternal(
   }));
 }
 
-function projectMobilePickPackJob(row: Record<string, unknown>) {
+function projectMobilePickPackJob(
+  row: Record<string, unknown>,
+  extras?: {
+    items?: Array<Record<string, unknown>>;
+    cartons?: Array<Record<string, unknown>>;
+  },
+) {
   // Strip cost / pricing fields for mobile operational queues (COM04 field isolation)
   return {
     id: row.id,
@@ -575,6 +581,8 @@ function projectMobilePickPackJob(row: Record<string, unknown>) {
     batch_action: row.batch_action,
     item_count: row.item_count,
     created_at: row.created_at,
+    items: extras?.items ?? [],
+    cartons: extras?.cartons ?? [],
     pc_handoff_url: "/wh/packing",
   };
 }
@@ -650,7 +658,7 @@ export async function getMobileWorkbenchHome(db: DB, actor: Actor, sessionHash: 
       ? ((await listStaffPickPackJobs(db, ctx.liveActor, {})).items ?? [])
           .filter((j) => !["cancelled", "superseded"].includes(String(j.status)))
           .slice(0, 10)
-          .map(projectMobilePickPackJob)
+          .map((r) => projectMobilePickPackJob(r))
       : [];
 
   const handoffLinks: Array<{ code: string; label_zh: string; label_en: string; href: string }> = [];
@@ -1239,8 +1247,106 @@ export async function mobileListPickPackJobs(
     }
     throw err;
   }
+  const jobRows = out.items ?? [];
+  const jobIds = jobRows.map((j) => String(j.id ?? "")).filter(Boolean);
+  const batchIds = Array.from(new Set(jobRows.map((j) => String(j.dispatch_batch_id ?? "")).filter(Boolean)));
+  const cartonsByJob = new Map<string, Array<Record<string, unknown>>>();
+  const packedByJobItem = new Map<string, { carton_id: string; carton_no: string }>();
+  const itemsByBatch = new Map<string, Array<Record<string, unknown>>>();
+
+  if (jobIds.length > 0) {
+    const cartonRows = (
+      await db.query<Record<string, unknown>>(
+        `SELECT c.id, c.job_id, c.carton_no, c.internal_label_code, c.status,
+                c.actual_weight_g, c.length_cm, c.width_cm, c.height_cm,
+                coalesce(c.weigh_confirmed_at, CASE WHEN c.status = 'sealed' THEN c.updated_at ELSE NULL END)::text AS sealed_at, c.item_ids,
+                d.tracking_norm AS tracking_no, d.carrier_code, d.dispatch_state
+         FROM outbound_pick_pack_cartons c
+         LEFT JOIN LATERAL (
+           SELECT tracking_norm, carrier_code, dispatch_state
+           FROM outbound_carton_dispatches
+           WHERE carton_id = c.id
+           ORDER BY created_at DESC
+           LIMIT 1
+         ) d ON true
+         WHERE c.job_id = ANY($1::uuid[]) AND c.status <> 'voided'
+         ORDER BY c.carton_index ASC`,
+        [jobIds],
+      )
+    ).rows;
+    for (const c of cartonRows) {
+      const jid = String(c.job_id ?? "");
+      const cid = String(c.id ?? "");
+      const cno = String(c.carton_no ?? "");
+      const packedIds = Array.isArray(c.item_ids) ? c.item_ids.map(String) : [];
+      for (const iid of packedIds) {
+        packedByJobItem.set(`${jid}:${iid}`, { carton_id: cid, carton_no: cno });
+      }
+      const list = cartonsByJob.get(jid) ?? [];
+      list.push({
+        id: cid,
+        carton_no: cno,
+        internal_label_code: c.internal_label_code ?? null,
+        status: c.status,
+        actual_weight_g: c.actual_weight_g ?? null,
+        length_cm: c.length_cm ?? null,
+        width_cm: c.width_cm ?? null,
+        height_cm: c.height_cm ?? null,
+        sealed_at: c.sealed_at ?? null,
+        item_count: packedIds.length,
+        tracking_no: c.tracking_no ?? null,
+        carrier_code: c.carrier_code ?? null,
+        dispatch_state: c.dispatch_state ?? null,
+      });
+      cartonsByJob.set(jid, list);
+    }
+  }
+
+  if (batchIds.length > 0) {
+    const batchItems = (
+      await db.query<Record<string, unknown>>(
+        `SELECT dbi.batch_id, w.id, w.code AS item_code,
+                w.custody_state, w.identity_state, sl.code AS bin_code
+         FROM dispatch_batch_items dbi
+         JOIN warehouse_items w ON w.id = dbi.item_id
+         LEFT JOIN storage_locations sl ON sl.id = w.location_id
+         WHERE dbi.batch_id = ANY($1::uuid[]) AND dbi.released_at IS NULL
+         ORDER BY w.code ASC`,
+        [batchIds],
+      )
+    ).rows;
+    for (const item of batchItems) {
+      const bid = String(item.batch_id ?? "");
+      const list = itemsByBatch.get(bid) ?? [];
+      list.push({
+        id: item.id,
+        item_code: item.item_code,
+        custody_state: item.custody_state,
+        identity_state: item.identity_state,
+        bin_code: item.bin_code ?? null,
+      });
+      itemsByBatch.set(bid, list);
+    }
+  }
+
   return {
-    items: (out.items ?? []).map(projectMobilePickPackJob),
+    items: jobRows.map((row) => {
+      const jid = String(row.id ?? "");
+      const bid = String(row.dispatch_batch_id ?? "");
+      const rawItems = itemsByBatch.get(bid) ?? [];
+      const jobItems = rawItems.map((it) => {
+        const packed = packedByJobItem.get(`${jid}:${String(it.id ?? "")}`);
+        return {
+          ...it,
+          packed_carton_id: packed?.carton_id ?? null,
+          packed_carton_no: packed?.carton_no ?? null,
+        };
+      });
+      return projectMobilePickPackJob(row, {
+        items: jobItems,
+        cartons: cartonsByJob.get(jid) ?? [],
+      });
+    }),
     pc_handoff_url: "/wh/packing",
   };
 }

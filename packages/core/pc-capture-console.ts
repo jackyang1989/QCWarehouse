@@ -25,7 +25,7 @@ const CONSOLE_EVIDENCE_PURPOSES = [
 
 export const consolePreferencesSchema = z.object({
   workstation_scope: z.union([z.literal("*"), z.uuid()]).default("*"),
-  layout_mode: z.enum(["collapsed", "docked", "enlarged"]).default("collapsed"),
+  layout_mode: z.enum(["collapsed", "docked", "enlarged"]).default("docked"),
   docked_width_px: z.number().int().min(320).max(720).default(420),
   default_countdown_sec: z.number().int().default(5),
   sound_feedback_enabled: z.boolean().default(true),
@@ -111,7 +111,7 @@ export async function getCaptureConsolePreferences(db: DB, actor: Actor, worksta
   return row ?? {
     user_id: actor.id,
     workstation_scope: workstationScope,
-    layout_mode: "collapsed",
+    layout_mode: "docked",
     docked_width_px: 420,
     default_countdown_sec: 5,
     sound_feedback_enabled: true,
@@ -565,12 +565,33 @@ export async function getPcCaptureConsoleContext(
   const deliveredVideo = videoSlots.length && query.inspection_task_id
     ? commercialVideoDeliveries(videoSlots,await loadCommercialVideoEvidence(db,[query.inspection_task_id])) : [];
 
+  const pairings = (
+    await db.query(
+      `select p.id, p.device_id, p.workstation_id, p.warehouse_id, p.camera_role,
+              p.last_connected_at, d.device_code, d.online_status, w.station_code
+       from capture_device_pairings p
+       join warehouse_devices d on d.id = p.device_id
+       join workstations w on w.id = p.workstation_id
+       where p.status = 'active'
+         and d.approval_status = 'approved'
+         and p.device_auth_generation = d.auth_generation
+         and ($1::uuid is null or p.workstation_id = $1)
+         and ($2::uuid[] is null or p.warehouse_id = any($2::uuid[]))
+         and ($3::uuid is null or p.warehouse_id = $3)
+         and ($4::uuid[] is null or p.warehouse_id = any($4::uuid[]))
+       order by p.camera_role asc, p.last_connected_at desc nulls last
+       limit 30`,
+      [effectiveWorkstationId, scoped, effectiveWarehouseId, taskOrderWarehouses],
+    )
+  ).rows;
+
   return {
     preferences,
     workstation_id: effectiveWorkstationId,
     warehouse_id: effectiveWarehouseId,
     task_context: taskContext,
     available_workstations: availableWorkstations,
+    pairings,
     sessions,
     pending_commands: pendingCommands,
     active_recordings: activeRecordings,

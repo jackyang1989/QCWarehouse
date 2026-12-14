@@ -295,7 +295,14 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
                       <small className="muted">{l("上传：", "Uploaded: ")}{stamp(item.server_received_at)} · {l("来源：", "Source: ")}{item.time_source}</small>
                     </div>,
                     <div key="who" className="cell-stack">
-                      <span>{l("设备：", "Device: ")}{item.device_code ?? l("未知/非直采", "Unknown / Non-direct")}</span>
+                      <span>
+                        {l("设备：", "Device: ")}
+                        {item.device_code ? (
+                          <Link className="code" href={`/admin/devices`}>{item.device_code}</Link>
+                        ) : (
+                          l("未知/非直采", "Unknown / Non-direct")
+                        )}
+                      </span>
                       <small className="muted">
                         {l("拍摄责任：", "Author: ")}{item.capture_author_name ?? l("未知", "Unknown")} · {l("上传：", "Uploader: ")}{item.uploader_name ?? item.uploader_user_id}
                       </small>
@@ -304,11 +311,26 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
                       {(item.links ?? []).length === 0 ? (
                         <small className="muted">{l("未关联业务对象", "Unlinked")}</small>
                       ) : (
-                        (item.links ?? []).slice(0, 3).map((lnk: Row, idx: number) => (
-                          <small key={idx} className="code">
-                            {lnk.entity_type}: {lnk.order_no ?? lnk.item_code ?? lnk.package_code ?? lnk.entity_id.slice(0, 8)}
-                          </small>
-                        ))
+                        (item.links ?? []).slice(0, 3).map((lnk: Row, idx: number) => {
+                          const label = `${lnk.entity_type}: ${lnk.order_no ?? lnk.item_code ?? lnk.package_code ?? String(lnk.entity_id ?? "").slice(0, 8)}`;
+                          const href =
+                            lnk.entity_type === "order" && lnk.entity_id
+                              ? `/admin/orders/${lnk.entity_id}`
+                              : lnk.entity_type === "warehouse_item" && lnk.entity_id
+                                ? `/wh/items/${lnk.entity_id}`
+                                : lnk.entity_type === "package" && lnk.entity_id
+                                  ? `/wh/packages/${lnk.entity_id}`
+                                  : lnk.entity_type === "inspection_task" && lnk.entity_id
+                                    ? `/wh/task/${lnk.entity_id}`
+                                    : lnk.org_id
+                                      ? `/admin/customers/${lnk.org_id}`
+                                      : null;
+                          return href ? (
+                            <Link key={idx} className="small code" href={href}>{label}</Link>
+                          ) : (
+                            <small key={idx} className="code">{label}</small>
+                          );
+                        })
                       )}
                     </div>,
                     <div key="st" className="cell-stack">
@@ -348,6 +370,26 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
                       <p className="small muted">
                         {l("拍摄：", "Captured: ")}{item.actual_captured_at ? stamp(item.actual_captured_at) : l("未知", "Unknown")} · {formatBytes(item.original_size_bytes)}
                       </p>
+                      {(item.links ?? []).length > 0 && (
+                        <div className="actions" style={{ marginBottom: 8 }}>
+                          {(item.links ?? []).slice(0, 2).map((lnk: Row, idx: number) => {
+                            const label = String(lnk.order_no ?? lnk.item_code ?? lnk.package_code ?? lnk.entity_type);
+                            const href =
+                              lnk.entity_type === "order" && lnk.entity_id
+                                ? `/admin/orders/${lnk.entity_id}`
+                                : lnk.entity_type === "warehouse_item" && lnk.entity_id
+                                  ? `/wh/items/${lnk.entity_id}`
+                                  : lnk.entity_type === "package" && lnk.entity_id
+                                    ? `/wh/packages/${lnk.entity_id}`
+                                    : lnk.entity_type === "inspection_task" && lnk.entity_id
+                                      ? `/wh/task/${lnk.entity_id}`
+                                      : null;
+                            return href ? (
+                              <Link key={idx} className="button sm ghost" href={href}>{label}</Link>
+                            ) : null;
+                          })}
+                        </div>
+                      )}
                       <Link className="button small" href={item.detail_path}>{l("进入证据详情", "Open Evidence Detail")}</Link>
                     </div>
                   );

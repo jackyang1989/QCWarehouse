@@ -3687,7 +3687,9 @@ export function WarehouseScan({actor}:{actor?:Row}={}) {
   const zoneLabel = (zone?: string) => (zone && ZONE_LABELS[zone] ? (isZh ? ZONE_LABELS[zone][0] : ZONE_LABELS[zone][1]) : zone ?? "—");
   const scanActionLabel = (act: string) => (SCAN_ACTION_LABELS[act] ? (isZh ? SCAN_ACTION_LABELS[act][0] : SCAN_ACTION_LABELS[act][1]) : act);
   const [match,setMatch]=useState<{title:string;detail:string;link?:string|null;action?:string;allowed?:string[];raw?:Row}>();
-  const [scanText,setScanText]=useState("");
+  const scanSearchParams = useSearchParams();
+  const initialQueryCode = (scanSearchParams?.get("code") ?? scanSearchParams?.get("q") ?? "").trim();
+  const [scanText,setScanText]=useState(initialQueryCode);
   const [scanCarrier,setScanCarrier]=useState("");
   const [scanErr,setScanErr]=useState("");
   const [cameraNotice,setCameraNotice]=useState<string>();
@@ -3725,6 +3727,12 @@ export function WarehouseScan({actor}:{actor?:Row}={}) {
       setScanErr(e instanceof Error?e.message:copy("未找到匹配对象，请核对条码并确认类型或承运商。","No matching entity found. Verify the barcode and carrier."));
     }
   }
+  useEffect(() => {
+    if (!initialQueryCode) return;
+    setScanText(initialQueryCode);
+    void lookupScan(initialQueryCode);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialQueryCode]);
   return <>
     <div className="page-head row">
       <div><h1>{copy("扫码查询与对象工作台","Barcode Scan & Object Lookup")}</h1>

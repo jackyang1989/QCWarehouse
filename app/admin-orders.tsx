@@ -101,7 +101,7 @@ export function AdminOrdersWorkbench({
   const copy = (zh: string, en: string) => (isZh ? zh : en);
   const canIntakeRoute = Boolean(actor?.roles?.some((r: string) => ["receiver", "warehouse_admin", "super_admin"].includes(r)));
   const searchParams = useSearchParams();
-  const initQuery = (searchParams.get("query") ?? "").trim();
+  const initQuery = (searchParams.get("query") ?? searchParams.get("q") ?? "").trim();
   const initial = staffOrderQuery(searchParams);
   const initState = initial.get("state") ?? "";
   const initException = initial.get("exception") === "1";

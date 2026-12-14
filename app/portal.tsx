@@ -45,7 +45,7 @@ import { AdminMediaCenterDesk, AdminMediaDetailDesk } from "./admin-media";
 import { AdminOrderDetailWorkbench } from "./admin-orders";
 import { Tag, useLoad, WorkspaceTimeZone } from "./ui";
 import { StaffPassword } from "./staff-password";
-import { Brand, InternalWorkspaceFooter, PublicFooter, PublicHeader, QuickSwitch, SignOut, SiteFooter, switchDemoPortal, WorkspaceNavigation, workspacePosition } from "./chrome";
+import { Brand, InternalWorkspaceFooter, PublicFooter, PublicHeader, QuickSwitch, SignOut, SiteFooter, StaffGlobalOmnibox, switchDemoPortal, WorkspaceNavigation, workspacePosition } from "./chrome";
 import { useMobileNavigation } from "./mobile-navigation";
 import { FAQ } from "./faq";
 import { PublicContactWidget } from "./public-contact-widget";
@@ -322,6 +322,9 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
         <Brand locale={locale}/>
         <span className="workspace-context">{route.area==="admin"?t(locale,"workspace.adminTitle"):route.area==="warehouse"?t(locale,"workspace.warehouseTitle"):t(locale,"workspace.customerBadge")}</span>
       </div>
+      {isStaff && (route.area === "admin" || route.area === "warehouse") && (
+        <StaffGlobalOmnibox area={route.area} locale={locale} />
+      )}
       <div className="header-right">
         <WorkspaceNotificationBell area={route.area as "customer"|"warehouse"|"admin"} actor={a} locale={locale}/>
         <WorkspaceLanguageSwitcher locale={locale}/>
