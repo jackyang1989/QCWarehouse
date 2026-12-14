@@ -25,6 +25,9 @@
   --shadow: 0 5px 22px rgba(20, 43, 76, 0.048);
   --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
   --radius: 11px;
+  --control-h-sm: 34px;
+  --control-h-md: 40px;
+  --control-h-lg: 46px;
   --topbar-control-h: 36px;
 }
 
@@ -652,8 +655,8 @@ body:has(.marketing) { background: var(--white); }
   align-items: center;
   justify-content: center;
   gap: 8px;
-  min-height: 40px;
-  height: 40px;
+  min-height: var(--control-h-md);
+  height: var(--control-h-md);
   padding: 0 15px;
   border: 1px solid #cbd8e6;
   border-radius: 8px;
@@ -686,8 +689,8 @@ body:has(.marketing) { background: var(--white); }
   box-shadow: 0 7px 16px rgba(36, 93, 228, 0.22);
   transform: translateY(-1px);
 }
-.sm, .btn.sm, .button.sm { min-height: 33px; height: 33px; padding: 0 12px; font-size: 12px; }
-.lg, .btn.lg, .button.lg { min-height: 46px; height: 46px; padding: 0 19px; font-size: 13.5px; }
+.sm, .btn.sm, .button.sm { min-height: var(--control-h-sm); height: var(--control-h-sm); padding: 0 12px; font-size: 12px; }
+.lg, .btn.lg, .button.lg { min-height: var(--control-h-lg); height: var(--control-h-lg); padding: 0 19px; font-size: 13.5px; }
 .ghost, .btn.ghost, .button.ghost { border-color: transparent; background: #f1f5fb; }
 .danger, .btn.danger, .button.danger { background: #fff; border-color: #e6c7cb; color: var(--red); }
 .full, .btn.full, .button.full { width: 100%; }
@@ -698,6 +701,35 @@ button:disabled, .btn:disabled, .button:disabled { opacity: 0.52; cursor: not-al
 .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-block: 12px; }
 .actions > .form { margin: 0; }
 .actions:has(.inline-form) { align-items: flex-end; }
+.actions > .tag,
+.head-actions > .tag,
+.selectbar > .tag {
+  display: inline-flex;
+  align-items: center;
+  height: var(--control-h-sm);
+  min-height: var(--control-h-sm);
+  padding: 0 11px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1;
+  box-sizing: border-box;
+}
+.actions:has(> .button:not(.sm):not(.lg)):not(:has(> .sm)) > .tag,
+.head-actions:has(> .button:not(.sm):not(.lg)):not(:has(> .sm)) > .tag,
+.selectbar:not(:has(> .sm)) > .tag {
+  height: var(--control-h-md);
+  min-height: var(--control-h-md);
+}
+.actions:has(> .sm):not(:has(> .button:not(.sm):not(.lg))) > :is(input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]), select) {
+  height: var(--control-h-sm);
+  min-height: var(--control-h-sm);
+}
+.selectbar:not(:has(> .sm)) > :is(.button, .btn, input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]), select),
+.inline-form > :is(.button, .btn) {
+  height: var(--control-h-md);
+  min-height: var(--control-h-md);
+}
 
 .tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 20px; border-bottom: 1px solid var(--border); }
 .tabs a {
@@ -723,6 +755,11 @@ button:disabled, .btn:disabled, .button:disabled { opacity: 0.52; cursor: not-al
 .stack-xs { display: grid; gap: 6px; }
 .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
 .row.start { justify-content: flex-start; }
+.row:has(.qty-stepper) input:not(.qty-step-input):not([type="checkbox"]):not([type="radio"]):not([type="hidden"]),
+.row:has(.qty-stepper) select {
+  height: var(--control-h-sm);
+  min-height: var(--control-h-sm);
+}
 label.row {
   display: inline-flex;
   justify-content: flex-start;
@@ -883,6 +920,23 @@ details.card > :last-child,
   font-weight: 600;
   color: var(--ink);
   cursor: pointer;
+}
+.form label.row,
+.field label.row {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  justify-content: flex-start;
+  flex-wrap: nowrap;
+  gap: 8px;
+  font-weight: 500;
+  color: var(--ink);
+  cursor: pointer;
+}
+.form label.row > input:is([type="checkbox"], [type="radio"]),
+.field label.row > input:is([type="checkbox"], [type="radio"]) {
+  margin-top: 3px;
+  flex: none;
 }
 .form input, .form select, .form textarea, .panel > label > select, .input, .field input, .field select, .field textarea, input[type="search"],
 :where(.workspace-main, .public-shell, .marketing, .modal-drawer, .drawer-body, dialog) :where(input:not([type="hidden"], [type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="button"], [type="reset"], [type="submit"]), select:not(.locale-select select), textarea) {
@@ -3585,6 +3639,66 @@ button.admin-tab.active .admin-tab-count {
   color: #ffffff;
 }
 
+.cart-module-row {
+  padding: 8px 0;
+  border-bottom: 1px dashed #e2e8f0;
+}
+
+.cart-module-row:last-child {
+  border-bottom-color: transparent;
+}
+
+.cart-module-row.is-editing {
+  padding: 10px 12px;
+  background: #f4f8ff;
+  border-radius: 8px;
+  border-bottom-color: transparent;
+}
+
+.pom-point-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.pom-point-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.pom-point-card.is-included {
+  border-color: #9dc0fa;
+  background: #f5f9ff;
+}
+
+.pom-point-card.is-extra {
+  border-color: #f5c26b;
+  background: #fffbeb;
+}
+
+.pom-point-card.is-excluded {
+  opacity: 0.48;
+  background: #f8fafc;
+}
+
+.pom-point-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+@media (max-width: 640px) {
+  .pom-point-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 640px) {
   .checkout-stepper {
     grid-template-columns: 1fr;
@@ -3660,7 +3774,7 @@ button.admin-tab.active .admin-tab-count {
 .qty-stepper {
   display: inline-flex;
   align-items: center;
-  height: 34px;
+  height: var(--control-h-sm);
   border: 1px solid #cbd8e6;
   border-radius: 8px;
   background: var(--white);
@@ -3670,7 +3784,7 @@ button.admin-tab.active .admin-tab-count {
 }
 .qty-stepper button.qty-step-btn {
   width: 30px;
-  height: 32px;
+  height: calc(var(--control-h-sm) - 2px);
   min-height: 0;
   padding: 0;
   border: 0;
@@ -3694,7 +3808,7 @@ button.admin-tab.active .admin-tab-count {
 }
 .qty-stepper input.qty-step-input {
   width: 44px;
-  height: 32px;
+  height: calc(var(--control-h-sm) - 2px);
   min-height: 0;
   padding: 0 4px;
   border: 0;

@@ -55,22 +55,26 @@ export async function seedDemoCheckout() {
   await edit("/staff/admin/measurement-templates/seed-init", {});
   await edit("/staff/admin/pricing/seed-init", {});
 
-  const capability = await pool.query<{ id: string; approved_by: string | null }>(
-    "select id, approved_by from capabilities where code = 'measurement_tool' and revoked_at is null",
-  );
-  if (!capability.rows[0]?.approved_by) {
-    const row = capability.rows[0] ?? await edit("/staff/admin/capabilities", {
-      code: "measurement_tool",
-      method: "calibrated_tape_ruler",
-    });
-    await review(`/staff/admin/capabilities/${row.id}/approve`, {});
+  for (const [code, method] of [
+    ["measurement_tool", "calibrated_tape_ruler"],
+    ["calibrated_scale", "calibrated_digital_scale"],
+    ["fabric_gsm_cutter", "calibrated_gsm_cutter"],
+  ] as const) {
+    const capability = await pool.query<{ id: string; approved_by: string | null }>(
+      "select id, approved_by from capabilities where code = $1 and revoked_at is null",
+      [code],
+    );
+    if (!capability.rows[0]?.approved_by) {
+      const row = capability.rows[0] ?? await edit("/staff/admin/capabilities", { code, method });
+      await review(`/staff/admin/capabilities/${row.id}/approve`, {});
+    }
   }
 
   const note = "Local checkout fixture";
-  for (const kind of ["inspection_module", "product_type"]) {
+  for (const kind of ["inspection_module", "product_type", "check_item"]) {
     const { items } = await edit(`/staff/admin/knowledge/entities/${kind}`);
     const ids = items.filter((item: { status: string; category_slug: string }) =>
-      item.status === "draft" && (kind === "inspection_module" || item.category_slug === "apparel"))
+      item.status === "draft" && (kind !== "product_type" || item.category_slug === "apparel"))
       .map((item: { id: string }) => item.id);
     if (ids.length) await review(`/staff/admin/knowledge/entities/${kind}/batch-publish`, {
       ids, public_sellable: true, note,

@@ -2044,6 +2044,46 @@ export async function deleteCartServiceGroup(db: DB, actor: Actor, cartId: strin
   return loadOwnedCartBundle(db, orgId, cartId);
 }
 
+export async function abandonCustomerCommerceCart(db: DB, actor: Actor, cartId: string) {
+  const orgId = organization(actor);
+  await assertOrgCommerceActive(db, orgId);
+
+  const row = firstRow(
+    await db.query<{
+      id: string;
+      status: string;
+      source_manual_quote_id: string | null;
+      group_count: number;
+    }>(
+      `SELECT c.id,
+              c.status,
+              c.source_manual_quote_id,
+              (SELECT count(*)::int FROM commerce_service_groups g WHERE g.cart_id = c.id AND g.org_id = c.org_id) AS group_count
+       FROM commerce_carts c
+       WHERE c.id = $1 AND c.org_id = $2
+       FOR UPDATE`,
+      [cartId, orgId],
+    ),
+  );
+  guard(row, "CART_NOT_FOUND", "Commerce cart not found.", 404);
+  guard(row.source_manual_quote_id === null, "MANUAL_QUOTE_CART_PROTECTED", "Manual quote carts cannot be deleted.", 409);
+  guard(["draft", "quoted"].includes(row.status), "CART_NOT_DELETABLE", "Only draft carts can be deleted.", 409);
+  guard(Number(row.group_count) === 0, "CART_NOT_EMPTY", "Empty all items from this draft cart before deleting it.", 409);
+
+  await db.query(
+    `UPDATE commerce_carts
+     SET status = 'abandoned',
+         revision = revision + 1,
+         updated_at = now()
+     WHERE id = $1 AND org_id = $2`,
+    [cartId, orgId],
+  );
+  await audit(db, actor, "cart_abandon", "commerce_carts", cartId, {
+    previous_status: row.status,
+  });
+  return { deleted: true, cart_id: cartId };
+}
+
 export async function duplicateCartServiceGroup(db: DB, actor: Actor, cartId: string, groupId: string) {
   const orgId = organization(actor);
   await assertOrgCommerceActive(db, orgId);

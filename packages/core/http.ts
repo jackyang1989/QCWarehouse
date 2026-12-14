@@ -63,7 +63,7 @@ import { assessOrderInstruction, authorizeInstructionSchema, authorizeOrderInstr
 import { acknowledgeTaskInstruction, acknowledgeTaskInstructionSchema, applyInstructionSchema, applyOrderInstructionToTasks, previewInstructionApplication, proposeStaffInstructionSchema, proposeStaffOrderInstruction } from "./instruction-application";
 import { archiveTemplateVersion, bridgeAckSchema, cancelPrintJob, cloneLabelTemplate, createLabelTemplate, createPrintJob, createTemplateDraftVersion, getLabelTemplateDetail, getPrintJobDetail, jobReadbackSchema, listLabelTemplates, listPrinterDevices, listPrintJobs, pairPrinterBridge, publishTemplateVersion, recordBridgeAck, reprintJobSchema, reprintPrintJobItems, retryFailedPrintJobItems, testPrintLabelTemplate, updateTemplateDraftVersion, upsertPrinterDeviceConfig, verifyPrintJobReadback, voidPrintItemSchema, voidPrintJobItem } from "./label-templates";
 import { addCartServiceGroup, addCartServiceGroupSchema, b2bProfileUpdateSchema, createCommerceCart, createCommerceCartSchema, freezeCartQuoteReceivableLinkSchema, freezeCommerceQuoteReceivableLink, getAdminCustomerB2bProfile, getCommerceCart, getCustomerB2bProfile, listCustomerProductHistory, precipitateCustomerProductHistory, precipitateHistoryProductSchema, resolveReceivingCodeAttribution, rotateCustomerReceivingCode, rotateReceivingCodeSchema, splitCustomerProductHistory, splitHistoryProductSchema, staffCustomerRestrictionSchema, updateAdminCustomerRestriction, updateCustomerB2bProfile, updateCustomerProductHistory, updateHistoryProductSchema } from "./commerce-domain";
-import { addCartFromHistorySchema, addCartFromProductHistory, applyCartModulesBatch, applyModulesBatchSchema, cartCheckoutSchema, deleteCartServiceGroup, duplicateCartServiceGroup, getActiveCustomerCart, getCustomerCommerceCatalog, listCustomerCallableGoldenSamples, listCustomerCommerceCarts, prepareCartCheckout, repriceCartSchema, repriceCommerceCart, updateCartServiceGroup, updateCartServiceGroupSchema, updateCommerceCart, updateCommerceCartSchema } from "./commerce-cart";
+import { abandonCustomerCommerceCart, addCartFromHistorySchema, addCartFromProductHistory, applyCartModulesBatch, applyModulesBatchSchema, cartCheckoutSchema, deleteCartServiceGroup, duplicateCartServiceGroup, getActiveCustomerCart, getCustomerCommerceCatalog, listCustomerCallableGoldenSamples, listCustomerCommerceCarts, prepareCartCheckout, repriceCartSchema, repriceCommerceCart, updateCartServiceGroup, updateCartServiceGroupSchema, updateCommerceCart, updateCommerceCartSchema } from "./commerce-cart";
 import { cartPayInputSchema, executeCartPayment, executeRenewCartOrderQuote, getOrderPaymentContext, releaseExpiredCartCheckout, renewCartOrderQuoteSchema } from "./commerce-checkout";
 import { currentExitOperator, listExitReviews, withdrawExitRequest, withdrawExitSchema } from "./pre-report-exit";
 import { requireLiveStaffSession } from "./staff-session-read";
@@ -4710,6 +4710,9 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   if(method==="PATCH" && cartDetailMatch) {
     return extraWrite(req,path,actor,updateCommerceCartSchema,(db,a,b)=>updateCommerceCart(db,a,idSchema.parse(cartDetailMatch[1]),b));
+  }
+  if(method==="DELETE" && cartDetailMatch) {
+    return extraWrite(req,path,actor,z.object({}).strict(),(db,a)=>abandonCustomerCommerceCart(db,a,idSchema.parse(cartDetailMatch[1])));
   }
   const cartGroupMatch=path.match(/^\/me\/commerce\/carts\/([a-f0-9-]{36})\/service-groups$/i);
   if(method==="POST" && cartGroupMatch) {

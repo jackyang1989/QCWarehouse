@@ -252,6 +252,133 @@ function fmtUsd(
   return formatCurrencyFact(cents, "USD", locale);
 }
 
+const PREFERRED_MODULE_OPTION_ORDER: Record<string, readonly string[]> = {
+  M02: ["points_3", "points_5", "points_8", "extra_point"],
+  M05: ["garment_weight", "fabric_gsm_destructive"],
+  M06: ["trim_item", "standard"],
+  M07: ["label_verification", "print_embroidery"],
+  M08: ["piece_packaging", "outer_carton"],
+  M09: ["extra_5_photos", "detail_photo"],
+  M10: ["up_to_30s", "up_to_60s", "up_to_120s"],
+};
+
+function formatCompactRate(cents: number, currency: string, locale: EnabledLocale): string {
+  const code = (currency || "USD").toUpperCase();
+  const whole = cents % 100 === 0;
+  if (code === "USD") {
+    return whole ? `$${cents / 100}` : `$${(cents / 100).toFixed(2)}`;
+  }
+  return new Intl.NumberFormat(locale === "zh-CN" ? "zh-CN" : "en-US", {
+    style: "currency",
+    currency: code,
+    minimumFractionDigits: whole ? 0 : 2,
+    maximumFractionDigits: 2,
+  }).format(cents / 100);
+}
+
+function moduleBillingUnitSuffix(unit: string | undefined, zh: boolean): string {
+  switch (unit) {
+    case "per_piece":
+      return zh ? "/件" : "/pc";
+    case "per_set":
+      return zh ? "/套" : "/set";
+    case "per_carton":
+      return zh ? "/箱" : "/carton";
+    case "per_measurement_point":
+      return zh ? "/点" : "/pt";
+    case "per_test_group":
+      return zh ? "/组" : "/group";
+    case "per_photo":
+      return zh ? "/张" : "/photo";
+    case "per_order":
+      return zh ? "/单" : "/order";
+    case "per_item_batch":
+      return zh ? "/批" : "/batch";
+    case "per_photo_group":
+    case "per_video_duration_tier":
+    case "manual_quote":
+    case "included_in_base":
+      return "";
+    default:
+      return "";
+  }
+}
+
+function compactModuleOptionLabel(
+  moduleCode: string,
+  optKey: string,
+  opt: { label_zh: string; label_en: string },
+  zh: boolean,
+): string {
+  const exactMap: Record<string, [string, string]> = {
+    points_3: ["3点", "3-pt"],
+    points_5: ["5点", "5-pt"],
+    points_8: ["8点", "8-pt"],
+    extra_point: ["加测", "Extra"],
+    garment_weight: ["整衣称重", "Weight"],
+    fabric_gsm_destructive: ["破坏性GSM", "Destructive GSM"],
+    trim_item: ["辅料", "Trims"],
+    label_verification: ["标签", "Labels"],
+    print_embroidery: ["印花刺绣", "Print & Embroidery"],
+    piece_packaging: ["单件", "Unit"],
+    outer_carton: ["外箱", "Carton"],
+    extra_5_photos: ["5张", "5 photos"],
+    detail_photo: ["细节", "Detail"],
+    up_to_30s: ["30秒", "30s"],
+    up_to_60s: ["60秒", "60s"],
+    up_to_120s: ["120秒", "120s"],
+  };
+  if (moduleCode === "M06" && optKey === "standard") {
+    return zh ? "功能测试" : "Function";
+  }
+  const mapped = exactMap[optKey];
+  if (mapped) return mapped[zh ? 0 : 1];
+  return (zh ? opt.label_zh : opt.label_en) || opt.label_zh || opt.label_en;
+}
+
+function formatModuleLivePriceSummary(
+  mod: CatalogModule,
+  currency: string,
+  locale: EnabledLocale,
+): string {
+  const zh = locale === "zh-CN";
+  const entries = Object.entries(mod.options ?? {});
+  if (entries.length === 0) return "";
+  const preferredOrder = PREFERRED_MODULE_OPTION_ORDER[mod.code];
+  const sorted = [...entries].sort(([a], [b]) => {
+    if (!preferredOrder) return 0;
+    const ia = preferredOrder.indexOf(a);
+    const ib = preferredOrder.indexOf(b);
+    if (ia === -1 && ib === -1) return 0;
+    if (ia === -1) return 1;
+    if (ib === -1) return -1;
+    return ia - ib;
+  });
+
+  if (sorted.length === 1) {
+    const [, opt] = sorted[0];
+    if (opt.manual_quote || mod.module_tier === "manual_quote") {
+      return zh ? "人工报价" : "Manual quote";
+    }
+    if (mod.module_tier === "base_included" && opt.unit_cents === 0) {
+      return zh ? "含于基础价" : "Included in base";
+    }
+    const suffix = moduleBillingUnitSuffix(opt.billing_unit ?? mod.billing_unit, zh);
+    return `${formatCompactRate(opt.unit_cents, currency, locale)}${suffix}`;
+  }
+
+  return sorted
+    .map(([optKey, opt]) => {
+      const label = compactModuleOptionLabel(mod.code, optKey, opt, zh);
+      if (opt.manual_quote) {
+        return `${label} ${zh ? "人工报价" : "Manual quote"}`;
+      }
+      const suffix = moduleBillingUnitSuffix(opt.billing_unit ?? mod.billing_unit, zh);
+      return `${label} ${formatCompactRate(opt.unit_cents, currency, locale)}${suffix}`;
+    })
+    .join(" · ");
+}
+
 function defaultQtyForService(svc: "inspection" | "compare" | "reference_match"): number {
   return svc === "compare" ? 2 : 1;
 }
@@ -374,11 +501,16 @@ function ModuleCoverageForm({ module, product, coverage, maxPieces, variants, ca
     return selectedPoints.length >= size && !!rate && !rate.manual_quote && Number.isSafeInteger(rate.unit_cents);
   });
   const selectedTier = named && pack ? `points_${pack}` : optionCode;
-  const additionalPoints = named ? selectedPoints.length - (pack ?? 0) : Number(extraPoints);
+  const presetSize = Number(optionCode.replace("points_", ""));
+  const fixedMeasurement = measuring && !named && ["points_3", "points_5", "points_8"].includes(optionCode);
+  const maxExtraPoints = fixedMeasurement
+    ? Math.min(50, Math.max(0, availablePoints.length - presetSize))
+    : 0;
+  const clampedExtra = Math.min(maxExtraPoints, Math.max(0, Number.parseInt(extraPoints || "0", 10) || 0));
+  const additionalPoints = named ? selectedPoints.length - (pack ?? 0) : clampedExtra;
   const extraRate = module.options.extra_point;
   const extraPriceReady = !additionalPoints || (extraRate && !extraRate.manual_quote && Number.isSafeInteger(extraRate.unit_cents));
   const pricePerItem = (module.options[selectedTier]?.unit_cents ?? 0) + additionalPoints * (extraRate?.unit_cents ?? 0);
-  const presetSize = Number(optionCode.replace("points_", ""));
   const measurementReady = !measuring || Boolean(product?.measurement_template_version_id && extraPriceReady &&
     Number.isInteger(additionalPoints) && additionalPoints >= 0 && additionalPoints <= 50 &&
     (named ? pack : [3, 5, 8].includes(presetSize) && presetSize + additionalPoints <= availablePoints.length));
@@ -398,7 +530,6 @@ function ModuleCoverageForm({ module, product, coverage, maxPieces, variants, ca
   const photosReady = !isPhoto || (photoCount > 0 && Array.from({length:photoCount},(_,index) => photoRequests[index])
     .every(photo => photo?.subject && (photoPack || photo.detail?.trim())));
 
-  const fixedMeasurement = measuring && !named && ["points_3", "points_5", "points_8"].includes(optionCode);
   const option = module.options[selectedTier];
   const unit = option?.billing_unit ?? module.billing_unit;
   const perItem = unit === "per_piece" || unit === "per_set";
@@ -439,10 +570,17 @@ function ModuleCoverageForm({ module, product, coverage, maxPieces, variants, ca
   }}>
     <div className="fields">
       {measuring && <label>{zh ? "选择测量点位" : "Measurement scope"}
-        <select value={pointMode} disabled={busy} onChange={event => setPointMode(event.target.value as typeof pointMode)}>
-          <option value="preset">{zh ? "按标准组合" : "Standard package"}</option>
-          <option value="specified">{zh ? "自行指定点位" : "Choose specific points"}</option>
-          <option value="all">{zh ? `全部适用点位（${availablePoints.length} 点）` : `All applicable points (${availablePoints.length})`}</option>
+        <select value={pointMode} disabled={busy} onChange={event => {
+          const nextMode = event.target.value as typeof pointMode;
+          if (nextMode === "specified" && pointIds.length === 0) {
+            const initialCount = Math.min(availablePoints.length, [3, 5, 8].includes(presetSize) ? presetSize : 3);
+            setPointIds(availablePoints.slice(0, initialCount).map((p) => p.point_id));
+          }
+          setPointMode(nextMode);
+        }}>
+          <option value="preset">{zh ? "按标准组合（3 / 5 / 8 点套餐）" : "Standard package (3 / 5 / 8 pts)"}</option>
+          <option value="specified">{zh ? "自行指定点位（自由勾选 ≥3 点）" : "Choose specific points (≥3 pts)"}</option>
+          <option value="all">{zh ? `全部适用点位（共 ${availablePoints.length} 点）` : `All applicable points (${availablePoints.length})`}</option>
         </select>
       </label>}
       {!named && <label>{zh ? "检测选项" : "Inspection option"}
@@ -454,6 +592,7 @@ function ModuleCoverageForm({ module, product, coverage, maxPieces, variants, ca
             setMode("exact_count");
             setQuantity(String(nextUnit === "per_piece" || nextUnit === "per_set" ? maxPieces : 1));
           }
+          if (measuring) setExtraPoints("0");
           setOptionCode(code);
         }}>
           {Object.entries(module.options)
@@ -487,10 +626,44 @@ function ModuleCoverageForm({ module, product, coverage, maxPieces, variants, ca
           max={percentage ? 100 : perItem ? maxPieces : isVideo ? videoLimit : isPhoto ? maximumCommercialPhotos / (photoPack ? commercialPhotoPackSize : 1) : 10000}
           value={quantity} required disabled={busy} onChange={event => setQuantity(event.target.value)} />
       </label>}
-      {fixedMeasurement && <label>{zh ? "每件追加测量点数" : "Extra measurement points per item"}
-        <input type="number" min={0} max={Math.min(50, Math.max(0, availablePoints.length - presetSize))} step={1} required value={extraPoints} disabled={busy}
-          onChange={event => setExtraPoints(event.target.value)} />
-      </label>}
+      {fixedMeasurement && maxExtraPoints > 0 && (
+        maxExtraPoints <= 12 ? (
+          <label>
+            {zh ? `套餐外追加点位（最多 +${maxExtraPoints} 点）` : `Add extra points beyond package (max +${maxExtraPoints})`}
+            <select
+              value={String(clampedExtra)}
+              disabled={busy}
+              onChange={(event) => setExtraPoints(event.target.value)}
+            >
+              <option value="0">{zh ? `不追加（仅测本档 ${presetSize} 点）` : `None (${presetSize} pts only)`}</option>
+              {Array.from({ length: maxExtraPoints }, (_, i) => i + 1).map((n) => (
+                <option key={n} value={String(n)}>
+                  {zh
+                    ? `追加 +${n} 点（共 ${presetSize + n} 点 · +${fmtUsd(n * (extraRate?.unit_cents ?? 0), locale)}/件）`
+                    : `+${n} extra (${presetSize + n} pts · +${fmtUsd(n * (extraRate?.unit_cents ?? 0), locale)}/item)`}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : (
+          <label>
+            {zh ? `套餐外追加点位（最多 +${maxExtraPoints} 点）` : `Add extra points beyond package (max +${maxExtraPoints})`}
+            <input
+              type="number"
+              min={0}
+              max={maxExtraPoints}
+              step={1}
+              required
+              value={String(clampedExtra)}
+              disabled={busy}
+              onChange={(event) => {
+                const parsed = Number.parseInt(event.target.value || "0", 10);
+                setExtraPoints(String(Math.min(maxExtraPoints, Math.max(0, Number.isFinite(parsed) ? parsed : 0))));
+              }}
+            />
+          </label>
+        )
+      )}
       {perItem && <label>{zh ? "选样方式" : "Sampling method"}
         <select value={overlap} disabled={busy} onChange={event => setOverlap(event.target.value as ModuleCoverage["overlap_mode"])}>
           <option value="allow_overlap">{zh ? "允许与其他项目共用样品" : "Allow shared samples"}</option>
@@ -500,21 +673,50 @@ function ModuleCoverageForm({ module, product, coverage, maxPieces, variants, ca
     </div>
     {measuring && <fieldset className="field stack-xs">
       <legend>{zh ? "逐件测量范围" : "Measurements per item"}</legend>
-      {named && <div className="fields">
-        {availablePoints.map(point => <label key={point.point_id} className="row" style={{ alignItems: "flex-start" }}>
-          {pointMode === "specified" && <input type="checkbox" checked={pointIds.includes(point.point_id)} disabled={busy}
-            onChange={event => {
-              const checked = event.target.checked;
-              setPointIds(current => checked ? [...current, point.point_id] : current.filter(id => id !== point.point_id));
-            }} />}
-          <span className="stack-xs">
-            <strong>{point.marker_code} · {zh ? point.name_zh : point.name_en} ({point.unit})</strong>
-            <small className="muted">{zh ? point.method_zh : point.method_en}</small>
-          </span>
-        </label>)}
+      {named && <div className="pom-point-grid">
+        {availablePoints.map(point => {
+          const checked = pointMode === "all" || pointIds.includes(point.point_id);
+          return (
+            <div key={point.point_id} className={`pom-point-card ${checked ? "is-included" : "is-excluded"}`}>
+              <label className="row">
+                {pointMode === "specified" && <input type="checkbox" checked={pointIds.includes(point.point_id)} disabled={busy}
+                  onChange={event => {
+                    const nextChecked = event.target.checked;
+                    setPointIds(current => nextChecked ? [...current, point.point_id] : current.filter(id => id !== point.point_id));
+                  }} />}
+                <span className="stack-xs">
+                  <strong>{point.marker_code} · {zh ? point.name_zh : point.name_en} ({point.unit})</strong>
+                  <small className="muted">{zh ? point.method_zh : point.method_en}</small>
+                </span>
+              </label>
+            </div>
+          );
+        })}
       </div>}
-      {!named && <p>{availablePoints.slice(0, presetSize + additionalPoints).map(point =>
-        zh ? point.name_zh : point.name_en).join(zh ? "、" : ", ")}</p>}
+      {!named && <div className="pom-point-grid">
+        {availablePoints.map((point, idx) => {
+          const state = idx < presetSize
+            ? "included"
+            : idx < presetSize + additionalPoints
+              ? "extra"
+              : "excluded";
+          return (
+            <div key={point.point_id} className={`pom-point-card is-${state}`}>
+              <div className="pom-point-head">
+                <strong>{point.marker_code} · {zh ? point.name_zh : point.name_en} ({point.unit})</strong>
+                <Tag tone={state === "included" ? "blue" : state === "extra" ? "yellow" : "outline"}>
+                  {state === "included"
+                    ? (zh ? "✓ 套餐包含" : "Included")
+                    : state === "extra"
+                      ? (zh ? "+ 追加" : "Extra")
+                      : (zh ? "未含" : "Not included")}
+                </Tag>
+              </div>
+              <small className="muted">{zh ? point.method_zh : point.method_en}</small>
+            </div>
+          );
+        })}
+      </div>}
       <p role="status" className="small">
         {measurementReady ? <>
           <strong>{zh ? `每件 ${named ? selectedPoints.length : presetSize + additionalPoints} 点` :
@@ -526,7 +728,8 @@ function ModuleCoverageForm({ module, product, coverage, maxPieces, variants, ca
         </> : named && selectedPoints.length < 3
           ? (zh ? `已选 ${selectedPoints.length} 点。请选择至少 3 点，少于 3 点需人工核价。` :
             `${selectedPoints.length} selected. Select at least 3 points or request a manual quote for fewer.`)
-          : (zh ? "当前点位组合无适用线上报价，请更换组合或申请人工核价。" : "No online rate for this selection. Choose another package or request a manual quote.")}
+          : (zh ? `当前商品模板共 ${availablePoints.length} 个标准点位，${presetSize} 点组合最多可追加 ${maxExtraPoints} 点。` :
+            `This template has ${availablePoints.length} standard points; the ${presetSize}-point package supports up to ${maxExtraPoints} extra points.`)}
       </p>
     </fieldset>}
     {isVideo && <fieldset className="field stack-xs">
@@ -1081,6 +1284,33 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
       } else {
         setSummary(null);
       }
+      const cartsListRes = await request("/me/commerce/carts").catch(() => null);
+      if (Array.isArray(cartsListRes?.carts)) {
+        setActiveCarts(
+          cartsListRes.carts.filter((c: { status: string }) => c.status === "draft" || c.status === "quoted"),
+        );
+      }
+    } catch (e) {
+      setErr(
+        e instanceof RequestError
+          ? localizeErrorCode(e.code, locale, e.message)
+          : String(e),
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function deleteEmptyDraftCart(cartId: string) {
+    setBusy(true);
+    setErr("");
+    setNotice("");
+    try {
+      await request(`/me/commerce/carts/${cartId}`, "DELETE", {});
+      const remaining = activeCarts.filter((c) => c.id !== cartId);
+      const nextCartId = bundle.cart?.id === cartId ? remaining[0]?.id : bundle.cart?.id;
+      await refreshAll(true, nextCartId);
+      setNotice(zh ? "已删除空草稿。" : "Empty draft deleted.");
     } catch (e) {
       setErr(
         e instanceof RequestError
@@ -1447,12 +1677,14 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                   <div
                     key={li.code}
                     className="row small muted"
-                    style={{ justifyContent: "space-between", marginTop: 4 }}
+                    style={{ justifyContent: "space-between", alignItems: "baseline", gap: 8, flexWrap: "nowrap", marginTop: 4 }}
                   >
-                    <span>
+                    <span style={{ minWidth: 0 }}>
                       {zh ? li.label_zh : li.label_en} × {li.quantity}
                     </span>
-                    <span>{fmtUsd(li.amount_cents, locale)}</span>
+                    <span style={{ flexShrink: 0, whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }}>
+                      {fmtUsd(li.amount_cents, locale)}
+                    </span>
                   </div>
                 ))}
                 {step !== 2 && (
@@ -1677,15 +1909,27 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
           <span className="small muted">
             {zh ? `当前共有 ${activeCarts.length} 份独立活动购物车：` : `${activeCarts.length} active draft carts in workspace:`}
           </span>
-          <div className="row start" style={{ gap: 6 }}>
+          <div className="row start" style={{ gap: 8 }}>
             {activeCarts.map((c, idx) => (
-              <Link
-                key={c.id}
-                href={`/cart?cart_id=${encodeURIComponent(c.id)}`}
-                className={`button sm ${bundle.cart?.id === c.id ? "primary" : "ghost"}`}
-              >
-                {zh ? `草稿 #${idx + 1}（${c.group_count} 组）` : `Draft #${idx + 1} (${c.group_count} grp)`}
-              </Link>
+              <span key={c.id} className="action-wrap" style={{ gap: 4 }}>
+                <Link
+                  href={`/cart?cart_id=${encodeURIComponent(c.id)}`}
+                  className={`button sm ${bundle.cart?.id === c.id ? "primary" : "ghost"}`}
+                >
+                  {zh ? `草稿 #${idx + 1}（${c.group_count} 组）` : `Draft #${idx + 1} (${c.group_count} grp)`}
+                </Link>
+                {c.group_count === 0 && (
+                  <button
+                    type="button"
+                    className="button sm danger"
+                    disabled={busy}
+                    aria-label={zh ? `删除空草稿 #${idx + 1}` : `Delete empty draft #${idx + 1}`}
+                    onClick={() => void deleteEmptyDraftCart(c.id)}
+                  >
+                    {zh ? "删除" : "Delete"}
+                  </button>
+                )}
+              </span>
             ))}
           </div>
         </div>
@@ -2258,24 +2502,23 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                             }}
                           />
                         </div>
-                        <label className="stack-xs">
+                        <div className="stack-xs">
                           <span className="small muted">{zh ? "预计总到仓件数" : "Expected Inbound Qty"}</span>
-                          <input
-                            type="number"
-                            key={grp.expected_inbound_qty}
+                          <QtyStepper
+                            value={grp.expected_inbound_qty}
                             min={grp.purchased_base_inspection_qty}
-                            defaultValue={grp.expected_inbound_qty}
-                            onBlur={(e) => {
-                              const nextIn = Math.max(grp.purchased_base_inspection_qty, Number(e.target.value || grp.expected_inbound_qty));
-                              if (nextIn !== grp.expected_inbound_qty) {
-                                void patchGroup(grp.id, {
-                                  expected_inbound_qty: nextIn,
-                                  is_full_batch_inbound: nextIn > grp.purchased_base_inspection_qty,
-                                });
-                              }
+                            max={100000}
+                            disabled={busy}
+                            zh={zh}
+                            label={zh ? "预计总到仓件数" : "Expected Inbound Qty"}
+                            onChange={(nextIn) => {
+                              void patchGroup(grp.id, {
+                                expected_inbound_qty: nextIn,
+                                is_full_batch_inbound: nextIn > grp.purchased_base_inspection_qty,
+                              });
                             }}
                           />
-                        </label>
+                        </div>
                       </div>
                       {questions.length > 0 && <StructureQuestions questions={questions} answers={grp.structure_answers ?? {}}
                         disabled={busy} onChange={structure_answers => void patchGroup(grp.id, { structure_answers })} />}
@@ -2360,6 +2603,12 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                 </div>
               </div>
 
+              {err && (
+                <div className="notice error" role="alert">
+                  <strong>{zh ? "暂时无法更新质检配置：" : "Couldn’t update inspection module:"}</strong> {err}
+                </div>
+              )}
+
               {bundle.service_groups.map((grp) => {
                 const ptMeta = catalog?.product_types.find((p) => p.id === grp.catalog_product_type_id);
                 const applicableSet = new Set(ptMeta?.applicable_module_codes ?? []);
@@ -2400,7 +2649,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                             {pKey === "basic" ? (zh ? "基础" : "Basic") : zh ? "标准" : "Standard"}
                           </button>
                         ))}
-                        <Tag tone="outline">{grp.preset === "custom" ? (zh ? "自定义" : "Custom") : (grp.preset === "basic" ? (zh ? "基础" : "Basic") : (zh ? "标准" : "Standard"))}</Tag>
+                        {grp.preset === "custom" && <Tag tone="outline">{zh ? "自定义" : "Custom"}</Tag>}
                         {bundle.service_groups.length > 1 && (
                           <button
                             type="button"
@@ -2436,15 +2685,26 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                         const activeCov = grp.module_coverages.find((c) => c.module_code === mod.code);
                         const key = grp.id + ":" + mod.code;
                         const option = mod.options[String(activeCov?.pricing_snapshot?.option_code ?? mod.default_option)];
+                        const livePriceSummary = formatModuleLivePriceSummary(
+                          mod,
+                          catalog?.pricing_book?.currency ?? "USD",
+                          locale,
+                        );
                         return (
-                          <div key={mod.code} className="stack-xs" style={{ padding: "6px 0", borderBottom: "1px dashed #e2e8f0" }}>
+                          <div
+                            key={mod.code}
+                            className={`stack-xs cart-module-row${editingModule === key ? " is-editing" : ""}`}
+                          >
                             <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                               <label className="row" style={{ gap: 8, alignItems: "flex-start", flex: "1 1 280px" }}>
                                 <input type="checkbox" checked={Boolean(activeCov)}
                                   disabled={busy || editingModule !== null}
                                   onChange={() => void toggleGroupModule(grp, mod)} />
                                 <span>
-                                  <strong>{zh ? mod.name_zh : mod.name_en}</strong>
+                                  <strong>
+                                    {zh ? mod.name_zh : mod.name_en}
+                                    {livePriceSummary ? (zh ? `（${livePriceSummary}）` : ` (${livePriceSummary})`) : ""}
+                                  </strong>
                                   {mod.description_zh && <span className="muted small"> · {zh ? mod.description_zh : mod.description_en}</span>}
                                 </span>
                               </label>
@@ -2453,7 +2713,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                                 {mod.code === "M02" && Number(activeCov.pricing_snapshot?.extra_points) > 0 &&
                                   <span>{zh ? `每件加测 ${activeCov.pricing_snapshot?.extra_points} 点` :
                                     `${activeCov.pricing_snapshot?.extra_points} extra points per item`}</span>}
-                                {(covVisible || ["M02","M09","M10"].includes(mod.code)) && editingModule !== key && <button type="button" className="button sm"
+                                {(covVisible || Object.keys(mod.options ?? {}).length > 1 || ["M02", "M09", "M10"].includes(mod.code)) && editingModule !== key && <button type="button" className="button sm"
                                   disabled={busy || editingModule !== null} onClick={() => setEditingModule(key)}>
                                   {zh ? "调整检测设置" : "Edit inspection settings"}
                                 </button>}
