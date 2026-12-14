@@ -729,99 +729,97 @@ export function catalogDeliveryFields(status: string | null) {
 
 export async function getWorkerOperationsOverview(db: DB, actor: Actor) {
   role(actor, "super_admin");
-  const poolStats = await Promise.all(
-    POOL_PRIORITY_ORDER.map(async (poolName) => {
-      const cfg = QUEUE_EXECUTION_POOLS[poolName];
-      const eventTypes = POOL_EVENT_TYPES[poolName];
-      const row = (
-        await db.query<{
-          pending_count: number;
-          leased_active_count: number;
-          retry_wait_count: number;
-          exhausted_count: number;
-          unknown_outcome_count: number;
-          cancelled_count: number;
-          completed_last_24h: number;
-          oldest_pending_age_seconds: number | null;
-          avg_duration_ms: number | null;
-        }>(
-          `SELECT
-             COUNT(*) FILTER (WHERE processed_at IS NULL AND cancelled_at IS NULL AND outcome_state <> 'unknown_outcome' AND attempts = 0)::int AS pending_count,
-             COUNT(*) FILTER (WHERE processed_at IS NULL AND cancelled_at IS NULL AND outcome_state <> 'unknown_outcome' AND lease_token IS NOT NULL AND lease_expires_at > now())::int AS leased_active_count,
-             COUNT(*) FILTER (WHERE processed_at IS NULL AND cancelled_at IS NULL AND outcome_state <> 'unknown_outcome' AND attempts > 0 AND attempts < $2)::int AS retry_wait_count,
-             COUNT(*) FILTER (WHERE processed_at IS NULL AND cancelled_at IS NULL AND outcome_state <> 'unknown_outcome' AND attempts >= $2)::int AS exhausted_count,
-             COUNT(*) FILTER (WHERE processed_at IS NULL AND cancelled_at IS NULL AND outcome_state = 'unknown_outcome')::int AS unknown_outcome_count,
-             COUNT(*) FILTER (WHERE cancelled_at IS NOT NULL)::int AS cancelled_count,
-             COUNT(*) FILTER (WHERE processed_at >= now() - interval '24 hours')::int AS completed_last_24h,
-             ROUND(EXTRACT(EPOCH FROM (now() - MIN(created_at) FILTER (WHERE processed_at IS NULL AND cancelled_at IS NULL AND attempts < $2 AND outcome_state <> 'unknown_outcome'))))::int AS oldest_pending_age_seconds,
-             ROUND(AVG(duration_ms) FILTER (WHERE processed_at IS NOT NULL AND duration_ms IS NOT NULL))::int AS avg_duration_ms
-           FROM outbox_events
-           WHERE type = ANY($1::text[]) OR pool = $3`,
-          [eventTypes, cfg.maxAttempts, poolName],
-        )
-      ).rows[0];
-      return {
-        pool: poolName,
-        priority: cfg.priority,
-        max_concurrency: cfg.maxConcurrency,
-        default_lease_seconds: cfg.defaultLeaseSeconds,
-        max_attempts: cfg.maxAttempts,
-        ...row,
-      };
-    }),
-  );
+  const poolStats = [];
+  for (const poolName of POOL_PRIORITY_ORDER) {
+    const cfg = QUEUE_EXECUTION_POOLS[poolName];
+    const eventTypes = POOL_EVENT_TYPES[poolName];
+    const row = (
+      await db.query<{
+        pending_count: number;
+        leased_active_count: number;
+        retry_wait_count: number;
+        exhausted_count: number;
+        unknown_outcome_count: number;
+        cancelled_count: number;
+        completed_last_24h: number;
+        oldest_pending_age_seconds: number | null;
+        avg_duration_ms: number | null;
+      }>(
+        `SELECT
+           COUNT(*) FILTER (WHERE processed_at IS NULL AND cancelled_at IS NULL AND outcome_state <> 'unknown_outcome' AND attempts = 0)::int AS pending_count,
+           COUNT(*) FILTER (WHERE processed_at IS NULL AND cancelled_at IS NULL AND outcome_state <> 'unknown_outcome' AND lease_token IS NOT NULL AND lease_expires_at > now())::int AS leased_active_count,
+           COUNT(*) FILTER (WHERE processed_at IS NULL AND cancelled_at IS NULL AND outcome_state <> 'unknown_outcome' AND attempts > 0 AND attempts < $2)::int AS retry_wait_count,
+           COUNT(*) FILTER (WHERE processed_at IS NULL AND cancelled_at IS NULL AND outcome_state <> 'unknown_outcome' AND attempts >= $2)::int AS exhausted_count,
+           COUNT(*) FILTER (WHERE processed_at IS NULL AND cancelled_at IS NULL AND outcome_state = 'unknown_outcome')::int AS unknown_outcome_count,
+           COUNT(*) FILTER (WHERE cancelled_at IS NOT NULL)::int AS cancelled_count,
+           COUNT(*) FILTER (WHERE processed_at >= now() - interval '24 hours')::int AS completed_last_24h,
+           ROUND(EXTRACT(EPOCH FROM (now() - MIN(created_at) FILTER (WHERE processed_at IS NULL AND cancelled_at IS NULL AND attempts < $2 AND outcome_state <> 'unknown_outcome'))))::int AS oldest_pending_age_seconds,
+           ROUND(AVG(duration_ms) FILTER (WHERE processed_at IS NOT NULL AND duration_ms IS NOT NULL))::int AS avg_duration_ms
+         FROM outbox_events
+         WHERE type = ANY($1::text[]) OR pool = $3`,
+        [eventTypes, cfg.maxAttempts, poolName],
+      )
+    ).rows[0];
+    poolStats.push({
+      pool: poolName,
+      priority: cfg.priority,
+      max_concurrency: cfg.maxConcurrency,
+      default_lease_seconds: cfg.defaultLeaseSeconds,
+      max_attempts: cfg.maxAttempts,
+      ...row,
+    });
+  }
 
-  const [heartbeatsRes, schedulesRes, recentOutboxRes, auditRes, secondaryRes] = await Promise.all([
-    db.query(`SELECT * FROM worker_heartbeats ORDER BY last_heartbeat_at DESC, worker_id ASC LIMIT 50`),
-    db.query(
-      `SELECT job_key, pool, description, interval_seconds, timezone, paused, pause_reason, paused_by, paused_at,
-              lease_owner, lease_expires_at, last_run_started_at, last_run_finished_at, last_status, last_error,
-              last_duration_ms, last_affected_count, missed_runs_detected, consecutive_failures, next_due_at, updated_at
-       FROM scheduled_job_checkpoints ORDER BY pool ASC, job_key ASC`,
-    ),
-    db.query<{
-      id: string;
-      type: string;
-      pool: string;
-      attempts: number;
-      outcome_state: string;
-      last_error: string | null;
-      lease_owner: string | null;
-      lease_expires_at: Date | null;
-      next_attempt_at: Date;
-      created_at: Date;
-      payload: Record<string, unknown>;
-      catalog_status: string | null;
-    }>(
-      `SELECT id, type, pool, attempts, outcome_state, last_error, lease_owner, lease_expires_at, next_attempt_at, created_at, payload,
-              ${catalogDeliveryStatusSql} AS catalog_status
-       FROM outbox_events e
-       WHERE processed_at IS NULL AND cancelled_at IS NULL
-         AND (attempts > 0 OR outcome_state = 'unknown_outcome' OR lease_token IS NOT NULL)
-       ORDER BY (outcome_state = 'unknown_outcome') DESC, attempts DESC, next_attempt_at ASC, id ASC
-       LIMIT 60`, [categoryLabelEntity],
-    ),
-    db.query(
-      `SELECT l.id, l.outbox_event_id, l.scheduled_job_key, l.pool, l.event_type, l.worker_id, l.error_code, l.duration_ms, l.details, l.created_at
-       FROM worker_execution_audit_logs l
-       ORDER BY l.created_at DESC, l.id DESC
-       LIMIT 50`,
-    ),
-    db.query<{
-      render_pending: number;
-      ocr_pending: number;
-      ai_pending: number;
-      privacy_pending: number;
-      wa_queued: number;
-    }>(
-      `SELECT
-         (SELECT COUNT(*)::int FROM report_render_jobs WHERE status IN ('queued', 'claimed')) AS render_pending,
-         (SELECT COUNT(*)::int FROM ocr_jobs WHERE state IN ('queued', 'processing')) AS ocr_pending,
-         (SELECT COUNT(*)::int FROM outbox_events WHERE type = 'ai.translate' AND processed_at IS NULL AND cancelled_at IS NULL) AS ai_pending,
-         (SELECT COUNT(*)::int FROM privacy_export_bundles WHERE status IN ('queued', 'generating')) AS privacy_pending,
-         (SELECT COUNT(*)::int FROM notification_channel_deliveries WHERE channel = 'whatsapp' AND state IN ('queued', 'deferred')) AS wa_queued`,
-    ),
-  ]);
+  const heartbeatsRes = await db.query(`SELECT * FROM worker_heartbeats ORDER BY last_heartbeat_at DESC, worker_id ASC LIMIT 50`);
+  const schedulesRes = await db.query(
+    `SELECT job_key, pool, description, interval_seconds, timezone, paused, pause_reason, paused_by, paused_at,
+            lease_owner, lease_expires_at, last_run_started_at, last_run_finished_at, last_status, last_error,
+            last_duration_ms, last_affected_count, missed_runs_detected, consecutive_failures, next_due_at, updated_at
+     FROM scheduled_job_checkpoints ORDER BY pool ASC, job_key ASC`,
+  );
+  const recentOutboxRes = await db.query<{
+    id: string;
+    type: string;
+    pool: string;
+    attempts: number;
+    outcome_state: string;
+    last_error: string | null;
+    lease_owner: string | null;
+    lease_expires_at: Date | null;
+    next_attempt_at: Date;
+    created_at: Date;
+    payload: Record<string, unknown>;
+    catalog_status: string | null;
+  }>(
+    `SELECT id, type, pool, attempts, outcome_state, last_error, lease_owner, lease_expires_at, next_attempt_at, created_at, payload,
+            ${catalogDeliveryStatusSql} AS catalog_status
+     FROM outbox_events e
+     WHERE processed_at IS NULL AND cancelled_at IS NULL
+       AND (attempts > 0 OR outcome_state = 'unknown_outcome' OR lease_token IS NOT NULL)
+     ORDER BY (outcome_state = 'unknown_outcome') DESC, attempts DESC, next_attempt_at ASC, id ASC
+     LIMIT 60`,
+    [categoryLabelEntity],
+  );
+  const auditRes = await db.query(
+    `SELECT l.id, l.outbox_event_id, l.scheduled_job_key, l.pool, l.event_type, l.worker_id, l.error_code, l.duration_ms, l.details, l.created_at
+     FROM worker_execution_audit_logs l
+     ORDER BY l.created_at DESC, l.id DESC
+     LIMIT 50`,
+  );
+  const secondaryRes = await db.query<{
+    render_pending: number;
+    ocr_pending: number;
+    ai_pending: number;
+    privacy_pending: number;
+    wa_queued: number;
+  }>(
+    `SELECT
+       (SELECT COUNT(*)::int FROM report_render_jobs WHERE status IN ('queued', 'claimed')) AS render_pending,
+       (SELECT COUNT(*)::int FROM ocr_jobs WHERE state IN ('queued', 'processing')) AS ocr_pending,
+       (SELECT COUNT(*)::int FROM outbox_events WHERE type = 'ai.translate' AND processed_at IS NULL AND cancelled_at IS NULL) AS ai_pending,
+       (SELECT COUNT(*)::int FROM privacy_export_bundles WHERE status IN ('queued', 'generating')) AS privacy_pending,
+       (SELECT COUNT(*)::int FROM notification_channel_deliveries WHERE channel = 'whatsapp' AND state IN ('queued', 'deferred')) AS wa_queued`,
+  );
 
   const maintenanceRow = (await db.query<{ value: unknown }>(`SELECT value FROM app_config WHERE key = 'site.maintenance_mode'`)).rows[0];
 

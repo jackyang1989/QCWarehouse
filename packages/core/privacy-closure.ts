@@ -106,224 +106,189 @@ export async function evaluateCustomerClosureObligations(
   userId: string,
   orgId: string,
 ): Promise<CustomerClosureObligationsReport> {
-  const [
-    b2bRestrictionRow,
-    activeOrders,
-    storedItems,
-    openPkgClaims,
-    openRecExceptions,
-    activeGoldenBenchmarks,
-    activeGoldenContracts,
-    openBatches,
-    openPackJobs,
-    openCartonDispatches,
-    inTransitShipments,
-    unpaidLegacyCharges,
-    unpaidReceivables,
-    openStatements,
-    processingIntents,
-    storageLedgers,
-    zeroFeeLegacy,
-    zeroFeeReceivables,
-    pendingBillingRefunds,
-    pendingLegacyRefunds,
-    unallocatedReceipts,
-    openBillingDisputes,
-    openLegacyDisputes,
-    openCorrections,
-    openPostClosure,
-    openOrderBlocks,
-    openDisposals,
-    openIncidents,
-    openTickets,
-    legalHoldObjects,
-    legalHoldEvidence,
-    policies,
-  ] = await Promise.all([
-    db.query<{ service_restriction_status: string }>(
-      `SELECT service_restriction_status FROM customer_b2b_profiles WHERE org_id = $1 LIMIT 1`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT id FROM orders WHERE org_id = $1 AND state NOT IN ('closed', 'cancelled')`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT id FROM warehouse_items WHERE org_id = $1 AND custody_state IN ('received', 'stored')`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT pc.id FROM package_claims pc
-       JOIN packages p ON p.id = pc.package_id
-       WHERE (pc.applicant_id = $1 OR p.org_id = $2) AND pc.state = 'pending'`,
-      [userId, orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT id FROM receiving_exceptions WHERE org_id = $1 AND status IN ('open', 'waiting_customer', 'quarantined')`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT id FROM golden_sample_benchmarks
-       WHERE org_id = $1 AND state IN ('candidate', 'qa_approved', 'sealed', 'contract_pending_payment', 'active', 'frozen', 'expired')`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT id FROM golden_sample_custody_contracts
-       WHERE org_id = $1 AND state IN ('pending_payment', 'active', 'expired')`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT id FROM dispatch_batches WHERE org_id = $1 AND state NOT IN ('cancelled', 'superseded', 'completed')`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT j.id FROM outbound_pick_pack_jobs j
-       JOIN dispatch_batches db ON db.id = j.dispatch_batch_id
-       WHERE j.org_id = $1
-         AND j.status NOT IN ('cancelled', 'superseded')
-         AND db.state NOT IN ('cancelled', 'superseded', 'completed')
-         AND (
-           NOT EXISTS (SELECT 1 FROM outbound_carton_dispatches ocd WHERE ocd.job_id = j.id)
-           OR EXISTS (
-             SELECT 1 FROM outbound_carton_dispatches ocd
-             WHERE ocd.job_id = j.id
-               AND ocd.dispatch_state NOT IN ('handed_over', 'return_received', 'booking_cancelled')
-           )
-         )`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT id FROM outbound_carton_dispatches
-       WHERE org_id = $1 AND dispatch_state NOT IN ('handed_over', 'return_received', 'booking_cancelled')`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT s.id FROM shipments s
-       JOIN dispatch_batches db ON db.id = s.batch_id
-       WHERE db.org_id = $1 AND s.state = 'shipped'
-         AND NOT ${verifiedOnSiteSql("s", "db.org_id")}`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT id FROM charge_items
-       WHERE org_id = $1 AND voided_at IS NULL AND applied_payment_id IS NULL AND free_authorization IS NULL`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT id FROM receivable_obligations
-       WHERE org_id = $1 AND voided_at IS NULL
-         AND rework_zero_fee = false AND free_authorization IS NULL
-         AND state NOT IN ('paid', 'cancelled', 'superseded', 'refunded', 'partially_refunded')
-         AND GREATEST(0, amount_cents - paid_cents - waived_cents) > 0`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT id FROM billing_statements WHERE org_id = $1 AND state IN ('open', 'processing', 'disputed')`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT id FROM billing_payment_intents WHERE org_id = $1 AND state IN ('requires_payment', 'processing')`,
-      [orgId],
-    ),
-    openStorageLedgers(db, { orgId, allItems: true }),
-    db.query<{ id: string }>(
-      `SELECT id FROM charge_items WHERE org_id = $1 AND voided_at IS NULL AND free_authorization IS NOT NULL`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT id FROM receivable_obligations
-       WHERE org_id = $1 AND voided_at IS NULL AND (rework_zero_fee = true OR free_authorization IS NOT NULL)`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT id FROM billing_refunds WHERE org_id = $1 AND state IN ('requested', 'approved')`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT r.id FROM refunds r
-       JOIN payments p ON p.id = r.payment_id
-       JOIN charge_items c ON c.id = p.charge_item_id
-       WHERE c.org_id = $1 AND r.state IN ('requested', 'approved')`,
-      [orgId],
-    ),
-    // A ticket can be resolved independently of the money. Never treat it as
-    // proof that a late or competing receipt was allocated or fully refunded.
-    db.query<{ id: string }>(
-      `SELECT p.id FROM billing_payment_intents p JOIN billing_statements s ON s.id=p.statement_id
-       WHERE p.org_id=$1 AND p.confirmed_by_server AND p.state IN ('succeeded','partially_refunded')
-         AND s.applied_payment_intent_id IS DISTINCT FROM p.id
-       UNION ALL
-       SELECT p.id FROM payments p JOIN charge_items c ON c.id=p.charge_item_id
-       WHERE c.org_id=$1 AND p.state IN ('succeeded','partially_refunded')
-         AND c.applied_payment_id IS DISTINCT FROM p.id`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT id FROM billing_disputes WHERE org_id = $1 AND state NOT IN ('won', 'warning_closed', 'resolved_by_staff')`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT pd.provider_id AS id FROM payment_disputes pd
-       JOIN payments p ON p.id = pd.payment_id
-       JOIN charge_items c ON c.id = p.charge_item_id
-       WHERE c.org_id = $1 AND pd.state <> 'resolved_by_staff'`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT id FROM report_correction_cases
-       WHERE org_id = $1 AND status NOT IN ('superseded', 'closed_with_limitations')`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT id FROM order_post_closure_events WHERE org_id = $1 AND status <> 'resolved'`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT ob.id FROM order_blocks ob JOIN orders o ON o.id = ob.order_id WHERE o.org_id = $1 AND ob.resolved_at IS NULL`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT id FROM disposal_cases WHERE org_id = $1 AND state NOT IN ('executed', 'rejected', 'cancelled')`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT DISTINCT ic.id FROM incident_cases ic
-       LEFT JOIN warehouse_items wi ON wi.id = ic.item_id
-       LEFT JOIN tickets tk ON tk.id = ic.ticket_id
-       WHERE (wi.org_id = $1 OR tk.org_id = $1) AND ic.state NOT IN ('resolved', 'closed', 'rejected')`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT id FROM tickets
-       WHERE org_id = $1 AND category <> 'privacy_share' AND merged_into_ticket_id IS NULL
-         AND state NOT IN ('resolved', 'closed')`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT id FROM storage_objects WHERE org_id = $1 AND legal_hold = true`,
-      [orgId],
-    ),
-    db.query<{ id: string }>(
-      `SELECT DISTINCT m.id FROM media_evidence_records m
-       JOIN media_evidence_links l ON l.evidence_id = m.id AND l.status = 'active'
-       WHERE l.org_id = $1 AND m.legal_hold = true`,
-      [orgId],
-    ),
-    db.query<{
-      category_code: string;
-      title_en: string;
-      title_zh: string;
-      erasable_mode: string;
-      default_retention_days: number | null;
-      policy_basis_note: string;
-      requires_legal_approval: boolean;
-    }>(
-      `SELECT category_code, title_en, title_zh, erasable_mode, default_retention_days, policy_basis_note, requires_legal_approval
-       FROM privacy_retention_policies
-       WHERE status = 'active'
-       ORDER BY category_code`,
-    ),
-  ]);
+  const b2bRestrictionRow = await db.query<{ service_restriction_status: string }>(
+    `SELECT service_restriction_status FROM customer_b2b_profiles WHERE org_id = $1 LIMIT 1`,
+    [orgId],
+  );
+  const activeOrders = await db.query<{ id: string }>(
+    `SELECT id FROM orders WHERE org_id = $1 AND state NOT IN ('closed', 'cancelled')`,
+    [orgId],
+  );
+  const storedItems = await db.query<{ id: string }>(
+    `SELECT id FROM warehouse_items WHERE org_id = $1 AND custody_state IN ('received', 'stored')`,
+    [orgId],
+  );
+  const openPkgClaims = await db.query<{ id: string }>(
+    `SELECT pc.id FROM package_claims pc
+     JOIN packages p ON p.id = pc.package_id
+     WHERE (pc.applicant_id = $1 OR p.org_id = $2) AND pc.state = 'pending'`,
+    [userId, orgId],
+  );
+  const openRecExceptions = await db.query<{ id: string }>(
+    `SELECT id FROM receiving_exceptions WHERE org_id = $1 AND status IN ('open', 'waiting_customer', 'quarantined')`,
+    [orgId],
+  );
+  const activeGoldenBenchmarks = await db.query<{ id: string }>(
+    `SELECT id FROM golden_sample_benchmarks
+     WHERE org_id = $1 AND state IN ('candidate', 'qa_approved', 'sealed', 'contract_pending_payment', 'active', 'frozen', 'expired')`,
+    [orgId],
+  );
+  const activeGoldenContracts = await db.query<{ id: string }>(
+    `SELECT id FROM golden_sample_custody_contracts
+     WHERE org_id = $1 AND state IN ('pending_payment', 'active', 'expired')`,
+    [orgId],
+  );
+  const openBatches = await db.query<{ id: string }>(
+    `SELECT id FROM dispatch_batches WHERE org_id = $1 AND state NOT IN ('cancelled', 'superseded', 'completed')`,
+    [orgId],
+  );
+  const openPackJobs = await db.query<{ id: string }>(
+    `SELECT j.id FROM outbound_pick_pack_jobs j
+     JOIN dispatch_batches db ON db.id = j.dispatch_batch_id
+     WHERE j.org_id = $1
+       AND j.status NOT IN ('cancelled', 'superseded')
+       AND db.state NOT IN ('cancelled', 'superseded', 'completed')
+       AND (
+         NOT EXISTS (SELECT 1 FROM outbound_carton_dispatches ocd WHERE ocd.job_id = j.id)
+         OR EXISTS (
+           SELECT 1 FROM outbound_carton_dispatches ocd
+           WHERE ocd.job_id = j.id
+             AND ocd.dispatch_state NOT IN ('handed_over', 'return_received', 'booking_cancelled')
+         )
+       )`,
+    [orgId],
+  );
+  const openCartonDispatches = await db.query<{ id: string }>(
+    `SELECT id FROM outbound_carton_dispatches
+     WHERE org_id = $1 AND dispatch_state NOT IN ('handed_over', 'return_received', 'booking_cancelled')`,
+    [orgId],
+  );
+  const inTransitShipments = await db.query<{ id: string }>(
+    `SELECT s.id FROM shipments s
+     JOIN dispatch_batches db ON db.id = s.batch_id
+     WHERE db.org_id = $1 AND s.state = 'shipped'
+       AND NOT ${verifiedOnSiteSql("s", "db.org_id")}`,
+    [orgId],
+  );
+  const unpaidLegacyCharges = await db.query<{ id: string }>(
+    `SELECT id FROM charge_items
+     WHERE org_id = $1 AND voided_at IS NULL AND applied_payment_id IS NULL AND free_authorization IS NULL`,
+    [orgId],
+  );
+  const unpaidReceivables = await db.query<{ id: string }>(
+    `SELECT id FROM receivable_obligations
+     WHERE org_id = $1 AND voided_at IS NULL
+       AND rework_zero_fee = false AND free_authorization IS NULL
+       AND state NOT IN ('paid', 'cancelled', 'superseded', 'refunded', 'partially_refunded')
+       AND GREATEST(0, amount_cents - paid_cents - waived_cents) > 0`,
+    [orgId],
+  );
+  const openStatements = await db.query<{ id: string }>(
+    `SELECT id FROM billing_statements WHERE org_id = $1 AND state IN ('open', 'processing', 'disputed')`,
+    [orgId],
+  );
+  const processingIntents = await db.query<{ id: string }>(
+    `SELECT id FROM billing_payment_intents WHERE org_id = $1 AND state IN ('requires_payment', 'processing')`,
+    [orgId],
+  );
+  const storageLedgers = await openStorageLedgers(db, { orgId, allItems: true });
+  const zeroFeeLegacy = await db.query<{ id: string }>(
+    `SELECT id FROM charge_items WHERE org_id = $1 AND voided_at IS NULL AND free_authorization IS NOT NULL`,
+    [orgId],
+  );
+  const zeroFeeReceivables = await db.query<{ id: string }>(
+    `SELECT id FROM receivable_obligations
+     WHERE org_id = $1 AND voided_at IS NULL AND (rework_zero_fee = true OR free_authorization IS NOT NULL)`,
+    [orgId],
+  );
+  const pendingBillingRefunds = await db.query<{ id: string }>(
+    `SELECT id FROM billing_refunds WHERE org_id = $1 AND state IN ('requested', 'approved')`,
+    [orgId],
+  );
+  const pendingLegacyRefunds = await db.query<{ id: string }>(
+    `SELECT r.id FROM refunds r
+     JOIN payments p ON p.id = r.payment_id
+     JOIN charge_items c ON c.id = p.charge_item_id
+     WHERE c.org_id = $1 AND r.state IN ('requested', 'approved')`,
+    [orgId],
+  );
+  // A ticket can be resolved independently of the money. Never treat it as
+  // proof that a late or competing receipt was allocated or fully refunded.
+  const unallocatedReceipts = await db.query<{ id: string }>(
+    `SELECT p.id FROM billing_payment_intents p JOIN billing_statements s ON s.id=p.statement_id
+     WHERE p.org_id=$1 AND p.confirmed_by_server AND p.state IN ('succeeded','partially_refunded')
+       AND s.applied_payment_intent_id IS DISTINCT FROM p.id
+     UNION ALL
+     SELECT p.id FROM payments p JOIN charge_items c ON c.id=p.charge_item_id
+     WHERE c.org_id=$1 AND p.state IN ('succeeded','partially_refunded')
+       AND c.applied_payment_id IS DISTINCT FROM p.id`,
+    [orgId],
+  );
+  const openBillingDisputes = await db.query<{ id: string }>(
+    `SELECT id FROM billing_disputes WHERE org_id = $1 AND state NOT IN ('won', 'warning_closed', 'resolved_by_staff')`,
+    [orgId],
+  );
+  const openLegacyDisputes = await db.query<{ id: string }>(
+    `SELECT pd.provider_id AS id FROM payment_disputes pd
+     JOIN payments p ON p.id = pd.payment_id
+     JOIN charge_items c ON c.id = p.charge_item_id
+     WHERE c.org_id = $1 AND pd.state <> 'resolved_by_staff'`,
+    [orgId],
+  );
+  const openCorrections = await db.query<{ id: string }>(
+    `SELECT id FROM report_correction_cases
+     WHERE org_id = $1 AND status NOT IN ('superseded', 'closed_with_limitations')`,
+    [orgId],
+  );
+  const openPostClosure = await db.query<{ id: string }>(
+    `SELECT id FROM order_post_closure_events WHERE org_id = $1 AND status <> 'resolved'`,
+    [orgId],
+  );
+  const openOrderBlocks = await db.query<{ id: string }>(
+    `SELECT ob.id FROM order_blocks ob JOIN orders o ON o.id = ob.order_id WHERE o.org_id = $1 AND ob.resolved_at IS NULL`,
+    [orgId],
+  );
+  const openDisposals = await db.query<{ id: string }>(
+    `SELECT id FROM disposal_cases WHERE org_id = $1 AND state NOT IN ('executed', 'rejected', 'cancelled')`,
+    [orgId],
+  );
+  const openIncidents = await db.query<{ id: string }>(
+    `SELECT DISTINCT ic.id FROM incident_cases ic
+     LEFT JOIN warehouse_items wi ON wi.id = ic.item_id
+     LEFT JOIN tickets tk ON tk.id = ic.ticket_id
+     WHERE (wi.org_id = $1 OR tk.org_id = $1) AND ic.state NOT IN ('resolved', 'closed', 'rejected')`,
+    [orgId],
+  );
+  const openTickets = await db.query<{ id: string }>(
+    `SELECT id FROM tickets
+     WHERE org_id = $1 AND category <> 'privacy_share' AND merged_into_ticket_id IS NULL
+       AND state NOT IN ('resolved', 'closed')`,
+    [orgId],
+  );
+  const legalHoldObjects = await db.query<{ id: string }>(
+    `SELECT id FROM storage_objects WHERE org_id = $1 AND legal_hold = true`,
+    [orgId],
+  );
+  const legalHoldEvidence = await db.query<{ id: string }>(
+    `SELECT DISTINCT m.id FROM media_evidence_records m
+     JOIN media_evidence_links l ON l.evidence_id = m.id AND l.status = 'active'
+     WHERE l.org_id = $1 AND m.legal_hold = true`,
+    [orgId],
+  );
+  const policies = await db.query<{
+    category_code: string;
+    title_en: string;
+    title_zh: string;
+    erasable_mode: string;
+    default_retention_days: number | null;
+    policy_basis_note: string;
+    requires_legal_approval: boolean;
+  }>(
+    `SELECT category_code, title_en, title_zh, erasable_mode, default_retention_days, policy_basis_note, requires_legal_approval
+     FROM privacy_retention_policies
+     WHERE status = 'active'
+     ORDER BY category_code`,
+  );
 
   const countIds = (rows: Array<{ id: string }>) => rows.map((r) => String(r.id));
   const mergeIds = (...lists: Array<Array<{ id: string }>>) => [...new Set(lists.flatMap(countIds))];
@@ -514,133 +479,109 @@ export async function buildCustomerPrivacyExport(db: DB, actor: Actor, opts?: { 
     [actor.id],
   );
 
-  const [
-    emails,
-    identities,
-    receivingProfile,
-    receivingAliases,
-    addressBook,
-    whatsappContact,
-    orders,
-    items,
-    charges,
-    payments,
-    refunds,
-    consents,
-    accountConsents,
-    reports,
-    tickets,
-    publicTicketEvents,
-    drafts,
-    carts,
-    notifications,
-    privacyRequests,
-    formalRequests,
-  ] = await Promise.all([
-    db.query(
-      `SELECT id, original_email, is_primary, login_enabled, verified_at, delivery_state
-       FROM user_emails WHERE user_id = $1 ORDER BY is_primary DESC, id`,
-      [actor.id],
-    ),
-    db.query(
-      `SELECT id, provider, status, linked_at, last_authenticated_at
-       FROM auth_identities WHERE user_id = $1 ORDER BY linked_at`,
-      [actor.id],
-    ),
-    db.query(
-      `SELECT receiving_code, created_at FROM customer_receiving_profiles WHERE user_id = $1 AND org_id = $2`,
-      [actor.id, org],
-    ),
-    db.query(
-      `SELECT receiving_code, status, in_transit_grace_until, rotation_reason, created_at, retired_at
-       FROM customer_receiving_code_history WHERE user_id = $1 AND org_id = $2 ORDER BY created_at DESC`,
-      [actor.id, org],
-    ),
-    db.query(
-      `SELECT id, address_type, nickname, recipient_name, detail_address, postal_code, status, created_at
-       FROM customer_address_book WHERE org_id = $1 ORDER BY created_at DESC`,
-      [org],
-    ),
-    db.query(
-      `SELECT id, masked_phone, country_code, verification_status, consent_status, consent_purpose, consent_policy_version, consent_granted_at, consent_withdrawn_at
-       FROM customer_whatsapp_contacts WHERE user_id = $1 AND org_id = $2`,
-      [actor.id, org],
-    ),
-    db.query(
-      `SELECT id, public_no, state, price_cents, currency, created_at, paid_at, sla_due_at, closed_at
-       FROM orders WHERE org_id = $1 ORDER BY created_at DESC`,
-      [org],
-    ),
-    db.query(
-      `SELECT id, code, custody_state, identity_state, received_at, storage_until
-       FROM warehouse_items WHERE org_id = $1 ORDER BY received_at DESC`,
-      [org],
-    ),
-    db.query(
-      `SELECT id, purpose, amount_cents, currency, applied_payment_id, voided_at, (free_authorization IS NOT NULL) AS zero_fee_authorized
-       FROM charge_items WHERE org_id = $1 ORDER BY id DESC`,
-      [org],
-    ),
-    db.query(
-      `SELECT id, obligation_no, purpose, state, currency, amount_cents, paid_cents, waived_cents, refunded_cents, rework_zero_fee, created_at
-       FROM receivable_obligations WHERE org_id = $1 ORDER BY created_at DESC`,
-      [org],
-    ),
-    db.query(
-      `SELECT id, currency, amount_cents, state, reason, created_at FROM billing_refunds WHERE org_id = $1 ORDER BY created_at DESC`,
-      [org],
-    ),
-    db.query(
-      `SELECT id, order_id, terms_version_ids, acknowledgements, created_at FROM consents WHERE user_id = $1 ORDER BY created_at DESC`,
-      [actor.id],
-    ),
-    db.query(
-      `SELECT id, terms_version_id, accepted_at, source FROM account_consents WHERE user_id = $1 ORDER BY accepted_at DESC`,
-      [actor.id],
-    ),
-    db.query(
-      `SELECT r.id, r.public_no, r.order_id, r.published_version, r.created_at
-       FROM reports r JOIN orders o ON o.id = r.order_id
-       WHERE o.org_id = $1 ORDER BY r.created_at DESC`,
-      [org],
-    ),
-    db.query(
-      `SELECT id, public_no, category, state, subject, created_at, resolved_at
-       FROM tickets WHERE org_id = $1 ORDER BY created_at DESC`,
-      [org],
-    ),
-    db.query(
-      `SELECT e.id, e.ticket_id, e.actor_type, e.kind, e.delivered_locale, COALESCE(e.delivered_body_snapshot, e.body) AS message_body, e.created_at
-       FROM ticket_events e JOIN tickets t ON t.id = e.ticket_id
-       WHERE t.org_id = $1 AND e.visibility = 'public' AND e.kind = 'message'
-       ORDER BY e.created_at DESC LIMIT 200`,
-      [org],
-    ),
-    db.query(
-      `SELECT id, locale, mode, status, last_currency, last_total_cents, expires_at, created_at
-       FROM anonymous_estimate_drafts WHERE claimed_by_user_id = $1 OR claimed_org_id = $2 ORDER BY created_at DESC`,
-      [actor.id, org],
-    ),
-    db.query(
-      `SELECT id, status, ui_locale_at_creation, primary_report_locale, converted_order_id, created_at
-       FROM commerce_carts WHERE org_id = $1 ORDER BY created_at DESC`,
-      [org],
-    ),
-    db.query(
-      `SELECT id, template, locale, payload, read_at, created_at FROM notifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 200`,
-      [actor.id],
-    ),
-    db.query(
-      `SELECT id, public_no, state, subject, details, created_at, resolved_at
-       FROM tickets WHERE org_id = $1 AND category = 'privacy_share' ORDER BY created_at DESC`,
-      [org],
-    ),
-    db.query(
-      `SELECT id, public_no, request_kind, status, obligations_snapshot, created_at, approved_at, executed_at, withdrawn_at
-       FROM privacy_requests WHERE org_id = $1 ORDER BY created_at DESC`,
-      [org],
-    ),
-  ]);
+  const emails = await db.query(
+    `SELECT id, original_email, is_primary, login_enabled, verified_at, delivery_state
+     FROM user_emails WHERE user_id = $1 ORDER BY is_primary DESC, id`,
+    [actor.id],
+  );
+  const identities = await db.query(
+    `SELECT id, provider, status, linked_at, last_authenticated_at
+     FROM auth_identities WHERE user_id = $1 ORDER BY linked_at`,
+    [actor.id],
+  );
+  const receivingProfile = await db.query(
+    `SELECT receiving_code, created_at FROM customer_receiving_profiles WHERE user_id = $1 AND org_id = $2`,
+    [actor.id, org],
+  );
+  const receivingAliases = await db.query(
+    `SELECT receiving_code, status, in_transit_grace_until, rotation_reason, created_at, retired_at
+     FROM customer_receiving_code_history WHERE user_id = $1 AND org_id = $2 ORDER BY created_at DESC`,
+    [actor.id, org],
+  );
+  const addressBook = await db.query(
+    `SELECT id, address_type, nickname, recipient_name, detail_address, postal_code, status, created_at
+     FROM customer_address_book WHERE org_id = $1 ORDER BY created_at DESC`,
+    [org],
+  );
+  const whatsappContact = await db.query(
+    `SELECT id, masked_phone, country_code, verification_status, consent_status, consent_purpose, consent_policy_version, consent_granted_at, consent_withdrawn_at
+     FROM customer_whatsapp_contacts WHERE user_id = $1 AND org_id = $2`,
+    [actor.id, org],
+  );
+  const orders = await db.query(
+    `SELECT id, public_no, state, price_cents, currency, created_at, paid_at, sla_due_at, closed_at
+     FROM orders WHERE org_id = $1 ORDER BY created_at DESC`,
+    [org],
+  );
+  const items = await db.query(
+    `SELECT id, code, custody_state, identity_state, received_at, storage_until
+     FROM warehouse_items WHERE org_id = $1 ORDER BY received_at DESC`,
+    [org],
+  );
+  const charges = await db.query(
+    `SELECT id, purpose, amount_cents, currency, applied_payment_id, voided_at, (free_authorization IS NOT NULL) AS zero_fee_authorized
+     FROM charge_items WHERE org_id = $1 ORDER BY id DESC`,
+    [org],
+  );
+  const payments = await db.query(
+    `SELECT id, obligation_no, purpose, state, currency, amount_cents, paid_cents, waived_cents, refunded_cents, rework_zero_fee, created_at
+     FROM receivable_obligations WHERE org_id = $1 ORDER BY created_at DESC`,
+    [org],
+  );
+  const refunds = await db.query(
+    `SELECT id, currency, amount_cents, state, reason, created_at FROM billing_refunds WHERE org_id = $1 ORDER BY created_at DESC`,
+    [org],
+  );
+  const consents = await db.query(
+    `SELECT id, order_id, terms_version_ids, acknowledgements, created_at FROM consents WHERE user_id = $1 ORDER BY created_at DESC`,
+    [actor.id],
+  );
+  const accountConsents = await db.query(
+    `SELECT id, terms_version_id, accepted_at, source FROM account_consents WHERE user_id = $1 ORDER BY accepted_at DESC`,
+    [actor.id],
+  );
+  const reports = await db.query(
+    `SELECT r.id, r.public_no, r.order_id, r.published_version, r.created_at
+     FROM reports r JOIN orders o ON o.id = r.order_id
+     WHERE o.org_id = $1 ORDER BY r.created_at DESC`,
+    [org],
+  );
+  const tickets = await db.query(
+    `SELECT id, public_no, category, state, subject, created_at, resolved_at
+     FROM tickets WHERE org_id = $1 ORDER BY created_at DESC`,
+    [org],
+  );
+  const publicTicketEvents = await db.query(
+    `SELECT e.id, e.ticket_id, e.actor_type, e.kind, e.delivered_locale, COALESCE(e.delivered_body_snapshot, e.body) AS message_body, e.created_at
+     FROM ticket_events e JOIN tickets t ON t.id = e.ticket_id
+     WHERE t.org_id = $1 AND e.visibility = 'public' AND e.kind = 'message'
+     ORDER BY e.created_at DESC LIMIT 200`,
+    [org],
+  );
+  const drafts = await db.query(
+    `SELECT id, locale, mode, status, last_currency, last_total_cents, expires_at, created_at
+     FROM anonymous_estimate_drafts WHERE claimed_by_user_id = $1 OR claimed_org_id = $2 ORDER BY created_at DESC`,
+    [actor.id, org],
+  );
+  const carts = await db.query(
+    `SELECT id, status, ui_locale_at_creation, primary_report_locale, converted_order_id, created_at
+     FROM commerce_carts WHERE org_id = $1 ORDER BY created_at DESC`,
+    [org],
+  );
+  const notifications = await db.query(
+    `SELECT id, template, locale, payload, read_at, created_at FROM notifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 200`,
+    [actor.id],
+  );
+  const privacyRequests = await db.query(
+    `SELECT id, public_no, state, subject, details, created_at, resolved_at
+     FROM tickets WHERE org_id = $1 AND category = 'privacy_share' ORDER BY created_at DESC`,
+    [org],
+  );
+  const formalRequests = await db.query(
+    `SELECT id, public_no, request_kind, status, obligations_snapshot, created_at, approved_at, executed_at, withdrawn_at
+     FROM privacy_requests WHERE org_id = $1 ORDER BY created_at DESC`,
+    [org],
+  );
 
   if (!opts?.skipAudit) {
     await audit(db, actor, "export_privacy_data", "users", actor.id, {

@@ -49,10 +49,8 @@ export function stripeCheckoutMode(reference:unknown) {
 export async function stripeSettlementCredentials(db: Pick<import("../db").DB,"query">, mode:"live"|"test") {
   const {resolveProviderSecret}=await import("./integrations-admin");
   const environment=mode==="live"?"live":"sandbox";
-  const [key,webhook]=await Promise.all([
-    resolveProviderSecret(db,"stripe",environment,"secret_key"),
-    resolveProviderSecret(db,"stripe",environment,"webhook_secret"),
-  ]);
+  const key = await resolveProviderSecret(db, "stripe", environment, "secret_key");
+  const webhook = await resolveProviderSecret(db, "stripe", environment, "webhook_secret");
   const keyPattern=mode==="live"?/^(sk|rk)_live_\S+$/:/^(sk|rk)_test_\S+$/;
   return {key:key&&keyPattern.test(key)?key:undefined,webhook:webhook&&/^whsec_\S+$/.test(webhook)?webhook:undefined};
 }

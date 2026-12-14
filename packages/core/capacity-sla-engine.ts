@@ -536,22 +536,20 @@ async function loadWarehouseResourceSnapshot(db: DB, warehouseId: string | null 
 }
 
 async function resolveEmpiricalCalibration(db: DB) {
-  const [baselineRows, sampleRows] = await Promise.all([
-    db.query<{ activity_code: string; complexity_code: string; default_assumption_minutes: string }>(
-      "select activity_code, complexity_code, default_assumption_minutes::text from labor_baseline_assumptions",
-    ),
-    db.query<{ activity_code: string; complexity_code: string; sample_count: string; p50_minutes: string }>(
-      `select activity_code,
-              coalesce(complexity_code, 'ALL') as complexity_code,
-              count(*)::text as sample_count,
-              coalesce(percentile_cont(0.5) within group (order by coalesce(effective_seconds, raw_elapsed_seconds, 0) / 60.0), 0)::text as p50_minutes
-       from labor_time_events
-       where status in ('completed','corrected')
-         and time_bucket = 'active_labor'
-         and data_provenance in ('measured_field','measured_system')
-       group by activity_code, coalesce(complexity_code, 'ALL')`,
-    ),
-  ]);
+  const baselineRows = await db.query<{ activity_code: string; complexity_code: string; default_assumption_minutes: string }>(
+    "select activity_code, complexity_code, default_assumption_minutes::text from labor_baseline_assumptions",
+  );
+  const sampleRows = await db.query<{ activity_code: string; complexity_code: string; sample_count: string; p50_minutes: string }>(
+    `select activity_code,
+            coalesce(complexity_code, 'ALL') as complexity_code,
+            count(*)::text as sample_count,
+            coalesce(percentile_cont(0.5) within group (order by coalesce(effective_seconds, raw_elapsed_seconds, 0) / 60.0), 0)::text as p50_minutes
+     from labor_time_events
+     where status in ('completed','corrected')
+       and time_bucket = 'active_labor'
+       and data_provenance in ('measured_field','measured_system')
+     group by activity_code, coalesce(complexity_code, 'ALL')`,
+  );
 
   const baselines = new Map<string, number>();
   for (const b of baselineRows.rows) {

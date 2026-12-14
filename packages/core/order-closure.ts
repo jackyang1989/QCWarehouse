@@ -1492,62 +1492,59 @@ export async function getWarehouseShiftHandoffSummary(db: DB, actor: Actor, ware
   role(actor, "warehouse_admin", "super_admin", "receiver", "inspector", "reviewer");
   await assertWarehouseAccess(db, actor, warehouseId);
 
-  const [unpackedPackages, unsealedGolden, activePackJobs, awaitingHandoverCartons, openReturnReceipts, lowStockConsumables] =
-    await Promise.all([
-      db.query(
-        `SELECT p.id, p.code, p.state, p.location_id, l.code AS location_code, p.received_at::text
-         FROM packages p
-         LEFT JOIN storage_locations l ON l.id = p.location_id
-         WHERE p.warehouse_id = $1 AND p.state IN ('received', 'quarantined', 'unmatched')
-         ORDER BY p.received_at ASC LIMIT 50`,
-        [warehouseId],
-      ),
-      db.query(
-        `SELECT g.id, g.benchmark_code, g.state, g.item_id, w.code AS item_code, l.code AS location_code
-         FROM golden_sample_benchmarks g
-         JOIN warehouse_items w ON w.id = g.item_id
-         JOIN packages p ON p.id = w.package_id
-         LEFT JOIN storage_locations l ON l.id = w.location_id
-         WHERE p.warehouse_id = $1 AND g.state IN ('candidate', 'qa_approved')
-         ORDER BY g.created_at ASC LIMIT 50`,
-        [warehouseId],
-      ),
-      db.query(
-        `SELECT id, job_code, status, updated_at::text
-         FROM outbound_pick_pack_jobs
-         WHERE warehouse_id = $1 AND status IN ('pick_queued', 'picking', 'packing', 'weighed_ready_for_quote', 'repack_required')
-         ORDER BY created_at ASC LIMIT 50`,
-        [warehouseId],
-      ),
-      db.query(
-        `SELECT d.carton_id, c.carton_no, d.dispatch_state, d.carrier_code, d.tracking_norm, d.job_id
-         FROM outbound_carton_dispatches d
-         JOIN outbound_pick_pack_cartons c ON c.id = d.carton_id
-         WHERE d.warehouse_id = $1 AND d.dispatch_state IN ('ready_to_book', 'externally_booked', 'waybill_registered', 'awaiting_handover')
-         ORDER BY d.created_at ASC LIMIT 50`,
-        [warehouseId],
-      ),
-      db.query(
-        `SELECT r.id, r.shipment_id, r.return_carrier_code, r.return_tracking_norm, r.responsibility,
-                r.location_id, l.code AS location_code, r.received_at::text
-         FROM outbound_shipment_return_receipts r
-         LEFT JOIN storage_locations l ON l.id = r.location_id
-         WHERE r.warehouse_id = $1
-           AND EXISTS (
-             SELECT 1 FROM warehouse_items w
-             WHERE w.id = ANY(r.returned_item_ids) AND w.custody_state IN ('received', 'stored')
-           )
-         ORDER BY r.received_at DESC LIMIT 50`,
-        [warehouseId],
-      ),
-      db.query(
-        `SELECT id, sku_code, name_zh, name_en, on_hand_qty, reorder_threshold_qty
-         FROM packaging_consumables
-         WHERE warehouse_id = $1 AND status = 'active' AND on_hand_qty <= reorder_threshold_qty
-         ORDER BY sku_code ASC`,
-        [warehouseId],
-      ),
-    ]);
+  const unpackedPackages = await db.query(
+    `SELECT p.id, p.code, p.state, p.location_id, l.code AS location_code, p.received_at::text
+     FROM packages p
+     LEFT JOIN storage_locations l ON l.id = p.location_id
+     WHERE p.warehouse_id = $1 AND p.state IN ('received', 'quarantined', 'unmatched')
+     ORDER BY p.received_at ASC LIMIT 50`,
+    [warehouseId],
+  );
+  const unsealedGolden = await db.query(
+    `SELECT g.id, g.benchmark_code, g.state, g.item_id, w.code AS item_code, l.code AS location_code
+     FROM golden_sample_benchmarks g
+     JOIN warehouse_items w ON w.id = g.item_id
+     JOIN packages p ON p.id = w.package_id
+     LEFT JOIN storage_locations l ON l.id = w.location_id
+     WHERE p.warehouse_id = $1 AND g.state IN ('candidate', 'qa_approved')
+     ORDER BY g.created_at ASC LIMIT 50`,
+    [warehouseId],
+  );
+  const activePackJobs = await db.query(
+    `SELECT id, job_code, status, updated_at::text
+     FROM outbound_pick_pack_jobs
+     WHERE warehouse_id = $1 AND status IN ('pick_queued', 'picking', 'packing', 'weighed_ready_for_quote', 'repack_required')
+     ORDER BY created_at ASC LIMIT 50`,
+    [warehouseId],
+  );
+  const awaitingHandoverCartons = await db.query(
+    `SELECT d.carton_id, c.carton_no, d.dispatch_state, d.carrier_code, d.tracking_norm, d.job_id
+     FROM outbound_carton_dispatches d
+     JOIN outbound_pick_pack_cartons c ON c.id = d.carton_id
+     WHERE d.warehouse_id = $1 AND d.dispatch_state IN ('ready_to_book', 'externally_booked', 'waybill_registered', 'awaiting_handover')
+     ORDER BY d.created_at ASC LIMIT 50`,
+    [warehouseId],
+  );
+  const openReturnReceipts = await db.query(
+    `SELECT r.id, r.shipment_id, r.return_carrier_code, r.return_tracking_norm, r.responsibility,
+            r.location_id, l.code AS location_code, r.received_at::text
+     FROM outbound_shipment_return_receipts r
+     LEFT JOIN storage_locations l ON l.id = r.location_id
+     WHERE r.warehouse_id = $1
+       AND EXISTS (
+         SELECT 1 FROM warehouse_items w
+         WHERE w.id = ANY(r.returned_item_ids) AND w.custody_state IN ('received', 'stored')
+       )
+     ORDER BY r.received_at DESC LIMIT 50`,
+    [warehouseId],
+  );
+  const lowStockConsumables = await db.query(
+    `SELECT id, sku_code, name_zh, name_en, on_hand_qty, reorder_threshold_qty
+     FROM packaging_consumables
+     WHERE warehouse_id = $1 AND status = 'active' AND on_hand_qty <= reorder_threshold_qty
+     ORDER BY sku_code ASC`,
+    [warehouseId],
+  );
 
   return {
     warehouse_id: warehouseId,

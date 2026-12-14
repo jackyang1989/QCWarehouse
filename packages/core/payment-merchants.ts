@@ -262,10 +262,8 @@ export async function resolveMerchantStripeCredentials(
         environment: inst.environment,
       };
     }
-    const [secKey, secWh] = await Promise.all([
-      resolveActiveMerchantSecretValue(db, inst.id, "secret_key"),
-      resolveActiveMerchantSecretValue(db, inst.id, "webhook_secret"),
-    ]);
+    const secKey = await resolveActiveMerchantSecretValue(db, inst.id, "secret_key");
+    const secWh = await resolveActiveMerchantSecretValue(db, inst.id, "webhook_secret");
     if (!secKey) {
       return {
         available: false,
@@ -297,22 +295,18 @@ export async function resolveMerchantStripeCredentials(
 
   if (opts.forNewCheckout) {
     const globalCfg = await stripeSettingsFromDb(db);
-    const [primary, anyVaultSecrets] = await Promise.all([
-      resolvePrimaryActiveMerchant(db, "stripe", globalCfg.environment),
-      db.query<{ c: number }>(
-        `select count(*)::int as c
-         from merchant_instance_secrets mis
-         join merchant_instances mi on mi.id = mis.merchant_instance_id
-         where mi.provider = 'stripe' and mi.environment = $1`,
-        [globalCfg.environment],
-      ),
-    ]);
+    const primary = await resolvePrimaryActiveMerchant(db, "stripe", globalCfg.environment);
+    const anyVaultSecrets = await db.query<{ c: number }>(
+      `select count(*)::int as c
+       from merchant_instance_secrets mis
+       join merchant_instances mi on mi.id = mis.merchant_instance_id
+       where mi.provider = 'stripe' and mi.environment = $1`,
+      [globalCfg.environment],
+    );
     const hasVaultSecretsInEnv = (anyVaultSecrets.rows[0]?.c ?? 0) > 0;
     if (primary) {
-      const [secKey, secWh] = await Promise.all([
-        resolveActiveMerchantSecretValue(db, primary.id, "secret_key"),
-        resolveActiveMerchantSecretValue(db, primary.id, "webhook_secret"),
-      ]);
+      const secKey = await resolveActiveMerchantSecretValue(db, primary.id, "secret_key");
+      const secWh = await resolveActiveMerchantSecretValue(db, primary.id, "webhook_secret");
       const mode: "test" | "live" = primary.environment === "live" ? "live" : "test";
       if (secKey && secWh) {
         return {
@@ -549,51 +543,49 @@ export async function listActiveCheckoutModesWithCredentials(
 }
 
 export async function computeImpactCounts(db: Pick<DB, "query">, instanceId: string) {
-  const [payCounts, refCounts, dispCount, settleCount, evtCount, secretRows] = await Promise.all([
-    db.query<{ pending_checkouts: number; unsettled_succeeded: number }>(
-      `select
-         count(*) filter (where p.state in ('requires_payment', 'processing'))::int as pending_checkouts,
-         count(*) filter (
-           where p.provider = 'stripe'
-             and p.state in ('succeeded', 'partially_refunded')
-             and not exists(select 1 from payment_settlements ps where ps.payment_id = p.id and ps.settled_at is not null)
-         )::int as unsettled_succeeded
-       from payments p
-       where p.merchant_instance_id = $1`,
-      [instanceId],
-    ),
-    db.query<{ open_refunds: number }>(
-      `select count(*)::int as open_refunds
-       from refunds r
-       join payments p on p.id = r.payment_id
-       where coalesce(r.merchant_instance_id, p.merchant_instance_id) = $1
-         and (r.state in ('requested', 'approved') or r.manual_followup_required = true)`,
-      [instanceId],
-    ),
-    db.query<{ open_disputes: number }>(
-      `select count(*)::int as open_disputes
-       from payment_disputes d
-       join payments p on p.id = d.payment_id
-       where coalesce(d.merchant_instance_id, p.merchant_instance_id) = $1
-         and d.state not in ('won', 'lost', 'warning_closed', 'prevented', 'resolved_by_staff')`,
-      [instanceId],
-    ),
-    db.query<{ total_settlements: number }>(
-      `select count(*)::int as total_settlements from payment_settlements where merchant_instance_id = $1`,
-      [instanceId],
-    ),
-    db.query<{ unprocessed_events: number }>(
-      `select count(*)::int as unprocessed_events from payment_events where merchant_instance_id = $1 and processed_at is null`,
-      [instanceId],
-    ),
-    db.query<{ secret_name: string; status: string; masked_hint: string; key_version: number; grace_until: string | null }>(
-      `select secret_name, status, masked_hint, key_version, grace_until
-       from merchant_instance_secrets
-       where merchant_instance_id = $1 and status in ('active', 'rotating_grace')
-       order by secret_name, key_version desc`,
-      [instanceId],
-    ),
-  ]);
+  const payCounts = await db.query<{ pending_checkouts: number; unsettled_succeeded: number }>(
+    `select
+       count(*) filter (where p.state in ('requires_payment', 'processing'))::int as pending_checkouts,
+       count(*) filter (
+         where p.provider = 'stripe'
+           and p.state in ('succeeded', 'partially_refunded')
+           and not exists(select 1 from payment_settlements ps where ps.payment_id = p.id and ps.settled_at is not null)
+       )::int as unsettled_succeeded
+     from payments p
+     where p.merchant_instance_id = $1`,
+    [instanceId],
+  );
+  const refCounts = await db.query<{ open_refunds: number }>(
+    `select count(*)::int as open_refunds
+     from refunds r
+     join payments p on p.id = r.payment_id
+     where coalesce(r.merchant_instance_id, p.merchant_instance_id) = $1
+       and (r.state in ('requested', 'approved') or r.manual_followup_required = true)`,
+    [instanceId],
+  );
+  const dispCount = await db.query<{ open_disputes: number }>(
+    `select count(*)::int as open_disputes
+     from payment_disputes d
+     join payments p on p.id = d.payment_id
+     where coalesce(d.merchant_instance_id, p.merchant_instance_id) = $1
+       and d.state not in ('won', 'lost', 'warning_closed', 'prevented', 'resolved_by_staff')`,
+    [instanceId],
+  );
+  const settleCount = await db.query<{ total_settlements: number }>(
+    `select count(*)::int as total_settlements from payment_settlements where merchant_instance_id = $1`,
+    [instanceId],
+  );
+  const evtCount = await db.query<{ unprocessed_events: number }>(
+    `select count(*)::int as unprocessed_events from payment_events where merchant_instance_id = $1 and processed_at is null`,
+    [instanceId],
+  );
+  const secretRows = await db.query<{ secret_name: string; status: string; masked_hint: string; key_version: number; grace_until: string | null }>(
+    `select secret_name, status, masked_hint, key_version, grace_until
+     from merchant_instance_secrets
+     where merchant_instance_id = $1 and status in ('active', 'rotating_grace')
+     order by secret_name, key_version desc`,
+    [instanceId],
+  );
 
   const secondary = (await db.query(
     `SELECT
@@ -707,31 +699,29 @@ export async function listMerchantInstanceObligations(
   await one(db, "select id from merchant_instances where id = $1", [instanceId]);
   const cap = Math.min(Math.max(1, Number(limit) || 50), 200);
 
-  const [payments, refunds, disputes] = await Promise.all([
-    db.query(
-      `select p.id, p.charge_item_id, p.provider, p.environment, p.amount_cents, p.currency, p.state,
-              p.provider_ref, p.credential_version, p.created_at, p.updated_at, c.org_id, c.purpose
-       from payments p join charge_items c on c.id = p.charge_item_id
-       where p.merchant_instance_id = $1
-       order by p.created_at desc limit $2`,
-      [instanceId, cap],
-    ),
-    db.query(
-      `select r.id, r.payment_id, r.source, r.amount_cents, r.reason, r.state, r.provider_ref,
-              r.manual_followup_required, r.manual_followup_reason, r.created_at
-       from refunds r join payments p on p.id = r.payment_id
-       where coalesce(r.merchant_instance_id, p.merchant_instance_id) = $1
-       order by r.created_at desc limit $2`,
-      [instanceId, cap],
-    ),
-    db.query(
-      `select d.provider_id, d.payment_id, d.state, d.evidence_due_at, d.updated_at
-       from payment_disputes d join payments p on p.id = d.payment_id
-       where coalesce(d.merchant_instance_id, p.merchant_instance_id) = $1
-       order by d.updated_at desc limit $2`,
-      [instanceId, cap],
-    ),
-  ]);
+  const payments = await db.query(
+    `select p.id, p.charge_item_id, p.provider, p.environment, p.amount_cents, p.currency, p.state,
+            p.provider_ref, p.credential_version, p.created_at, p.updated_at, c.org_id, c.purpose
+     from payments p join charge_items c on c.id = p.charge_item_id
+     where p.merchant_instance_id = $1
+     order by p.created_at desc limit $2`,
+    [instanceId, cap],
+  );
+  const refunds = await db.query(
+    `select r.id, r.payment_id, r.source, r.amount_cents, r.reason, r.state, r.provider_ref,
+            r.manual_followup_required, r.manual_followup_reason, r.created_at
+     from refunds r join payments p on p.id = r.payment_id
+     where coalesce(r.merchant_instance_id, p.merchant_instance_id) = $1
+     order by r.created_at desc limit $2`,
+    [instanceId, cap],
+  );
+  const disputes = await db.query(
+    `select d.provider_id, d.payment_id, d.state, d.evidence_due_at, d.updated_at
+     from payment_disputes d join payments p on p.id = d.payment_id
+     where coalesce(d.merchant_instance_id, p.merchant_instance_id) = $1
+     order by d.updated_at desc limit $2`,
+    [instanceId, cap],
+  );
 
   return {
     merchant_instance_id: instanceId,
@@ -923,10 +913,8 @@ export async function switchPrimaryMerchantInstance(
   await lock(db, `merchant_instances:${target.provider}:${target.environment}`);
 
   if (target.provider === "stripe") {
-    const [secKey, secWh] = await Promise.all([
-      resolveActiveMerchantSecretValue(db, target.id, "secret_key"),
-      resolveActiveMerchantSecretValue(db, target.id, "webhook_secret"),
-    ]);
+    const secKey = await resolveActiveMerchantSecretValue(db, target.id, "secret_key");
+    const secWh = await resolveActiveMerchantSecretValue(db, target.id, "webhook_secret");
     guard(
       Boolean(secKey && secWh),
       "PRIMARY_MERCHANT_SECRETS_INCOMPLETE",

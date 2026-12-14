@@ -960,93 +960,57 @@ interface DomainProbeResult {
 }
 
 async function probeAllDomains(db: Pick<DB, "query">): Promise<DomainProbeResult[]> {
-  const [
-    entityRow,
-    termsRow,
-    whRow,
-    addrRow,
-    badAddrRegionRow,
-    calRow,
-    quotePolRow,
-    pricingRow,
-    catRow,
-    knowRow,
-    slaRow,
-    locRow,
-    storagePolRow,
-    goldenPolRow,
-    regionVerRow,
-    freightRow,
-    dispChRow,
-    reconRow,
-    repTplRow,
-    notifRuleRow,
-    aiRouteRow,
-    rbacRow,
-    devRow,
-    merchRow,
-    ocrRow,
-    storeInstRow,
-    localeRow,
-    cmsRow,
-    labelRow,
-    workerOutboxRow,
-    mediaOpsRow,
-    supportCatRow,
-    dynTrRow,
-  ] = await Promise.all([
-    db.query<{ active: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'active')::int AS active, COUNT(*)::int AS total FROM legal_entities`),
-    db.query<{ active: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE effective_at IS NOT NULL)::int AS active, COUNT(*)::int AS total FROM terms_versions`),
-    db.query<{ active: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'active')::int AS active, COUNT(*)::int AS total FROM warehouses`),
-    db.query<{ def_cnt: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE is_default AND active)::int AS def_cnt, COUNT(*)::int AS total FROM warehouse_addresses`),
-    db.query<{ bad_cnt: number }>(
-      `SELECT COUNT(*)::int AS bad_cnt FROM warehouse_addresses wa
-       LEFT JOIN regions rg ON rg.id = wa.region_id
-       LEFT JOIN region_dataset_versions rdv ON rdv.id = rg.version_id
-       WHERE wa.region_id IS NOT NULL AND (rg.id IS NULL OR rg.status <> 'active' OR rdv.status <> 'active')`,
-    ),
-    db.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM app_config WHERE key IN ('calendar.holidays', 'calendar.extra_workdays')`),
-    db.query<{ value: unknown }>(`SELECT value FROM app_config WHERE key = 'quotes.validity'`),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'published')::int AS pub, COUNT(*)::int AS total FROM pricing_books`),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'ACTIVE')::int AS pub, COUNT(*)::int AS total FROM categories`),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'published')::int AS pub, COUNT(*)::int AS total FROM inspection_modules`),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE state = 'PUBLISHED')::int AS pub, COUNT(*)::int AS total FROM capacity_sla_policy_versions`),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE active)::int AS pub, COUNT(*)::int AS total FROM storage_locations`),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'published')::int AS pub, COUNT(*)::int AS total FROM storage_policy_versions`),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'published')::int AS pub, COUNT(*)::int AS total FROM golden_sample_storage_policies`),
-    db.query<{ active: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'active')::int AS active, COUNT(*)::int AS total FROM region_dataset_versions`),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'published')::int AS pub, COUNT(*)::int AS total FROM freight_rate_template_versions`),
-    db.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM warehouse_dispatch_channel_policies`),
-    db.query<{ rec_cnt: number; link_cnt: number; scan_cnt: number; open_disc: number }>(
-      `SELECT (SELECT COUNT(*)::int FROM receivable_obligations) AS rec_cnt,
-              (SELECT COUNT(*)::int FROM billing_payment_links) AS link_cnt,
-              (SELECT COUNT(*)::int FROM reconciliation_scan_runs) AS scan_cnt,
-              (SELECT COUNT(*)::int FROM reconciliation_discrepancies WHERE status = 'open') AS open_disc`,
-    ),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'published')::int AS pub, COUNT(*)::int AS total FROM report_template_versions`),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'published' AND enabled)::int AS pub, COUNT(*)::int AS total FROM notification_automation_rules`),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'published')::int AS pub, COUNT(*)::int AS total FROM ai_purpose_routes`),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'active')::int AS pub, COUNT(*)::int AS total FROM rbac_roles`),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE approval_status = 'approved')::int AS pub, COUNT(*)::int AS total FROM warehouse_devices`),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'accepting_new')::int AS pub, COUNT(*)::int AS total FROM merchant_instances`),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE enabled)::int AS pub, COUNT(*)::int AS total FROM integration_providers WHERE domain = 'ocr'`),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE lifecycle_state = 'active')::int AS pub, COUNT(*)::int AS total FROM storage_instances`),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE enabled)::int AS pub, COUNT(*)::int AS total FROM i18n_locales`),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE state = 'PUBLISHED')::int AS pub, COUNT(*)::int AS total FROM cms_page_versions`),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'published')::int AS pub, COUNT(*)::int AS total FROM label_template_versions`),
-    db.query<{ dead_cnt: number; recovery_cnt: number; audit_cnt: number }>(
-      `SELECT (SELECT COUNT(*)::int FROM outbox_events WHERE processed_at IS NULL AND attempts >= 5) AS dead_cnt,
-              (SELECT COUNT(*)::int FROM recovery_runs) AS recovery_cnt,
-              (SELECT COUNT(*)::int FROM config_consistency_audit_runs) AS audit_cnt`,
-    ),
-    db.query<{ ret_cnt: number; card_cnt: number; open_anom: number }>(
-      `SELECT (SELECT COUNT(*)::int FROM privacy_retention_policies) AS ret_cnt,
-              (SELECT COUNT(*)::int FROM storage_cost_rate_cards) AS card_cnt,
-              (SELECT COUNT(*)::int FROM media_reconciliation_anomalies WHERE status = 'open') AS open_anom`,
-    ),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE enabled)::int AS pub, COUNT(*)::int AS total FROM support_categories`),
-    db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'published')::int AS pub, COUNT(*)::int AS total FROM i18n_dynamic_translations`),
-  ]);
+  const entityRow = await db.query<{ active: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'active')::int AS active, COUNT(*)::int AS total FROM legal_entities`);
+  const termsRow = await db.query<{ active: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE effective_at IS NOT NULL)::int AS active, COUNT(*)::int AS total FROM terms_versions`);
+  const whRow = await db.query<{ active: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'active')::int AS active, COUNT(*)::int AS total FROM warehouses`);
+  const addrRow = await db.query<{ def_cnt: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE is_default AND active)::int AS def_cnt, COUNT(*)::int AS total FROM warehouse_addresses`);
+  const badAddrRegionRow = await db.query<{ bad_cnt: number }>(
+    `SELECT COUNT(*)::int AS bad_cnt FROM warehouse_addresses wa
+     LEFT JOIN regions rg ON rg.id = wa.region_id
+     LEFT JOIN region_dataset_versions rdv ON rdv.id = rg.version_id
+     WHERE wa.region_id IS NOT NULL AND (rg.id IS NULL OR rg.status <> 'active' OR rdv.status <> 'active')`,
+  );
+  const calRow = await db.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM app_config WHERE key IN ('calendar.holidays', 'calendar.extra_workdays')`);
+  const quotePolRow = await db.query<{ value: unknown }>(`SELECT value FROM app_config WHERE key = 'quotes.validity'`);
+  const pricingRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'published')::int AS pub, COUNT(*)::int AS total FROM pricing_books`);
+  const catRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'ACTIVE')::int AS pub, COUNT(*)::int AS total FROM categories`);
+  const knowRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'published')::int AS pub, COUNT(*)::int AS total FROM inspection_modules`);
+  const slaRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE state = 'PUBLISHED')::int AS pub, COUNT(*)::int AS total FROM capacity_sla_policy_versions`);
+  const locRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE active)::int AS pub, COUNT(*)::int AS total FROM storage_locations`);
+  const storagePolRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'published')::int AS pub, COUNT(*)::int AS total FROM storage_policy_versions`);
+  const goldenPolRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'published')::int AS pub, COUNT(*)::int AS total FROM golden_sample_storage_policies`);
+  const regionVerRow = await db.query<{ active: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'active')::int AS active, COUNT(*)::int AS total FROM region_dataset_versions`);
+  const freightRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'published')::int AS pub, COUNT(*)::int AS total FROM freight_rate_template_versions`);
+  const dispChRow = await db.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM warehouse_dispatch_channel_policies`);
+  const reconRow = await db.query<{ rec_cnt: number; link_cnt: number; scan_cnt: number; open_disc: number }>(
+    `SELECT (SELECT COUNT(*)::int FROM receivable_obligations) AS rec_cnt,
+            (SELECT COUNT(*)::int FROM billing_payment_links) AS link_cnt,
+            (SELECT COUNT(*)::int FROM reconciliation_scan_runs) AS scan_cnt,
+            (SELECT COUNT(*)::int FROM reconciliation_discrepancies WHERE status = 'open') AS open_disc`,
+  );
+  const repTplRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'published')::int AS pub, COUNT(*)::int AS total FROM report_template_versions`);
+  const notifRuleRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'published' AND enabled)::int AS pub, COUNT(*)::int AS total FROM notification_automation_rules`);
+  const aiRouteRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'published')::int AS pub, COUNT(*)::int AS total FROM ai_purpose_routes`);
+  const rbacRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'active')::int AS pub, COUNT(*)::int AS total FROM rbac_roles`);
+  const devRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE approval_status = 'approved')::int AS pub, COUNT(*)::int AS total FROM warehouse_devices`);
+  const merchRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'accepting_new')::int AS pub, COUNT(*)::int AS total FROM merchant_instances`);
+  const ocrRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE enabled)::int AS pub, COUNT(*)::int AS total FROM integration_providers WHERE domain = 'ocr'`);
+  const storeInstRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE lifecycle_state = 'active')::int AS pub, COUNT(*)::int AS total FROM storage_instances`);
+  const localeRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE enabled)::int AS pub, COUNT(*)::int AS total FROM i18n_locales`);
+  const cmsRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE state = 'PUBLISHED')::int AS pub, COUNT(*)::int AS total FROM cms_page_versions`);
+  const labelRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'published')::int AS pub, COUNT(*)::int AS total FROM label_template_versions`);
+  const workerOutboxRow = await db.query<{ dead_cnt: number; recovery_cnt: number; audit_cnt: number }>(
+    `SELECT (SELECT COUNT(*)::int FROM outbox_events WHERE processed_at IS NULL AND attempts >= 5) AS dead_cnt,
+            (SELECT COUNT(*)::int FROM recovery_runs) AS recovery_cnt,
+            (SELECT COUNT(*)::int FROM config_consistency_audit_runs) AS audit_cnt`,
+  );
+  const mediaOpsRow = await db.query<{ ret_cnt: number; card_cnt: number; open_anom: number }>(
+    `SELECT (SELECT COUNT(*)::int FROM privacy_retention_policies) AS ret_cnt,
+            (SELECT COUNT(*)::int FROM storage_cost_rate_cards) AS card_cnt,
+            (SELECT COUNT(*)::int FROM media_reconciliation_anomalies WHERE status = 'open') AS open_anom`,
+  );
+  const supportCatRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE enabled)::int AS pub, COUNT(*)::int AS total FROM support_categories`);
+  const dynTrRow = await db.query<{ pub: number; total: number }>(`SELECT COUNT(*) FILTER (WHERE status = 'published')::int AS pub, COUNT(*)::int AS total FROM i18n_dynamic_translations`);
 
   const toStatus = (pub: number, total: number): "configured" | "draft_only" | "unconfigured" =>
     pub > 0 ? "configured" : total > 0 ? "draft_only" : "unconfigured";
@@ -1292,20 +1256,18 @@ async function probeAllDomains(db: Pick<DB, "query">): Promise<DomainProbeResult
 
 export async function getGlobalConfigInventory(db: DB, actor: Actor) {
   role(actor, "super_admin");
-  const [probes, appRows, pendingVersions, auditRuns, cacheGen] = await Promise.all([
-    probeAllDomains(db),
-    db.query<{ key: string; value: unknown; updated_at: Date }>(`SELECT key, value, updated_at FROM app_config`),
-    db.query(
-      `SELECT v.*, u.display_name AS authored_by_name
-       FROM app_config_versions v
-       LEFT JOIN users u ON u.id = v.authored_by
-       WHERE v.status IN ('draft', 'pending_approval')
-       ORDER BY v.created_at DESC
-       LIMIT 50`,
-    ),
-    db.query(`SELECT * FROM config_consistency_audit_runs ORDER BY created_at DESC LIMIT 10`),
-    getCurrentCacheGeneration(db),
-  ]);
+  const probes = await probeAllDomains(db);
+  const appRows = await db.query<{ key: string; value: unknown; updated_at: Date }>(`SELECT key, value, updated_at FROM app_config`);
+  const pendingVersions = await db.query(
+    `SELECT v.*, u.display_name AS authored_by_name
+     FROM app_config_versions v
+     LEFT JOIN users u ON u.id = v.authored_by
+     WHERE v.status IN ('draft', 'pending_approval')
+     ORDER BY v.created_at DESC
+     LIMIT 50`,
+  );
+  const auditRuns = await db.query(`SELECT * FROM config_consistency_audit_runs ORDER BY created_at DESC LIMIT 10`);
+  const cacheGen = await getCurrentCacheGeneration(db);
 
   const liveMap = new Map(appRows.rows.map((r) => [r.key, { value: r.value, updated_at: r.updated_at.toISOString() }]));
   const probeMap = new Map(probes.map((p) => [p.domain_id, p]));
@@ -1352,20 +1314,18 @@ export async function getGlobalConfigInventory(db: DB, actor: Actor) {
 export async function getGovernedConfigKeyDetail(db: DB, actor: Actor, key: string) {
   role(actor, "super_admin");
   const def = assertValidGovernedKey(key);
-  const [liveRow, versions, cacheGen] = await Promise.all([
-    db.query<{ value: unknown; updated_at: Date }>(`SELECT value, updated_at FROM app_config WHERE key = $1`, [key]),
-    db.query(
-      `SELECT v.*, au.display_name AS authored_by_name, ap.display_name AS approved_by_name
-       FROM app_config_versions v
-       LEFT JOIN users au ON au.id = v.authored_by
-       LEFT JOIN users ap ON ap.id = v.approved_by
-       WHERE v.config_key = $1
-       ORDER BY v.version DESC
-       LIMIT 50`,
-      [key],
-    ),
-    getCurrentCacheGeneration(db),
-  ]);
+  const liveRow = await db.query<{ value: unknown; updated_at: Date }>(`SELECT value, updated_at FROM app_config WHERE key = $1`, [key]);
+  const versions = await db.query(
+    `SELECT v.*, au.display_name AS authored_by_name, ap.display_name AS approved_by_name
+     FROM app_config_versions v
+     LEFT JOIN users au ON au.id = v.authored_by
+     LEFT JOIN users ap ON ap.id = v.approved_by
+     WHERE v.config_key = $1
+     ORDER BY v.version DESC
+     LIMIT 50`,
+    [key],
+  );
+  const cacheGen = await getCurrentCacheGeneration(db);
   const live = liveRow.rows[0];
   return {
     key: def.key,
@@ -1706,11 +1666,9 @@ export async function rollbackGovernedConfigKey(
 
 export async function runGlobalConfigConsistencyVerification(db: DB, actor: Actor) {
   role(actor, "super_admin");
-  const [probes, appRows, cacheGen] = await Promise.all([
-    probeAllDomains(db),
-    db.query<{ key: string; value: unknown }>(`SELECT key, value FROM app_config`),
-    getCurrentCacheGeneration(db),
-  ]);
+  const probes = await probeAllDomains(db);
+  const appRows = await db.query<{ key: string; value: unknown }>(`SELECT key, value FROM app_config`);
+  const cacheGen = await getCurrentCacheGeneration(db);
 
   let secretLeakDetected = false;
   for (const r of appRows.rows) {

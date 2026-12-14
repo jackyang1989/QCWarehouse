@@ -897,7 +897,7 @@ test("PKG-6 Wave 36 (TASK-207A · E313–E318): Multi-Merchant Stripe Governance
             pending=reviewer.fetch(path,body,"POST",403,key);
             let blocked=false;
             for(let i=0;i<150 && !blocked;i++) {
-              blocked=!!(await holder.query(`SELECT 1 FROM pg_stat_activity
+              blocked=!!(await pool.query(`SELECT 1 FROM pg_stat_activity
                 WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid))`,[pid])).rowCount;
               if(!blocked)await new Promise(resolve=>setTimeout(resolve,10));
             }

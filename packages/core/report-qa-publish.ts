@@ -2114,8 +2114,11 @@ export async function publishBusinessReportReleaseIsolated(
       const plans=await transaction(async db=>{
         const reference={evidence_id:ref.evidence_id,original_sha256:ref.original_sha256,
           media_kind:ref.media_kind,annotated_sha256:ref.latest_rendered_sha256,edit_version_id:ref.latest_edit_version_id};
-        const sources=await Promise.all((ref.latest_rendered_sha256?["display","verify_original"] as const:["display"] as const)
-          .map(purpose=>reportMediaSource(db,prep.businessReport.org_id,prep.order.id,reference,purpose)));
+        const purposes = ref.latest_rendered_sha256 ? (["display", "verify_original"] as const) : (["display"] as const);
+        const sources = [];
+        for (const purpose of purposes) {
+          sources.push(await reportMediaSource(db, prep.businessReport.org_id, prep.order.id, reference, purpose));
+        }
         const checks:Array<{plan:Awaited<ReturnType<typeof prepareStorageObjectReadPlan>>;sha:string}>=[];
         for(const item of sources) {
           if(item.objectId && !checks.some(c=>c.plan.storage_object_id===item.objectId)) {
