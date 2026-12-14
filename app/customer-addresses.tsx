@@ -34,13 +34,15 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
   const [selectedId, setSelectedId] = useState<string>("");
   const detailLoad = useLoad(selectedId ? `/me/addresses/${selectedId}` : null);
 
-  // Region dropdown cascades (never mixes separate static copy)
+  // 4-level region dropdown cascades (province -> prefecture -> county -> township)
   const provincesLoad = useLoad("/regions/children?level=province&limit=100");
   const [provinceId, setProvinceId] = useState<string>("");
-  const prefecturesLoad = useLoad(provinceId ? `/regions/children?parent_id=${provinceId}&limit=100` : null);
+  const prefecturesLoad = useLoad(provinceId ? `/regions/children?parent_id=${provinceId}&limit=200` : null);
   const [prefectureId, setPrefectureId] = useState<string>("");
-  const countiesLoad = useLoad(prefectureId ? `/regions/children?parent_id=${prefectureId}&limit=100` : null);
+  const countiesLoad = useLoad(prefectureId ? `/regions/children?parent_id=${prefectureId}&limit=200` : null);
   const [countyId, setCountyId] = useState<string>("");
+  const townshipsLoad = useLoad(countyId ? `/regions/children?parent_id=${countyId}&limit=200` : null);
+  const [townshipId, setTownshipId] = useState<string>("");
 
   // Form & smart paste state (explicitly NO standalone member_code / insert_position fields per §59.1)
   const [editingId, setEditingId] = useState<string>("");
@@ -75,15 +77,21 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
   const directProvinceChildren: RegionOption[] = Array.isArray(prefecturesLoad.data?.items) ? prefecturesLoad.data.items : [];
   const prefectureList: RegionOption[] = directProvinceChildren.filter((x) => x.level === "prefecture");
   const directCountyList: RegionOption[] = directProvinceChildren.filter((x) => x.level === "county");
-  const subCountyList: RegionOption[] = Array.isArray(countiesLoad.data?.items) ? countiesLoad.data.items : [];
+  const prefectureChildren: RegionOption[] = Array.isArray(countiesLoad.data?.items) ? countiesLoad.data.items : [];
+  const subCountyList: RegionOption[] = prefectureChildren.filter((x) => x.level === "county");
+  const directPrefTownshipList: RegionOption[] = prefectureChildren.filter((x) => x.level === "township");
   const countyList: RegionOption[] = prefectureId ? subCountyList : directCountyList;
+  const townshipList: RegionOption[] = countyId
+    ? (Array.isArray(townshipsLoad.data?.items) ? townshipsLoad.data.items : [])
+    : (prefectureId ? directPrefTownshipList : []);
 
   const selectedProvince = provinceList.find((p) => p.id === provinceId);
   const selectedPrefecture = prefectureList.find((p) => p.id === prefectureId);
   const selectedCounty = countyList.find((c) => c.id === countyId);
+  const selectedTownship = townshipList.find((t) => t.id === townshipId);
 
   const previewShippingText = useMemo(() => {
-    const regionStr = [selectedProvince?.name_zh, selectedPrefecture?.name_zh, selectedCounty?.name_zh].filter(Boolean).join("");
+    const regionStr = [selectedProvince?.name_zh, selectedPrefecture?.name_zh, selectedCounty?.name_zh, selectedTownship?.name_zh].filter(Boolean).join("");
     const lines = [
       `收件人：${recipientName || "—"}`,
       `电话：${contactPhoneRaw || "—"}`,
@@ -91,7 +99,7 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
     ];
     if (deliveryNote) lines.push(`备注：${deliveryNote}`);
     return lines.join("\n");
-  }, [selectedProvince, selectedPrefecture, selectedCounty, recipientName, contactPhoneRaw, detailAddress, postalCode, deliveryNote]);
+  }, [selectedProvince, selectedPrefecture, selectedCounty, selectedTownship, recipientName, contactPhoneRaw, detailAddress, postalCode, deliveryNote]);
 
   function resetForm() {
     setEditingId("");
@@ -105,6 +113,7 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
     setProvinceId("");
     setPrefectureId("");
     setCountyId("");
+    setTownshipId("");
     setDetailAddress("");
     setPostalCode("");
     setDeliveryNote("");
@@ -126,6 +135,7 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
     setProvinceId(detail.province_region_id ? String(detail.province_region_id) : "");
     setPrefectureId(detail.prefecture_region_id ? String(detail.prefecture_region_id) : "");
     setCountyId(detail.county_region_id ? String(detail.county_region_id) : "");
+    setTownshipId(detail.township_region_id ? String(detail.township_region_id) : "");
     setDetailAddress(String(detail.detail_address ?? ""));
     setPostalCode(String(detail.postal_code ?? ""));
     setDeliveryNote(String(detail.delivery_note ?? ""));
@@ -154,7 +164,9 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
       else setPrefectureId("");
       if (res.region_path?.county?.id) setCountyId(String(res.region_path.county.id));
       else setCountyId("");
-      setNotice("Address text parsed for your review. Verify highlighted fields and confirm before saving.");
+      if (res.region_path?.township?.id) setTownshipId(String(res.region_path.township.id));
+      else setTownshipId("");
+      setNotice(copy("Address text parsed for your review. Verify highlighted fields and confirm before saving.", "已智能解析地址，请核对高亮字段并勾选确认后再保存。"));
     } catch (err) {
       setFormError(err as Error);
     } finally {
@@ -168,13 +180,16 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
     try {
       const detail = await request(`/regions/${regionId}`);
       const chain: Row[] = Array.isArray(detail.ancestors) ? detail.ancestors : [];
-      const prov = chain.find((n) => n.level === "province");
-      const pref = chain.find((n) => n.level === "prefecture");
-      const cnty = chain.find((n) => n.level === "county") ?? (detail.node?.level === "county" ? detail.node : null);
+      const target = detail.region ?? detail.node;
+      const prov = chain.find((n) => n.level === "province") ?? (target?.level === "province" ? target : null);
+      const pref = chain.find((n) => n.level === "prefecture") ?? (target?.level === "prefecture" ? target : null);
+      const cnty = chain.find((n) => n.level === "county") ?? (target?.level === "county" ? target : null);
+      const town = chain.find((n) => n.level === "township") ?? (target?.level === "township" ? target : null);
       setProvinceId(prov ? String(prov.id) : "");
       setPrefectureId(pref ? String(pref.id) : "");
       setCountyId(cnty ? String(cnty.id) : "");
-      setNotice(`Region hierarchy updated to ${detail.node?.name_zh ?? "selected region"}. Review and confirm before saving.`);
+      setTownshipId(town ? String(town.id) : "");
+      setNotice(copy(`Region hierarchy updated to ${target?.name_zh ?? "selected region"}. Review and confirm before saving.`, `已更新地区层级为：${target?.name_zh ?? "所选地区"}。核对无误后请勾选确认并保存。`));
     } catch (err) {
       setFormError(err as Error);
     } finally {
@@ -189,7 +204,10 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
     try {
       if (!confirmed) {
         throw new RequestError(
-          "Please check the confirmation box after reviewing the recipient, phone number, region, and inline forwarder identifier.",
+          copy(
+            "Please check the confirmation box after reviewing the recipient, phone number, region, and inline forwarder identifier.",
+            "请核对收件人、电话、地区和集运编号，并勾选确认框后再保存。",
+          ),
           "CONFIRMATION_REQUIRED",
         );
       }
@@ -205,6 +223,7 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
         province_region_id: isMainland ? (provinceId || (editingId ? null : undefined)) : (editingId ? null : undefined),
         prefecture_region_id: isMainland ? (prefectureId || (editingId ? null : undefined)) : (editingId ? null : undefined),
         county_region_id: isMainland ? (countyId || (editingId ? null : undefined)) : (editingId ? null : undefined),
+        township_region_id: isMainland ? (townshipId || (editingId ? null : undefined)) : (editingId ? null : undefined),
         detail_address: detailAddress,
         postal_code: postalCode || (editingId ? null : undefined),
         delivery_note: deliveryNote || (editingId ? null : undefined),
@@ -216,11 +235,11 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
           ...payload,
         });
         setSelectedId(String(updated.id));
-        setNotice(`Address updated (${updated.nickname}). Existing confirmed/paid shipments remain locked to their original immutable snapshot.`);
+        setNotice(copy(`Address updated (${updated.nickname}). Existing confirmed/paid shipments remain locked to their original immutable snapshot.`, `已更新地址“${updated.nickname}”，历史已确认/已付款发运仍锁定原快照。`));
       } else {
         const created = await request("/me/addresses", "POST", payload);
         setSelectedId(String(created.id));
-        setNotice(`Saved new address (${created.nickname}) with immutable snapshot ${String(created.latest_snapshot_id).slice(0, 8)}.`);
+        setNotice(copy(`Saved new address (${created.nickname}) with immutable snapshot ${String(created.latest_snapshot_id).slice(0, 8)}.`, `已新增地址“${created.nickname}”（快照 ${String(created.latest_snapshot_id).slice(0, 8)}）。`));
       }
       resetForm();
       listLoad.reload();
@@ -237,7 +256,7 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
     setFormError(null);
     try {
       await request(`/me/addresses/${entryId}/default`, "POST", { revision: rev });
-      setNotice("Default freight forwarder updated.");
+      setNotice(copy("Default freight forwarder updated.", "已更新默认集运仓地址。"));
       listLoad.reload();
       if (selectedId === entryId) detailLoad.reload();
     } catch (err) {
@@ -405,7 +424,7 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
               </label>
 
               {marketScope === "cn_mainland" && (
-                <div className="grid cols3">
+                <div className="grid cols2">
                   <label>
                     {copy("Province","省份")}
                     <select
@@ -414,6 +433,7 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
                         setProvinceId(e.target.value);
                         setPrefectureId("");
                         setCountyId("");
+                        setTownshipId("");
                       }}
                       style={{ width: "100%" }}
                     >
@@ -431,6 +451,7 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
                       onChange={(e) => {
                         setPrefectureId(e.target.value);
                         setCountyId("");
+                        setTownshipId("");
                       }}
                       style={{ width: "100%" }}
                     >
@@ -442,10 +463,27 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
                   </label>
                   <label>
                     {copy("County / District","区县")}
-                    <select value={countyId} disabled={!provinceId || countyList.length === 0} onChange={(e) => setCountyId(e.target.value)} style={{ width: "100%" }}>
-                      <option value="">{copy("-- Select County --","选择区县")}</option>
+                    <select
+                      value={countyId}
+                      disabled={!provinceId || countyList.length === 0}
+                      onChange={(e) => {
+                        setCountyId(e.target.value);
+                        setTownshipId("");
+                      }}
+                      style={{ width: "100%" }}
+                    >
+                      <option value="">{countyList.length === 0 && prefectureId ? copy("Direct city-to-township area", "直筒子市无区县层级") : copy("-- Select County --","选择区县")}</option>
                       {countyList.map((c) => (
                         <option key={c.id} value={c.id}>{regionLabel(c)}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    {copy("Township / Street (Optional)","乡镇 / 街道（选填）")}
+                    <select value={townshipId} disabled={!provinceId || townshipList.length === 0} onChange={(e) => setTownshipId(e.target.value)} style={{ width: "100%" }}>
+                      <option value="">{copy("-- Select Township / Street --","选择乡镇/街道")}</option>
+                      {townshipList.map((tNode) => (
+                        <option key={tNode.id} value={tNode.id}>{regionLabel(tNode)}</option>
                       ))}
                     </select>
                   </label>
@@ -596,10 +634,10 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
               )}
               <div className="actions">
                 <button type="button" className="button sm primary" disabled={busy} onClick={() => void handleArchiveConfirm()}>
-                  Confirm Archive
+                  {copy("Confirm Archive", "确认归档")}
                 </button>
                 <button type="button" className="button sm" onClick={() => setArchivingEntry(null)}>
-                  Cancel
+                  {copy("Cancel", "取消")}
                 </button>
               </div>
             </div>
@@ -609,11 +647,11 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
           {selectedId && detailLoad.data && (
             <div className="panel" style={{ marginTop: 12, display: "grid", gap: 8 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <strong>Full Address Detail · {detailLoad.data.nickname} (Snapshot {String(detailLoad.data.latest_snapshot_id).slice(0, 8)})</strong>
+                <strong>{copy("Full Address Detail", "完整地址详情")} · {detailLoad.data.nickname} ({copy("Snapshot", "快照")} {String(detailLoad.data.latest_snapshot_id).slice(0, 8)})</strong>
                 <div className="actions">
                   {detailLoad.data.status === "active" && (
                     <button type="button" className="button sm" onClick={() => detailLoad.data && startEdit(detailLoad.data)}>
-                      Edit Entry
+                      {copy("Edit Entry", "编辑地址")}
                     </button>
                   )}
                   <button
@@ -622,13 +660,13 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
                     onClick={async () => {
                       try {
                         await navigator.clipboard.writeText(String(detailLoad.data?.formatted_shipping_text ?? ""));
-                        setNotice("Full Chinese shipping text copied to clipboard.");
+                        setNotice(copy("Full Chinese shipping text copied to clipboard.", "已复制完整中文收件信息。"));
                       } catch {
-                        setNotice("Copy failed — copy directly from the preview box below.");
+                        setNotice(copy("Copy failed — copy directly from the preview box below.", "复制失败，请从下方文本框手动复制。"));
                       }
                     }}
                   >
-                    Copy Full Chinese Address
+                    {copy("Copy Full Chinese Address", "复制完整中文寄件地址")}
                   </button>
                 </div>
               </div>
@@ -637,7 +675,7 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
               </pre>
               {Array.isArray(detailLoad.data.usage_history) && detailLoad.data.usage_history.length > 0 && (
                 <div>
-                  <div className="small muted">Immutable Snapshot Usage Ledger ({detailLoad.data.usage_history.length}):</div>
+                  <div className="small muted">{copy(`Immutable Snapshot Usage Ledger (${detailLoad.data.usage_history.length}):`, `不可变快照引用记录（${detailLoad.data.usage_history.length}）：`)}</div>
                   <ul className="small" style={{ margin: "4px 0 0 18px" }}>
                     {detailLoad.data.usage_history.map((u: Row) => (
                       <li key={String(u.id)}>

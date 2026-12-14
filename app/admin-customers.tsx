@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { useEffect, useState } from "react";
 import { useLocale } from "./locale-context";
 import {
   Action,
@@ -75,12 +76,20 @@ export function AdminCustomersDirectory({ actor }: { actor: Row }) {
   const { locale } = useLocale();
   const isZh = locale === "zh-CN";
   const copy = (zh: string, en: string) => (isZh ? zh : en);
-  const [q, setQ] = useState("");
-  const [searchInput, setSearchInput] = useState("");
+  const searchParams = useSearchParams();
+  const urlQ = (searchParams?.get("q") ?? searchParams?.get("query") ?? "").trim();
+  const [q, setQ] = useState(urlQ);
+  const [searchInput, setSearchInput] = useState(urlQ);
   const [statusFilter, setStatusFilter] = useState("all");
   const [page, setPage] = useState(1);
   const [resolveResult, setResolveResult] = useState<Row | null>(null);
   const [resolveErr, setResolveErr] = useState("");
+
+  useEffect(() => {
+    setQ(urlQ);
+    setSearchInput(urlQ);
+    setPage(1);
+  }, [urlQ]);
 
   const params = new URLSearchParams({ status: statusFilter, page: String(page), limit: "30" });
   if (q) params.set("q", q);

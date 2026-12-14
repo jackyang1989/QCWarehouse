@@ -466,9 +466,59 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
         <Panel title={copy("Today’s work for your role","本岗位今日作业队列")}>
           <Table headers={locale==="zh-CN"?["对象 / 订单","客户 / 责任人","运单 / 库位 / SLA","状态 / 阻塞","下一步"]:["Object / order","Customer / assignee","Tracking / location / SLA","Status","Next action"]} rows={todayRows} empty={copy("There is no pending work for this role.","本岗位当前暂无待处理作业。")}/>
         </Panel>
-        <Panel title={copy("Workbenches","可用工作台")}>
-          <div className="grid cols2">
-            {availableLinks.filter(([href])=>href!=="/wh").map(([href,name])=><Link className="button sm" key={href} href={href}>{name}</Link>)}
+        <Panel title={copy("Warehouse 5-Lane Command Deck","仓库五线作业控制台")} subtitle={copy("Authoritative workbenches grouped by floor workflow and role permissions.","按到货、质检、仓储、打包及移动交班五大业务线直达授权工作台。")}>
+          <div className="stack-sm">
+            {[
+              {
+                key: "intake",
+                title: copy("1. Receiving & Identification", "1. 收货与核身入库"),
+                badge: canReceive ? `${Number(m.delivered_unreceived_count ?? 0)} / ${Number(m.unpacked_pending_count ?? 0)}` : "",
+                paths: ["/wh/receiving", "/wh/identify", "/wh/intake", "/wh/packages", "/wh/samples"],
+              },
+              {
+                key: "qc",
+                title: copy("2. Inspection, Capture & QA Review", "2. 质检、联动拍摄与 QA 复核"),
+                badge: canViewTasks ? `${Number(m.ready_task_count ?? 0)} / ${Number(m.pending_qa_count ?? 0)}` : "",
+                paths: ["/wh/inspection", "/wh/execute", "/wh/compare", "/wh/sync", "/wh/review"],
+              },
+              {
+                key: "storage",
+                title: copy("3. Putaway, Stocktakes & Golden Vault", "3. 上架库位、盘点与确认样"),
+                badge: canReceive ? `${Number(m.pending_reference_count ?? 0)} / ${Number(m.active_stocktakes_count ?? 0)}` : "",
+                paths: ["/wh/putaway", "/wh/storage", "/wh/stocktakes"],
+              },
+              {
+                key: "dispatch",
+                title: copy("4. Packing, Dispatch & Logistics", "4. 拣货打包、发运与物流监控"),
+                badge: canShip ? String(Number(m.actionable_dispatch_count ?? 0)) : "",
+                paths: ["/wh/packing", "/wh/dispatch", "/wh/dispatch-desk", "/wh/logistics"],
+              },
+              {
+                key: "mobile",
+                title: copy("5. Mobile Floor, Scan & Shift Handover", "5. 移动终端、扫码与交接班"),
+                badge: "",
+                paths: ["/wh/scan", "/wh/mobile-capture", "/wh/shift-handover", "/wh/notifications"],
+              },
+            ].map((lane) => {
+              const laneLinks = availableLinks.filter(([href]) => lane.paths.includes(href));
+              if (laneLinks.length === 0 && !(lane.key === "mobile" && canViewTasks)) return null;
+              return (
+                <div key={lane.key} className="panel" style={{ padding: 10 }}>
+                  <div className="row between" style={{ marginBottom: 6, alignItems: "center", gap: 6 }}>
+                    <strong className="small">{lane.title}</strong>
+                    {lane.badge && <Tag tone="blue">{lane.badge}</Tag>}
+                  </div>
+                  <div className="actions">
+                    {laneLinks.map(([href, name]) => (
+                      <Link className="button sm" key={href} href={href}>{name}</Link>
+                    ))}
+                    {lane.key === "mobile" && canViewTasks && (
+                      <Link className="button sm" href="/wh/camera">{copy("Wireless Camera Station", "无线摄影终端")}</Link>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </Panel>
       </div>

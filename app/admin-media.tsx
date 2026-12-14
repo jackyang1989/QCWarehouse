@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { useEffect, useState } from "react";
 import {useLocale} from "./locale-context";
 import { Action, Form, Panel, RequestError, Table, Tag, request, stamp, text, useLoad, type Row } from "./ui";
 import { StatusBanner } from "./admin-labels";
@@ -46,6 +47,8 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
   const isSuperAdmin = actor.roles.includes("super_admin");
   const isWarehouseAdmin = actor.roles.includes("warehouse_admin") || isSuperAdmin;
   const canAccessCaptureSpike = actor.roles.some((r) => ["super_admin", "warehouse_admin", "reviewer"].includes(r));
+  const searchParams = useSearchParams();
+  const urlQ = (searchParams?.get("q") ?? searchParams?.get("query") ?? "").trim();
   const [viewMode, setViewMode] = useState<"table" | "gallery">("table");
   const [tab, setTab] = useState<"media" | "exports" | "retention" | "reconcile" | "capture_spike" | "capture_channels">("media");
   const [page, setPage] = useState(1);
@@ -58,8 +61,13 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
     processing_state: "",
     has_report_citation: "",
     include_device_test: "false",
-    q: "",
+    q: urlQ,
   });
+
+  useEffect(() => {
+    setFilters((prev) => (prev.q === urlQ ? prev : { ...prev, q: urlQ }));
+    setPage(1);
+  }, [urlQ]);
 
   const qs = new URLSearchParams();
   qs.set("page", String(page));
@@ -98,6 +106,15 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
 
   return (
     <div className="stack">
+      <div className="page-head">
+        <h1>{l("全局媒体与证据中心", "Global Media & Evidence Center")}</h1>
+        <p className="muted">
+          {l(
+            "按订单、实物、包裹与设备关联溯源采集原件、时间真实性、保留冻结审批及物理字节成本核算。",
+            "Trace captured originals, timestamp provenance, legal hold & retention approvals, and deduplicated physical storage accounting across linked orders, items, parcels, and devices.",
+          )}
+        </p>
+      </div>
       {notice && <StatusBanner tone={notice.tone} title={l("媒体与证据中心", "Media & Evidence Center")}>{notice.text}</StatusBanner>}
       {actionError && <StatusBanner tone="error" title={l("操作受阻", "Action Blocked")}>{actionError}</StatusBanner>}
       {mediaLoad.error && <StatusBanner tone="error" title={l("列表加载失败", "Failed to Load List")}>{mediaLoad.error}</StatusBanner>}

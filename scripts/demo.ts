@@ -116,6 +116,11 @@ async function main() {
   const checkout = process.argv.includes("--checkout") ? await import("./demo-checkout-fixtures") : null;
   checkout?.assertDemoCheckoutEnvironment();
   await seed();
+  if (process.argv.includes("--regions")) {
+    const { seedAuthoritativeChinaRegions } = await import("../packages/core/regions-seed");
+    const reg = await transaction((db) => seedAuthoritativeChinaRegions(db, { includeTownships: true }));
+    console.log("China 4-level regions ready:", JSON.stringify(reg));
+  }
   await checkout?.seedDemoCheckout();
 }
 main().catch(e=>{console.error(e);process.exitCode=1;}).finally(()=>pool.end());

@@ -62,11 +62,52 @@ type Save = (path: string, body: Row, key: string | undefined, message: string) 
 function RegionReference({save}: {save:Save}) {
   const l = useWords();
   const [id, set] = useState("");
+  const [treeProvId, setTreeProvId] = useState("");
+  const [treePrefId, setTreePrefId] = useState("");
+  const [treeCountyId, setTreeCountyId] = useState("");
+  const treeProvsLoad = useLoad("/regions/children?level=province&limit=100");
+  const treeProvChildrenLoad = useLoad(treeProvId ? `/regions/children?parent_id=${treeProvId}&limit=200` : null);
+  const treePrefChildrenLoad = useLoad(treePrefId ? `/regions/children?parent_id=${treePrefId}&limit=200` : null);
+  const treeCountyChildrenLoad = useLoad(treeCountyId ? `/regions/children?parent_id=${treeCountyId}&limit=200` : null);
+  const treeProvs: Row[] = treeProvsLoad.data?.items ?? [];
+  const treeProvChildren: Row[] = treeProvChildrenLoad.data?.items ?? [];
+  const treePrefs = treeProvChildren.filter((x) => x.level === "prefecture");
+  const directProvCounties = treeProvChildren.filter((x) => x.level === "county");
+  const treePrefChildren: Row[] = treePrefChildrenLoad.data?.items ?? [];
+  const treeCounties = treePrefId ? treePrefChildren.filter((x) => x.level === "county") : directProvCounties;
+  const directPrefTownships = treePrefId ? treePrefChildren.filter((x) => x.level === "township") : [];
+  const treeTownships: Row[] = treeCountyId ? (treeCountyChildrenLoad.data?.items ?? []) : directPrefTownships;
   const {data,error,reload} = useLoad(id ? "/regions/" + id : null);
   const [edit, open] = useState<Row>();
   const trail = (r: Row) => <button key={r.id} className="button sm" type="button" onClick={()=>set(r.id)}>{r.name_zh} · {r.official_code}</button>;
   const close = () => {open(undefined); reload();};
-  return <Panel title={l("区划检索与别名","Region lookup and aliases")} subtitle={l("检索当前发布版本。别名用于搜索匹配，不改变原始地址快照。","Search the published version. Aliases do not rewrite address snapshots.")}>
+  return <Panel title={l("区划四级级联浏览器与别名治理","4-Level Region Browser, Lookup & Aliases")} subtitle={l("按省、市、区县、乡镇四级联查或关键词检索当前生效版本；别名仅用于搜索匹配，不改变历史地址快照。","Browse province -> city -> county -> township hierarchy or search the active version. Aliases do not rewrite historical address snapshots.")}>
+    <div className="grid cols4" style={{marginBottom:12}}>
+      <label>{l("1. 省 / 直辖市 / 特别行政区","1. Province / Region")}
+        <select value={treeProvId} onChange={e=>{const v=e.target.value; setTreeProvId(v); setTreePrefId(""); setTreeCountyId(""); if(v) set(v);}}>
+          <option value="">{l("选择省级区划","Select province")} ({treeProvs.length})</option>
+          {treeProvs.map(r=><option key={r.id} value={r.id}>{r.name_zh} · {r.official_code}</option>)}
+        </select>
+      </label>
+      <label>{l("2. 地市 / 州 / 盟","2. Prefecture / City")}
+        <select value={treePrefId} disabled={!treeProvId || treePrefs.length===0} onChange={e=>{const v=e.target.value; setTreePrefId(v); setTreeCountyId(""); if(v) set(v);}}>
+          <option value="">{treePrefs.length===0 && treeProvId ? l("直辖/省直辖县级","Direct / Province-admin") : `${l("选择地市","Select city")} (${treePrefs.length})`}</option>
+          {treePrefs.map(r=><option key={r.id} value={r.id}>{r.name_zh} · {r.official_code}</option>)}
+        </select>
+      </label>
+      <label>{l("3. 区 / 县 / 县级市","3. County / District")}
+        <select value={treeCountyId} disabled={!treeProvId || treeCounties.length===0} onChange={e=>{const v=e.target.value; setTreeCountyId(v); if(v) set(v);}}>
+          <option value="">{treeCounties.length===0 && treePrefId ? l("地市直辖乡镇","City-direct townships") : `${l("选择区县","Select county")} (${treeCounties.length})`}</option>
+          {treeCounties.map(r=><option key={r.id} value={r.id}>{r.name_zh} · {r.official_code}</option>)}
+        </select>
+      </label>
+      <label>{l("4. 乡镇 / 街道","4. Township / Street")}
+        <select value={treeTownships.some(r=>r.id===id)?id:""} disabled={treeTownships.length===0} onChange={e=>{if(e.target.value) set(e.target.value);}}>
+          <option value="">{`${l("选择乡镇/街道","Select township/street")} (${treeTownships.length})`}</option>
+          {treeTownships.map(r=><option key={r.id} value={r.id}>{r.name_zh} · {r.official_code}</option>)}
+        </select>
+      </label>
+    </div>
     <RegionPicker onSelect={r=>set(r?.id || "")}/>
     {error && <ErrorBlock error={error}/>}
     {id && data && <>
@@ -106,6 +147,8 @@ export function RegionAdministration({actor}: {actor:Row}) {
   const [edit, open] = useState<Row>();
   const [result, notify] = useState("");
   const [reauth,setReauth] = useState(false);
+  const [seedBusy, setSeedBusy] = useState(false);
+  const [seedErr, setSeedErr] = useState("");
   const refresh = () => { versions.reload(); overview.reload(); };
   const save: Save = async (path, body, key, message) => {
     try {
@@ -121,6 +164,32 @@ export function RegionAdministration({actor}: {actor:Row}) {
       throw error;
     }
   };
+  async function seedBundledNationalDataset() {
+    setSeedBusy(true);
+    setSeedErr("");
+    notify("");
+    try {
+      const res = await request(base+"/seed-bundled","POST",{},crypto.randomUUID());
+      setReauth(false);
+      refresh();
+      if (res?.skipped) {
+        notify(l("内置全量四级行政区划库（mca-pcc-2026.10）已存在。", "Bundled 4-level national region dataset (mca-pcc-2026.10) is already loaded."));
+      } else {
+        const c = res?.counts ?? {};
+        notify(
+          l(
+            `已导入国标四级区划（省级 ${c.provinces ?? 34} / 地市 ${c.prefectures ?? 333} / 区县 ${c.counties ?? 2873} / 乡镇 ${c.townships ?? 38930}），状态：${res?.status === "active" ? "已激活生效" : "待另一管理员复核激活"}。`,
+            `Loaded 4-level national dataset (${c.provinces ?? 34} provinces, ${c.prefectures ?? 333} cities, ${c.counties ?? 2873} counties, ${c.townships ?? 38930} townships); status: ${res?.status === "active" ? "active" : "staged for independent review"}.`,
+          ),
+        );
+      }
+    } catch (error) {
+      if (error instanceof RequestError && (error.status===401 || error.code==="STAFF_REAUTH_REQUIRED")) setReauth(true);
+      setSeedErr(error instanceof Error ? error.message : l("导入内置四级区划库失败。","Failed to load bundled 4-level region dataset."));
+    } finally {
+      setSeedBusy(false);
+    }
+  }
   const state = (code:string)=> ({
     staged:l("待独立审核","Pending review"),active:l("已生效","Active"),superseded:l("已被替换","Superseded"),rolled_back:l("已回退","Rolled back"),
   } as Record<string,string>)[code] || code;
@@ -139,9 +208,15 @@ export function RegionAdministration({actor}: {actor:Row}) {
     <div className="page-head row"><div><h1>{l("行政区划与地址版本","Regions and address versions")}</h1>
       <p>{l("导入、审核与切换分离。新地址按生效版本校验，已锁定快照保留原路径。","An independent reviewer activates datasets. Existing address snapshots keep their original path.")}</p></div>
       <div className="actions"><Link className="button" href="/admin/warehouses">{l("自营仓库","Warehouses")}</Link>
+        {actor.roles.includes("super_admin") && current?.version_code !== "mca-pcc-2026.10" && (
+          <button type="button" className="button" disabled={seedBusy} onClick={() => void seedBundledNationalDataset()}>
+            {seedBusy ? l("正在导入 42,170 条区划…","Loading 42,170 regions…") : l("一键导入内置国标四级全量库","Load Bundled 4-Level National DB")}
+          </button>
+        )}
         <button className="button primary" onClick={()=>open({})}>{l("导入候选版本","Import candidate")}</button></div>
     </div>
     {result && <p role="status" className="notice success">{result}</p>}
+    {seedErr && <ErrorBlock error={seedErr}/>}
     {reauth && authNote}
     {error ? <><ErrorBlock error={error}/><button className="button" onClick={refresh}>{l("重新读取","Retry")}</button></> :
       !versions.data || !overview.data ? <p role="status">{l("正在读取区划版本…","Loading versions…")}</p> : <>

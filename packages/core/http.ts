@@ -25,6 +25,7 @@ import { changeStaffPassword, lockStaffControlSession, staffPasswordChangeSchema
 import { acceptStaffInvitation, createAndInviteStaff, getStaffDetail, listStaffDirectory, offboardStaffAccount, previewStaffInvitation, resendStaffInvitation, revokeAllStaffSessions, revokeStaffInvitation, staffAcceptInviteSchema, staffInviteSchema, staffOffboardSchema, startStaffInvitationMfa } from "./staff-lifecycle";
 import { rbacRevisionSchema, rbacRevisionDecisionSchema, writeRoleRevision, writeLegacyRbac, type LegacyRbacMutation, computeEffectiveStaffPermissions, listRbacRoles, previewRbacRoleImpact, rbacAssignmentSchema, rbacRoleDraftSchema } from "./rbac-admin";
 import { createAddressSnapshot, createAddressSnapshotSchema, createRegionAlias, getActiveRegionOverview, getAddressSnapshot, getRegionDetail, importRegionDatasetDraft, listRegionChildren, listRegionDatasetVersions, parseChineseAddress, parseChineseAddressSchema, publishRegionDatasetVersion, regionAliasCreateSchema, regionChildrenQuerySchema, admitRegionImport, readRegionImport, regionPathValidateSchema, regionSearchQuerySchema, revokeRegionAlias, rollbackRegionDatasetVersion, searchRegions, validateRegionPath } from "./regions";
+import { seedAuthoritativeChinaRegions } from "./regions-seed";
 import { adjustConsumableStock, archiveWarehouse, batchCreateWarehouseBins, binGovernanceSchema, consumableAdjustSchema, consumableCreateSchema, containerCreateSchema, containerMoveSchema, createAndDispatchTransfer, createPackagingConsumable, createWarehouse, createWarehouseContainer, createWarehouseZone, getWarehouseDetail, listPackagingConsumables, listWarehouses, locationReserveSchema, moveOrNestContainer, previewWarehouseDeactivationImpact, receiveWarehouseTransfer, recommendEmptyLocations, recommendLocationsQuerySchema, releaseLocationReservation, reserveLocationSpace, transferDispatchSchema, transferReceiveSchema, updateBinGovernance, updateWarehouseControls, warehouseBinBatchSchema, warehouseControlsSchema, warehouseCreateSchema, warehouseZoneCreateSchema } from "./warehouses";
 import { claimDeviceLease, createWorkstation, decideDeviceAuthorization, deviceAccessPolicySchema, deviceCalibrationOrFaultSchema, deviceDecisionSchema, deviceHeartbeat, deviceHeartbeatSchema, deviceLeaseClaimSchema, devicePreregisterSchema, deviceRequestSchema, deviceRevokeSchema, evaluateServiceSellability, getDeviceAccessPolicy, grantOrUpdateSkill, listDeviceAuthRequests, listDevices, listInspectorSkills, listStaffOwnNotifications, listWorkstations, markStaffNotificationRead, preregisterDevice, recordDeviceCalibrationOrFault, releaseDeviceLease, requestDeviceAuthorization, revokeDevice, revokeSkillGrant, sellabilityQuerySchema, setDeviceAccessPolicy, skillGrantSchema, skillRevokeSchema, updateWorkstationStatus, workstationCreateSchema, workstationStatusSchema } from "./workstations-devices";
 import { shiftHandover } from "./shift-handover";
@@ -3174,6 +3175,18 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     const body=await readRegionImport(req);
     return json(await transaction(db=>idempotent(db,a.id+":"+path,key,body,
       ()=>importRegionDatasetDraft(db,a,body,sessionHash))),201);
+  }
+  if(method==="POST" && path==="/staff/admin/regions/seed-bundled") {
+    csrf(req);
+    const a=actorRequired(actor), key=idSchema.parse(req.headers.get("idempotency-key")), sessionHash=hash(getCookie(req,"session"));
+    return json(await transaction(async db=>{
+      await admitRegionImport(db,a,sessionHash);
+      return idempotent(db,a.id+":"+path,key,{includeTownships:true},async()=>{
+        const res=await seedAuthoritativeChinaRegions(db,{includeTownships:true,startedByUserId:a.id});
+        await audit(db,a,"region_bundled_dataset_seeded","region_dataset_versions",res.version_id,res);
+        return res;
+      });
+    }),201);
   }
   const regionPubMatch=path.match(/^\/staff\/admin\/regions\/versions\/([a-f0-9-]{36})\/publish$/i);
   if(method==="POST" && regionPubMatch) {

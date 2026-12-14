@@ -34,14 +34,20 @@ export function PublicShippingCalculator() {
   const [provinceId, setProvinceId] = useState("");
   const [prefectureId, setPrefectureId] = useState("");
   const [countyId, setCountyId] = useState("");
+  const [townshipId, setTownshipId] = useState("");
   const provincesLoad = useLoad("/regions/children?level=province&limit=100");
-  const provinceChildrenLoad = useLoad(provinceId ? `/regions/children?parent_id=${provinceId}&limit=100` : null);
-  const countiesLoad = useLoad(prefectureId ? `/regions/children?parent_id=${prefectureId}&limit=100` : null);
+  const provinceChildrenLoad = useLoad(provinceId ? `/regions/children?parent_id=${provinceId}&limit=200` : null);
+  const countiesLoad = useLoad(prefectureId ? `/regions/children?parent_id=${prefectureId}&limit=200` : null);
+  const townshipsLoad = useLoad(countyId ? `/regions/children?parent_id=${countyId}&limit=200` : null);
 
   const directChildren: Row[] = provinceChildrenLoad.data?.items ?? [];
   const prefectureList = directChildren.filter((x) => x.level === "prefecture");
   const directCountyList = directChildren.filter((x) => x.level === "county");
-  const countyList: Row[] = prefectureId ? (countiesLoad.data?.items ?? []) : directCountyList;
+  const prefChildren: Row[] = countiesLoad.data?.items ?? [];
+  const subCountyList = prefChildren.filter((x) => x.level === "county");
+  const directPrefTownshipList = prefChildren.filter((x) => x.level === "township");
+  const countyList: Row[] = prefectureId ? subCountyList : directCountyList;
+  const townshipList: Row[] = countyId ? (townshipsLoad.data?.items ?? []) : (prefectureId ? directPrefTownshipList : []);
 
   const [weightKg, setWeightKg] = useState("1.5");
   const [lengthCm, setLengthCm] = useState("40");
@@ -80,6 +86,7 @@ export function PublicShippingCalculator() {
         province_id: provinceId || undefined,
         prefecture_id: prefectureId || undefined,
         county_id: countyId || undefined,
+        township_id: townshipId || undefined,
         parcels,
       });
       setResult(out);
@@ -133,7 +140,7 @@ export function PublicShippingCalculator() {
           </label>
         </div>
 
-        <div className="grid three">
+        <div className="grid cols4">
           <label>
             {isZh ? "省份 / 直辖市" : "Province"}
             <select
@@ -142,6 +149,7 @@ export function PublicShippingCalculator() {
                 setProvinceId(e.target.value);
                 setPrefectureId("");
                 setCountyId("");
+                setTownshipId("");
               }}
             >
               <option value="">{isZh ? "请选择省份" : "Select province"}</option>
@@ -159,6 +167,7 @@ export function PublicShippingCalculator() {
               onChange={(e) => {
                 setPrefectureId(e.target.value);
                 setCountyId("");
+                setTownshipId("");
               }}
             >
               <option value="">
@@ -177,10 +186,27 @@ export function PublicShippingCalculator() {
             <select
               value={countyId}
               disabled={!provinceId || (prefectureList.length > 0 && !prefectureId) || countyList.length === 0}
-              onChange={(e) => setCountyId(e.target.value)}
+              onChange={(e) => {
+                setCountyId(e.target.value);
+                setTownshipId("");
+              }}
             >
-              <option value="">{isZh ? "请选择区县" : "Select district/county"}</option>
+              <option value="">{countyList.length === 0 && prefectureId ? (isZh ? "直筒子市无区县层级" : "No county tier") : (isZh ? "请选择区县" : "Select district/county")}</option>
               {countyList.map((r: Row) => (
+                <option key={r.id} value={r.id}>{isZh ? r.name_zh : `${r.name_en} (${r.name_zh})`}</option>
+              ))}
+            </select>
+          </label>
+
+          <label>
+            {isZh ? "乡镇 / 街道（选填）" : "Township / Street (Opt.)"}
+            <select
+              value={townshipId}
+              disabled={!provinceId || townshipList.length === 0}
+              onChange={(e) => setTownshipId(e.target.value)}
+            >
+              <option value="">{isZh ? "请选择乡镇/街道" : "Select township/street"}</option>
+              {townshipList.map((r: Row) => (
                 <option key={r.id} value={r.id}>{isZh ? r.name_zh : `${r.name_en} (${r.name_zh})`}</option>
               ))}
             </select>
