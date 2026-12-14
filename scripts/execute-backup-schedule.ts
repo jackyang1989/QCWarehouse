@@ -137,10 +137,10 @@ async function archive(db: DB, run: Registration, source: URL, pool: pg.Pool) {
     "BACKUP_POLICY_MISMATCH", "Run no longer matches the selected independent backup policy.", 409);
   const envelope = backupEnvelope(run.encryption_key_version);
   const target = await resolveConfiguredReadProvider(db, { storage_instance_id: policy.backup_target_instance_id, storage_provider_key: "" });
-  guard(target && target.instance.lifecycle_state === "active" && target.instance.storage_role === "independent_backup"
+  guard(target?.instance && target.instance.lifecycle_state === "active" && target.instance.storage_role === "independent_backup"
     && target.instance.visibility_scope === "private_evidence" && target.instance.allow_new_writes,
     "BACKUP_INDEPENDENT_STORAGE_REQUIRED", "Active writable independent private storage required.", 422);
-  const storage = target.instance;
+  const storage = target!.instance!;
   const primary = await one<{ distinct_copy: boolean }>(db,
     `SELECT EXISTS (SELECT 1 FROM storage_instances WHERE storage_role='primary' AND lifecycle_state='active'
         AND environment=$1 AND visibility_scope='private_evidence') AND NOT EXISTS
@@ -187,7 +187,7 @@ async function archive(db: DB, run: Registration, source: URL, pool: pg.Pool) {
       guard(Number.isSafeInteger(size) && size >= 0 && size <= archiveLimit && row.verified_sha256,
         "BACKUP_OBJECT_UNVERIFIED", "A source object is oversized or lacks a digest.", 422);
       const provider = await resolveConfiguredReadProvider(db, row);
-      guard(provider && provider.instance.environment === storage.environment && provider.instance.bucket === row.bucket &&
+      guard(provider?.instance && provider.instance.environment === storage.environment && provider.instance.bucket === row.bucket &&
         provider.instance.bucket !== storage.bucket, "BACKUP_OBJECT_UNVERIFIED", "Source storage identity mismatch.", 422);
       const bytes = await readBounded((await provider.provider.getObjectStream(row.object_key)).body, size);
       guard(bytes.length === size && digest(bytes) === row.verified_sha256,

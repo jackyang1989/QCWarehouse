@@ -4,6 +4,7 @@ import { isIP } from "node:net";
 import { guard } from "./common";
 
 export type ObjectStorageProviderType = "cloudflare_r2" | "amazon_s3" | "backblaze_b2" | "generic_s3";
+export type StorageProviderKind = ObjectStorageProviderType | "local_filesystem";
 export type AddressingStyle = "path" | "virtual_hosted";
 
 export interface ObjectStorageCapabilityEntry {
@@ -22,6 +23,19 @@ export interface ObjectStorageCapabilityEntry {
   icp_required: false;
   verification_status: "contract_verified_pending_live_account";
 }
+
+export const LOCAL_FILESYSTEM_CAPABILITY = {
+  provider_type: "local_filesystem" as const,
+  display_name: "Controlled Private Local Persistence Directory (Single-Instance Default)",
+  single_instance_only: true,
+  no_public_static_exposure: true,
+  presigned_put_get: "signed_local_transfer" as const,
+  multipart_upload: "supported" as const,
+  range_reads: "supported" as const,
+  sha256_checksum: "supported" as const,
+  path_traversal_guard: "strict" as const,
+  icp_required: false as const,
+};
 
 export const STORAGE_PROVIDER_CAPABILITIES: Record<ObjectStorageProviderType, ObjectStorageCapabilityEntry> = {
   cloudflare_r2: {
@@ -130,7 +144,7 @@ export interface UploadedPartInfo {
 
 export interface ObjectStorageProvider {
   readonly providerKey: string;
-  readonly providerType: ObjectStorageProviderType;
+  readonly providerType: StorageProviderKind;
   readonly bucket: string;
   putObject(key: string, body: Uint8Array, contentType: string, options?: { ifAbsent: true }): Promise<{ etag: string | null; versionId: string | null }>;
   headObject(key: string): Promise<HeadObjectResult>;
@@ -257,12 +271,47 @@ export function assertSafeStorageEndpoint(
   return parsed;
 }
 
-export function assertProductionStorageAllowed(runtimeStorageConfigured: boolean): void {
-  if (process.env.NODE_ENV === "production" && process.env.QCW_DEMO !== "1" && !runtimeStorageConfigured) {
+export function assertProductionStorageAllowed(
+  runtimeStorageConfigured: boolean,
+  options?: {
+    localPersistentDir?: string | null;
+    externalStorageEnabled?: boolean;
+    multiInstance?: boolean;
+  },
+): void {
+  const isProd = process.env.NODE_ENV === "production" && process.env.QCW_DEMO !== "1";
+  const multiInstance = options?.multiInstance ?? (process.env.QCW_MULTI_INSTANCE === "1");
+  if (multiInstance && !runtimeStorageConfigured) {
+    guard(
+      false,
+      "MULTI_INSTANCE_REQUIRES_EXTERNAL_STORAGE",
+      "Multi-instance horizontal scaling requires an active verified external object storage provider (R2/S3); controlled local disk mode is single-instance only.",
+      503,
+    );
+  }
+  if (isProd && !runtimeStorageConfigured) {
+    if (options?.externalStorageEnabled) {
+      guard(
+        false,
+        "PRODUCTION_OBJECT_STORAGE_REQUIRED",
+        "External object storage is enabled without a verified active provider; silent fallback to local disk is prohibited.",
+        503,
+      );
+    }
+    const localDir = (options?.localPersistentDir ?? process.env.QCW_LOCAL_STORAGE_DIR ?? "").trim();
+    const localValid =
+      localDir.length > 0 &&
+      !localDir.includes("\0") &&
+      localDir.startsWith("/") &&
+      localDir !== "/" &&
+      !localDir.startsWith(`${process.cwd()}/`);
+    if (localValid) {
+      return;
+    }
     guard(
       false,
       "PRODUCTION_OBJECT_STORAGE_REQUIRED",
-      "Production environment requires a verified external object storage provider; permanent local disk or BYTEA storage is prohibited.",
+      "Production environment requires either a verified external object storage provider or a controlled private local persistence directory (QCW_LOCAL_STORAGE_DIR outside repository/public directories); BYTEA storage is prohibited.",
       503,
     );
   }

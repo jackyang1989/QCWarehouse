@@ -9,6 +9,7 @@ import {
   assertProductionStorageAllowed,
   assertSafeStorageEndpoint,
   assertSafeStorageEndpointDns,
+  LOCAL_FILESYSTEM_CAPABILITY,
   runStorageCapabilityProbe,
   S3CompatibleStorageProvider,
   STORAGE_PROVIDER_CAPABILITIES,
@@ -16,6 +17,15 @@ import {
   type ObjectStorageProvider,
   type ObjectStorageProviderType,
 } from "./object-storage";
+import {
+  DEFAULT_LOCAL_DISK_THRESHOLDS,
+  inspectLocalStorageDisk,
+  LOCAL_STORAGE_BUCKET,
+  LOCAL_STORAGE_PROVIDER_KEY,
+  LocalFilesystemProvider,
+  resolveValidatedLocalStorageRoot,
+  runLocalStorageProbe,
+} from "./local-object-storage";
 
 export type StorageRole =
   | "primary"
@@ -293,7 +303,19 @@ export const switchPrimaryStorageSchema = z.object({
 export const createMigrationJobSchema = z.object({
   target_instance_id: z.uuid(),
   batch_size: z.number().int().min(1).max(200).default(20),
+  source_kind: z.enum(["legacy_private_files", "local_filesystem"]).default("legacy_private_files"),
 });
+
+export const updateStorageRuntimeSettingsSchema = z.object({
+  external_storage_enabled: z.boolean().optional(),
+  local_warning_free_pct: z.coerce.number().gt(0).lt(100).optional(),
+  local_critical_free_pct: z.coerce.number().gt(0).lt(100).optional(),
+  local_warning_free_mb: z.coerce.number().int().min(64).max(10_000_000).optional(),
+  local_critical_free_mb: z.coerce.number().int().min(16).max(5_000_000).optional(),
+  reason: z.string().trim().min(6).max(400).optional(),
+});
+
+const STORAGE_RUNTIME_SETTINGS_AUDIT_ID = "00000000-0000-0000-0000-000000000185";
 
 export const runMigrationBatchSchema = z.object({
   max_items: z.number().int().min(1).max(200).optional(),
@@ -428,6 +450,232 @@ function providerFromRowAndCreds(
   });
 }
 
+export interface StorageRuntimeSettingsRow {
+  external_storage_enabled: boolean;
+  local_warning_free_pct: number;
+  local_critical_free_pct: number;
+  local_warning_free_mb: number;
+  local_critical_free_mb: number;
+  updated_at: string | null;
+}
+
+export async function getStorageRuntimeSettings(db: Pick<DB, "query">): Promise<StorageRuntimeSettingsRow> {
+  try {
+    const res = await db.query<{
+      external_storage_enabled: boolean;
+      local_warning_free_pct: string | number;
+      local_critical_free_pct: string | number;
+      local_warning_free_mb: number;
+      local_critical_free_mb: number;
+      updated_at: string;
+    }>(
+      `select external_storage_enabled, local_warning_free_pct, local_critical_free_pct,
+              local_warning_free_mb, local_critical_free_mb, updated_at
+       from storage_runtime_settings where id = true limit 1`,
+    );
+    const row = res.rows[0];
+    if (row) {
+      return {
+        external_storage_enabled: Boolean(row.external_storage_enabled),
+        local_warning_free_pct: Number(row.local_warning_free_pct),
+        local_critical_free_pct: Number(row.local_critical_free_pct),
+        local_warning_free_mb: Number(row.local_warning_free_mb),
+        local_critical_free_mb: Number(row.local_critical_free_mb),
+        updated_at: row.updated_at,
+      };
+    }
+  } catch (err) {
+    if ((err as { code?: string })?.code !== "42P01") throw err;
+  }
+  return {
+    external_storage_enabled: false,
+    local_warning_free_pct: DEFAULT_LOCAL_DISK_THRESHOLDS.warningFreePct,
+    local_critical_free_pct: DEFAULT_LOCAL_DISK_THRESHOLDS.criticalFreePct,
+    local_warning_free_mb: DEFAULT_LOCAL_DISK_THRESHOLDS.warningFreeMb,
+    local_critical_free_mb: DEFAULT_LOCAL_DISK_THRESHOLDS.criticalFreeMb,
+    updated_at: null,
+  };
+}
+
+export async function getStorageRuntimeSettingsWithLocalStatus(db: DB, actor: Actor) {
+  role(actor, ...STORAGE_READ_ROLES);
+  const settings = await getStorageRuntimeSettings(db);
+  const localRoot = resolveValidatedLocalStorageRoot(undefined, { allowTempRootForTest: true });
+  const disk = inspectLocalStorageDisk(localRoot, {
+    warningFreePct: settings.local_warning_free_pct,
+    criticalFreePct: settings.local_critical_free_pct,
+    warningFreeMb: settings.local_warning_free_mb,
+    criticalFreeMb: settings.local_critical_free_mb,
+  });
+  const localObjStats = await one<{
+    ready_count: number;
+    ready_bytes: string;
+    pending_migration_count: number;
+  }>(
+    db,
+    `select count(*) filter (where storage_provider_key = $1 and status = 'ready')::int as ready_count,
+            coalesce(sum(size_bytes) filter (where storage_provider_key = $1 and status = 'ready'), 0)::text as ready_bytes,
+            count(*) filter (where storage_provider_key = $1 and status = 'ready' and not exists (
+              select 1 from storage_migration_items mi
+              where mi.source_table = 'storage_objects' and mi.source_object_id = storage_objects.id and mi.status = 'verified'
+            ))::int as pending_migration_count
+     from storage_objects`,
+    [LOCAL_STORAGE_PROVIDER_KEY],
+  );
+  const hasActiveExternal = Boolean(
+    (
+      await db.query(
+        `select 1 from storage_instances
+         where visibility_scope = 'private_evidence' and lifecycle_state = 'active'
+           and allow_new_writes = true and health_status = 'verified' limit 1`,
+      )
+    ).rowCount,
+  );
+  const multiInstanceEnv = process.env.QCW_MULTI_INSTANCE === "1";
+  const effectiveMode: "external_object_storage" | "local_filesystem" | "unconfigured" = settings.external_storage_enabled || hasActiveExternal
+    ? "external_object_storage"
+    : disk.configured && disk.writable
+      ? "local_filesystem"
+      : "unconfigured";
+
+  return {
+    runtime_settings: settings,
+    effective_mode: effectiveMode,
+    multi_instance_enabled: multiInstanceEnv,
+    multi_instance_ready: !multiInstanceEnv || hasActiveExternal,
+    local_storage: {
+      capability: LOCAL_FILESYSTEM_CAPABILITY,
+      provider_key: LOCAL_STORAGE_PROVIDER_KEY,
+      bucket: LOCAL_STORAGE_BUCKET,
+      single_instance_only: true,
+      backup_notice_zh: "受控私有本地目录位于代码/构建/public 目录之外，仅限单实例部署且须纳入服务器定期备份；多实例横向扩容前必须启用 R2/S3。",
+      backup_notice_en: "Controlled private local directory resides outside code/build/public dirs; single-instance only, must be included in server backups; enable R2/S3 before multi-instance scaling.",
+      ...disk,
+      ...localObjStats,
+    },
+  };
+}
+
+export async function updateStorageRuntimeSettings(
+  db: DB,
+  actor: Actor,
+  sessionHash: string,
+  rawBody: Record<string, unknown>,
+) {
+  role(actor, "super_admin");
+  await requireStaffMfa(db, actor, sessionHash, 15);
+  const input = updateStorageRuntimeSettingsSchema.parse(rawBody);
+  const current = await getStorageRuntimeSettings(db);
+
+  const nextWarningPct = input.local_warning_free_pct ?? current.local_warning_free_pct;
+  const nextCriticalPct = input.local_critical_free_pct ?? current.local_critical_free_pct;
+  const nextWarningMb = input.local_warning_free_mb ?? current.local_warning_free_mb;
+  const nextCriticalMb = input.local_critical_free_mb ?? current.local_critical_free_mb;
+  guard(
+    nextCriticalPct < nextWarningPct && nextCriticalMb < nextWarningMb,
+    "INVALID_WATERMARK_THRESHOLDS",
+    "Critical free-space thresholds must be strictly lower than warning thresholds.",
+    422,
+  );
+
+  const nextExternal = input.external_storage_enabled ?? current.external_storage_enabled;
+  if (nextExternal === true && !current.external_storage_enabled) {
+    const activeExternal = (
+      await db.query<{ id: string }>(
+        `select id from storage_instances
+         where visibility_scope = 'private_evidence' and lifecycle_state = 'active'
+           and allow_new_writes = true and health_status = 'verified'
+         order by updated_at desc limit 1`,
+      )
+    ).rows[0];
+    guard(
+      activeExternal && (await resolveInstanceCredentials(db, activeExternal.id)),
+      "EXTERNAL_STORAGE_NOT_READY",
+      "Cannot enable external object storage without a verified, active primary private_evidence instance with valid credentials.",
+      409,
+    );
+  }
+  if (nextExternal === false && current.external_storage_enabled) {
+    guard(
+      Boolean(input.reason && input.reason.trim().length >= 6),
+      "REASON_REQUIRED",
+      "Disabling external object storage requires an audit reason (min 6 chars).",
+      422,
+    );
+    guard(
+      process.env.QCW_MULTI_INSTANCE !== "1",
+      "MULTI_INSTANCE_REQUIRES_EXTERNAL_STORAGE",
+      "Cannot switch to single-instance local filesystem while QCW_MULTI_INSTANCE=1.",
+      409,
+    );
+    if (isLiveStrictMode()) {
+      guard(
+        Boolean(resolveValidatedLocalStorageRoot()),
+        "LOCAL_STORAGE_UNCONFIGURED",
+        "Cannot switch off external storage in live mode without a validated QCW_LOCAL_STORAGE_DIR.",
+        409,
+      );
+    }
+  }
+
+  await db.query(
+    `insert into storage_runtime_settings (
+       id, external_storage_enabled, local_warning_free_pct, local_critical_free_pct,
+       local_warning_free_mb, local_critical_free_mb, updated_by, updated_at
+     ) values (true, $1, $2, $3, $4, $5, $6, now())
+     on conflict (id) do update set
+       external_storage_enabled = excluded.external_storage_enabled,
+       local_warning_free_pct = excluded.local_warning_free_pct,
+       local_critical_free_pct = excluded.local_critical_free_pct,
+       local_warning_free_mb = excluded.local_warning_free_mb,
+       local_critical_free_mb = excluded.local_critical_free_mb,
+       updated_by = excluded.updated_by,
+       updated_at = now()`,
+    [nextExternal, nextWarningPct, nextCriticalPct, nextWarningMb, nextCriticalMb, actor.id],
+  );
+
+  await audit(db, actor, "storage_runtime_settings_updated", "storage_runtime_settings", STORAGE_RUNTIME_SETTINGS_AUDIT_ID, {
+    previous_external_storage_enabled: current.external_storage_enabled,
+    external_storage_enabled: nextExternal,
+    local_warning_free_pct: nextWarningPct,
+    local_critical_free_pct: nextCriticalPct,
+    local_warning_free_mb: nextWarningMb,
+    local_critical_free_mb: nextCriticalMb,
+    reason: input.reason ?? null,
+  });
+
+  return getStorageRuntimeSettingsWithLocalStatus(db, actor);
+}
+
+export async function probeLocalStorageEndpoint(db: DB, actor: Actor, sessionHash: string) {
+  role(actor, "super_admin");
+  await requireStaffMfa(db, actor, sessionHash, 15);
+  const settings = await getStorageRuntimeSettings(db);
+  const root = resolveValidatedLocalStorageRoot(undefined, { allowTempRootForTest: true });
+  guard(
+    root,
+    "LOCAL_STORAGE_UNCONFIGURED",
+    "QCW_LOCAL_STORAGE_DIR is not configured.",
+    422,
+  );
+  const provider = new LocalFilesystemProvider(root, { allowTempRootForTest: true });
+  const probe = await runLocalStorageProbe(provider, {
+    diskThresholds: {
+      warningFreePct: settings.local_warning_free_pct,
+      criticalFreePct: settings.local_critical_free_pct,
+      warningFreeMb: settings.local_warning_free_mb,
+      criticalFreeMb: settings.local_critical_free_mb,
+    },
+  });
+  await audit(db, actor, "storage_local_probed", "storage_runtime_settings", STORAGE_RUNTIME_SETTINGS_AUDIT_ID, {
+    ok: probe.ok,
+    watermark_status: probe.disk.watermark_status,
+    free_mb: probe.disk.free_mb,
+    free_pct: probe.disk.free_pct,
+  });
+  return probe;
+}
+
 export async function listStorageInstances(db: DB, actor: Actor) {
   role(actor, ...STORAGE_READ_ROLES);
   const instances = (
@@ -473,10 +721,17 @@ export async function listStorageInstances(db: DB, actor: Actor) {
     byInstance.set(s.instance_id, list);
   }
   const usage = await getStorageUsageMetrics(db, actor);
+  const runtimeOverview = await getStorageRuntimeSettingsWithLocalStatus(db, actor);
 
   return {
     presets: Object.values(STORAGE_PROVIDER_PRESETS),
     capabilities: Object.values(STORAGE_PROVIDER_CAPABILITIES),
+    local_capability: LOCAL_FILESYSTEM_CAPABILITY,
+    runtime_settings: runtimeOverview.runtime_settings,
+    effective_mode: runtimeOverview.effective_mode,
+    multi_instance_enabled: runtimeOverview.multi_instance_enabled,
+    multi_instance_ready: runtimeOverview.multi_instance_ready,
+    local_storage: runtimeOverview.local_storage,
     instances: instances.map((inst) => ({
       ...inst,
       secrets: byInstance.get(inst.id) ?? [],
@@ -1465,7 +1720,8 @@ export async function switchPrimaryStorageInstance(
 
 export interface ResolvedStorageTarget {
   provider: ObjectStorageProvider;
-  instance: StorageInstanceRow;
+  instance: StorageInstanceRow | null;
+  effectiveObjectKey?: string;
 }
 
 function isLiveStrictMode(): boolean {
@@ -1493,6 +1749,7 @@ export async function resolveConfiguredWriteProvider(
 ): Promise<ResolvedStorageTarget | null> {
   const strictLive = isLiveStrictMode();
   const envFilter = strictLive ? "live" : options.preferredEnvironment ?? null;
+  const runtimeSettings = await getStorageRuntimeSettings(db);
 
   const rows = (
     await db.query<StorageInstanceRow>(
@@ -1538,17 +1795,48 @@ export async function resolveConfiguredWriteProvider(
   const ordered = [...purposeMatched, ...activeCandidates.filter((r) => !purposeMatched.includes(r))];
 
   if (ordered.length === 0) {
-    if (strictLive) {
-      assertProductionStorageAllowed(false);
-    }
     const anyForScope = await hasConfiguredStorageInstances(db, options.visibilityScope);
-    if (anyForScope) {
-      guard(
-        false,
-        "OBJECT_STORAGE_UNAVAILABLE",
-        `No active writable '${options.visibilityScope}' object storage instance is enabled.`,
-        503,
-      );
+    // Redline 4: once external storage is enabled (or an external instance was configured), NEVER silently fall back to local disk.
+    if (runtimeSettings.external_storage_enabled || anyForScope) {
+      if (strictLive) {
+        assertProductionStorageAllowed(false, { externalStorageEnabled: true });
+      }
+      if (anyForScope || runtimeSettings.external_storage_enabled) {
+        guard(
+          false,
+          "OBJECT_STORAGE_UNAVAILABLE",
+          `No active writable '${options.visibilityScope}' object storage instance is enabled; silent fallback to local disk is prohibited.`,
+          503,
+        );
+      }
+    }
+
+    if (options.visibilityScope === "private_evidence") {
+      const localRoot = resolveValidatedLocalStorageRoot(undefined, { allowTempRootForTest: true });
+      if (localRoot) {
+        if (process.env.QCW_MULTI_INSTANCE === "1") {
+          guard(
+            false,
+            "MULTI_INSTANCE_REQUIRES_EXTERNAL_STORAGE",
+            "Multi-instance deployment requires an active verified external object storage provider (R2/S3); local filesystem mode is single-instance only.",
+            503,
+          );
+        }
+        const disk = inspectLocalStorageDisk(localRoot, {
+          warningFreePct: runtimeSettings.local_warning_free_pct,
+          criticalFreePct: runtimeSettings.local_critical_free_pct,
+          warningFreeMb: runtimeSettings.local_warning_free_mb,
+          criticalFreeMb: runtimeSettings.local_critical_free_mb,
+        });
+        guard(disk.writable, "LOCAL_STORAGE_UNAVAILABLE", disk.error ?? "Controlled local storage directory is not writable.", 503);
+        return {
+          provider: new LocalFilesystemProvider(localRoot, { allowTempRootForTest: true }),
+          instance: null,
+        };
+      }
+    }
+    if (strictLive) {
+      assertProductionStorageAllowed(false, { externalStorageEnabled: runtimeSettings.external_storage_enabled });
     }
     return null;
   }
@@ -1574,10 +1862,91 @@ export async function resolveConfiguredWriteProvider(
 export async function resolveConfiguredReadProvider(
   db: Pick<DB, "query">,
   obj: {
+    id?: string | null;
     storage_instance_id?: string | null;
     storage_provider_key: string;
+    object_key?: string;
   },
 ): Promise<ResolvedStorageTarget | null> {
+  if (!obj.storage_instance_id && obj.storage_provider_key === LOCAL_STORAGE_PROVIDER_KEY) {
+    const runtimeSettings = await getStorageRuntimeSettings(db);
+    // Check if this local object already has a verified external replica from local-to-external migration
+    let migratedRow: {
+      target_object_key: string;
+      target_instance_id: string | null;
+    } | undefined;
+    if (obj.id) {
+      migratedRow = (
+        await db.query<{ target_object_key: string; target_instance_id: string | null }>(
+          `select mi.target_object_key, so.storage_instance_id as target_instance_id
+           from storage_migration_items mi
+           join storage_objects so on so.id = mi.target_object_id
+           join storage_instances si on si.id = so.storage_instance_id
+           where mi.source_table = 'storage_objects'
+             and mi.source_object_id = $1
+             and mi.status = 'verified'
+             and so.status = 'ready'
+             and si.allow_reads = true
+           order by mi.updated_at desc
+           limit 1`,
+          [obj.id],
+        )
+      ).rows[0];
+    }
+
+    const localRoot = resolveValidatedLocalStorageRoot(undefined, { allowTempRootForTest: true });
+    let localHasFile = false;
+    let localProvider: LocalFilesystemProvider | null = null;
+    if (localRoot) {
+      localProvider = new LocalFilesystemProvider(localRoot, { allowTempRootForTest: true });
+      if (obj.object_key) {
+        try {
+          const head = await localProvider.headObject(obj.object_key);
+          localHasFile = head.exists;
+        } catch {
+          localHasFile = false;
+        }
+      }
+    }
+
+    // Prefer verified external replica once external_storage_enabled is true or local disk copy is absent
+    if (migratedRow?.target_instance_id && (runtimeSettings.external_storage_enabled || !localHasFile)) {
+      const extRow = (
+        await db.query<StorageInstanceRow>(
+          `select id, instance_key, display_name, provider_type, storage_role, visibility_scope,
+                  environment, lifecycle_state, allow_new_writes, allow_reads, endpoint_url, region,
+                  bucket, account_identifier, key_prefix, addressing_style, public_cdn_base_url,
+                  encryption_policy, connect_timeout_ms, upload_timeout_ms, max_retries,
+                  presign_put_ttl_sec, presign_get_ttl_sec, max_file_size_bytes::text,
+                  multipart_threshold_bytes::text, multipart_part_size_bytes::text, max_concurrent_uploads,
+                  allowed_mimes, routing_purposes, allowed_cors_origins, health_status,
+                  last_probe_at, last_probe_summary, last_probe_detail, last_error_class,
+                  last_error_message, requires_icp, created_at, updated_at
+           from storage_instances where id = $1`,
+          [migratedRow.target_instance_id],
+        )
+      ).rows[0];
+      if (extRow && extRow.allow_reads) {
+        const creds = await resolveInstanceCredentials(db, extRow.id);
+        if (creds) {
+          return {
+            provider: providerFromRowAndCreds(extRow, creds),
+            instance: extRow,
+            effectiveObjectKey: migratedRow.target_object_key,
+          };
+        }
+      }
+    }
+
+    guard(
+      localProvider,
+      "LOCAL_STORAGE_UNCONFIGURED",
+      "Controlled local storage directory is unavailable to read legacy local object.",
+      503,
+    );
+    return { provider: localProvider, instance: null };
+  }
+
   const row = obj.storage_instance_id
     ? (
         await db.query<StorageInstanceRow>(
@@ -1623,12 +1992,16 @@ export async function assertNoUnsafeLiveFallback(
 ): Promise<void> {
   const enforce = Boolean(options?.enforceLive) || isLiveStrictMode();
   if (!enforce) return;
+  const runtimeSettings = await getStorageRuntimeSettings(db);
   const resolved = await resolveConfiguredWriteProvider(db, {
     visibilityScope: "private_evidence",
     preferredEnvironment: "live",
   });
   if (!resolved) {
-    assertProductionStorageAllowed(false);
+    assertProductionStorageAllowed(false, {
+      externalStorageEnabled: runtimeSettings.external_storage_enabled,
+      localPersistentDir: resolveValidatedLocalStorageRoot(undefined, { allowTempRootForTest: true }),
+    });
   }
 }
 
@@ -1708,7 +2081,7 @@ export async function getStorageMigrationJob(db: DB, actor: Actor, jobId: string
   );
   const items = (
     await db.query(
-      `select id, source_table, source_key, source_sha256, source_size_bytes::text, source_mime,
+      `select id, source_table, source_object_id, source_key, source_sha256, source_size_bytes::text, source_mime,
               reference_count, target_object_id, target_object_key, target_version_id,
               verified_sha256, status, attempts, last_error, updated_at
        from storage_migration_items
@@ -1752,6 +2125,64 @@ export async function createStorageMigrationJob(
   );
   await assertVerifiedForActivation(db, target);
 
+  const sourceKind = input.source_kind ?? "legacy_private_files";
+  const jobId = uuid();
+  const jobKey = `mig-${Date.now()}-${jobId.slice(0, 8)}`;
+
+  if (sourceKind === "local_filesystem") {
+    const localRows = (
+      await db.query<{
+        id: string;
+        object_key: string;
+        verified_sha256: string;
+        size_bytes: string;
+        mime: string;
+      }>(
+        `select so.id, so.object_key, so.verified_sha256, so.size_bytes::text as size_bytes,
+                coalesce(so.detected_mime, so.declared_mime) as mime
+         from storage_objects so
+         where so.storage_provider_key = $1
+           and so.status = 'ready'
+           and so.verified_sha256 is not null
+           and not exists (
+             select 1 from storage_migration_items mi
+             join storage_objects tgt on tgt.id = mi.target_object_id
+             where mi.source_table = 'storage_objects'
+               and mi.source_object_id = so.id
+               and mi.status = 'verified'
+               and tgt.storage_instance_id = $2
+           )
+         order by so.created_at asc, so.object_key asc`,
+        [LOCAL_STORAGE_PROVIDER_KEY, target.id],
+      )
+    ).rows;
+    const totalBytes = localRows.reduce((acc, r) => acc + Number(r.size_bytes), 0);
+    await db.query(
+      `insert into storage_migration_jobs (
+         id, job_key, target_instance_id, source_kind, phase, status, batch_size,
+         total_objects, total_bytes, source_reference_count, retain_source_copy, created_by
+       ) values ($1, $2, $3, 'local_filesystem', 'expand', 'planned', $4, $5, $6, $5, true, $7)`,
+      [jobId, jobKey, target.id, input.batch_size, localRows.length, totalBytes, actor.id],
+    );
+    for (const row of localRows) {
+      await db.query(
+        `insert into storage_migration_items (
+           id, job_id, source_table, source_object_id, source_key, source_sha256, source_size_bytes, source_mime, reference_count, status
+         ) values ($1, $2, 'storage_objects', $3, $4, $5, $6, $7, 1, 'pending')`,
+        [uuid(), jobId, row.id, row.object_key, row.verified_sha256, Number(row.size_bytes), row.mime],
+      );
+    }
+    await audit(db, actor, "storage_migration_job_created", "storage_migration_jobs", jobId, {
+      job_key: jobKey,
+      source_kind: sourceKind,
+      target_instance_key: target.instance_key,
+      total_objects: localRows.length,
+      total_bytes: totalBytes,
+      source_reference_count: localRows.length,
+    });
+    return getStorageMigrationJob(db, actor, jobId);
+  }
+
   const legacyRows = (
     await db.query<{
       key: string;
@@ -1778,16 +2209,14 @@ export async function createStorageMigrationJob(
     ref_count: r.ref_count,
   }));
 
-  const jobId = uuid();
-  const jobKey = `mig-${Date.now()}-${jobId.slice(0, 8)}`;
   const totalBytes = legacyRows.reduce((acc, r) => acc + r.size_bytes, 0);
   const totalRefs = legacyRows.reduce((acc, r) => acc + r.ref_count, 0);
 
   await db.query(
     `insert into storage_migration_jobs (
-       id, job_key, target_instance_id, phase, status, batch_size,
+       id, job_key, target_instance_id, source_kind, phase, status, batch_size,
        total_objects, total_bytes, source_reference_count, retain_source_copy, created_by
-     ) values ($1, $2, $3, 'expand', 'planned', $4, $5, $6, $7, true, $8)`,
+     ) values ($1, $2, $3, 'legacy_private_files', 'expand', 'planned', $4, $5, $6, $7, true, $8)`,
     [jobId, jobKey, target.id, input.batch_size, legacyRows.length, totalBytes, totalRefs, actor.id],
   );
 
@@ -1885,12 +2314,14 @@ export async function runStorageMigrationBatch(
   const pendingItems = (
     await db.query<{
       id: string;
+      source_table: string;
+      source_object_id: string | null;
       source_key: string;
       source_sha256: string;
       source_size_bytes: string;
       source_mime: string;
     }>(
-      `select id, source_key, source_sha256, source_size_bytes::text, source_mime
+      `select id, source_table, source_object_id, source_key, source_sha256, source_size_bytes::text, source_mime
        from storage_migration_items
        where job_id = $1 and status = 'pending'
        order by source_key asc
@@ -1901,23 +2332,48 @@ export async function runStorageMigrationBatch(
   ).rows;
 
   let lastCursor: string | null = null;
+  let localReader: LocalFilesystemProvider | null = null;
   for (const item of pendingItems) {
     lastCursor = item.source_key;
     await db.query("savepoint mig_item");
     try {
-      const pf = await one<{ data: Buffer; mime: string }>(
-        db,
-        "select data, mime from private_files where key = $1",
-        [item.source_key],
-      );
-      const actualSha = createHash("sha256").update(pf.data).digest("hex");
-      guard(actualSha === item.source_sha256, "MIGRATION_SOURCE_DRIFT", "Source private_files digest drifted from snapshot.", 409);
+      let sourceBytes: Buffer;
+      let sourceMime: string = item.source_mime;
+      let targetKey: string;
+      let replicaPurpose = "legacy_migration";
+      let parentObjId: string | null = null;
 
       const prefix = target.key_prefix ? `${target.key_prefix}/` : "";
-      const targetKey = `${prefix}migrated/legacy/${job.job_key}/${item.source_key.replace(/^\/+/, "")}`;
-      const putRes = await provider.putObject(targetKey, pf.data, pf.mime);
+      if (item.source_table === "storage_objects") {
+        if (!localReader) {
+          const localRoot = resolveValidatedLocalStorageRoot(undefined, { allowTempRootForTest: true });
+          guard(localRoot, "LOCAL_STORAGE_UNCONFIGURED", "Controlled local storage directory is required to migrate local objects.", 409);
+          localReader = new LocalFilesystemProvider(localRoot, { allowTempRootForTest: true });
+        }
+        const localStream = await localReader.getObjectStream(item.source_key);
+        sourceBytes = Buffer.from(await new Response(localStream.body).arrayBuffer());
+        const actualSha = createHash("sha256").update(sourceBytes).digest("hex");
+        guard(actualSha === item.source_sha256, "MIGRATION_SOURCE_DRIFT", "Source local object digest drifted from snapshot.", 409);
+        targetKey = `${prefix}${item.source_key.replace(/^\/+/, "")}`;
+        replicaPurpose = "local_migration_replica";
+        parentObjId = item.source_object_id;
+      } else {
+        const pf = await one<{ data: Buffer; mime: string }>(
+          db,
+          "select data, mime from private_files where key = $1",
+          [item.source_key],
+        );
+        sourceBytes = pf.data;
+        sourceMime = pf.mime;
+        const actualSha = createHash("sha256").update(sourceBytes).digest("hex");
+        guard(actualSha === item.source_sha256, "MIGRATION_SOURCE_DRIFT", "Source private_files digest drifted from snapshot.", 409);
+        targetKey = `${prefix}migrated/legacy/${job.job_key}/${item.source_key.replace(/^\/+/, "")}`;
+      }
+
+      const actualSha = createHash("sha256").update(sourceBytes).digest("hex");
+      const putRes = await provider.putObject(targetKey, sourceBytes, sourceMime);
       const head = await provider.headObject(targetKey);
-      guard(head.exists && head.sizeBytes === pf.data.length, "MIGRATION_VERIFY_SIZE_MISMATCH", "Migrated object HEAD size mismatch.", 502);
+      guard(head.exists && head.sizeBytes === sourceBytes.length, "MIGRATION_VERIFY_SIZE_MISMATCH", "Migrated object HEAD size mismatch.", 502);
       const streamRes = await provider.getObjectStream(targetKey);
       const downloaded = Buffer.from(await new Response(streamRes.body).arrayBuffer());
       const remoteSha = createHash("sha256").update(downloaded).digest("hex");
@@ -1928,11 +2384,11 @@ export async function runStorageMigrationBatch(
         `insert into storage_objects (
            id, storage_instance_id, storage_provider_key, bucket, object_key, object_version_id,
            purpose, visibility, original_filename, declared_mime, detected_mime, size_bytes,
-           expected_sha256, verified_sha256, status, is_immutable, variant_kind, created_by, verified_at
+           expected_sha256, verified_sha256, status, is_immutable, parent_object_id, variant_kind, created_by, verified_at
          ) values (
            $1, $2, $3, $4, $5, $6,
-           'legacy_migration', 'private', $7, $8, $8, $9,
-           $10, $10, 'ready', true, 'original', $11, now()
+           $7, 'private', $8, $9, $9, $10,
+           $11, $11, 'ready', true, $12, 'original', $13, now()
          )`,
         [
           objId,
@@ -1941,10 +2397,12 @@ export async function runStorageMigrationBatch(
           target.bucket,
           targetKey,
           putRes.versionId ?? head.versionId,
+          replicaPurpose,
           item.source_key,
-          pf.mime,
-          pf.data.length,
+          sourceMime,
+          sourceBytes.length,
           actualSha,
+          parentObjId,
           actor.id,
         ],
       );

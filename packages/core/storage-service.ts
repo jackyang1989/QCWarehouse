@@ -13,6 +13,11 @@ import {
   resolveConfiguredWriteProvider,
   type StorageInstanceRow,
 } from "./storage-hub";
+import {
+  LocalFilesystemProvider,
+  resolveValidatedLocalStorageRoot,
+  verifyLocalTransferToken,
+} from "./local-object-storage";
 
 export const ALLOWED_STORAGE_MIMES = [
   "image/jpeg",
@@ -142,11 +147,15 @@ async function resolveWriteProviderAndInstance(
 
 async function resolveReadProviderAndInstance(
   db: Pick<DB, "query">,
-  obj: { storage_instance_id?: string | null; storage_provider_key: string; visibility?: string },
-): Promise<{ provider: ObjectStorageProvider; instance: StorageInstanceRow | null }> {
+  obj: { id?: string | null; storage_instance_id?: string | null; storage_provider_key: string; object_key?: string; visibility?: string },
+): Promise<{ provider: ObjectStorageProvider; instance: StorageInstanceRow | null; effectiveObjectKey?: string }> {
   const configured = await resolveConfiguredReadProvider(db, obj);
   if (configured) {
-    return { provider: configured.provider, instance: configured.instance };
+    return {
+      provider: configured.provider,
+      instance: configured.instance,
+      effectiveObjectKey: configured.effectiveObjectKey,
+    };
   }
   if (obj.storage_instance_id) {
     guard(false, "OBJECT_STORAGE_UNAVAILABLE", "Configured storage instance for object cannot be resolved.", 503);
@@ -829,8 +838,8 @@ export async function abortStorageUpload(db: DB, actor: Actor, objectId: string)
 
 export async function resolveObjectStorageProviderForRead(
   db: Pick<DB, "query">,
-  obj: { storage_instance_id?: string | null; storage_provider_key: string; visibility?: string },
-): Promise<{ provider: ObjectStorageProvider; instance: StorageInstanceRow | null }> {
+  obj: { id?: string | null; storage_instance_id?: string | null; storage_provider_key: string; object_key?: string; visibility?: string },
+): Promise<{ provider: ObjectStorageProvider; instance: StorageInstanceRow | null; effectiveObjectKey?: string }> {
   return resolveReadProviderAndInstance(db, obj);
 }
 
@@ -861,10 +870,10 @@ export async function authorizePrivateObjectRead(
   );
   assertActorCanAccessObject(actor, obj);
   guard(obj.status === "ready", "OBJECT_NOT_READY", `Object in status '${obj.status}' cannot be accessed.`, 409);
-  const { provider, instance } = await resolveReadProviderAndInstance(db, obj);
+  const { provider, instance, effectiveObjectKey } = await resolveReadProviderAndInstance(db, obj);
   const ttl = Math.max(30, Math.min(expiresSeconds, instance?.presign_get_ttl_sec ?? 300));
 
-  const access = provider.presignGetObject(obj.object_key, ttl);
+  const access = provider.presignGetObject(effectiveObjectKey ?? obj.object_key, ttl);
   await db.query(
     `insert into storage_access_audit(object_id, actor_id, actor_kind, action, status)
      values($1, $2, $3, 'presign_get', 'granted')`,
@@ -896,7 +905,7 @@ export async function streamPrivateObjectResponse(
 ): Promise<Response> {
   const parsedRange = parseOptionalByteRange(rangeHeader);
 
-  const { row, provider } = await transaction(async (db) => {
+  const { row, provider, effectiveObjectKey } = await transaction(async (db) => {
     const r = await one<{
       id: string;
       storage_instance_id: string | null;
@@ -922,10 +931,10 @@ export async function streamPrivateObjectResponse(
       guard(false, "RANGE_NOT_SATISFIABLE", `Requested range start ${parsedRange.start} is outside object size ${totalSize}.`, 416);
     }
     const target = await resolveReadProviderAndInstance(db, r);
-    return { row: r, provider: target.provider };
+    return { row: r, provider: target.provider, effectiveObjectKey: target.effectiveObjectKey };
   });
 
-  const streamRes = await provider.getObjectStream(row.object_key, rangeHeader ?? undefined);
+  const streamRes = await provider.getObjectStream(effectiveObjectKey ?? row.object_key, rangeHeader ?? undefined);
   await pool.query(
     `insert into storage_access_audit(object_id, actor_id, actor_kind, action, range_header, status)
      values($1, $2, $3, $4, $5, 'granted')`,
@@ -1065,4 +1074,66 @@ export async function deleteStorageObjectControlled(
   );
   await audit(db, actor, "storage_object_deleted", "storage_objects", obj.id, { reason });
   return { object: archived };
+}
+
+export async function handleLocalTransferPut(req: Request): Promise<Response> {
+  const token = new URL(req.url).searchParams.get("token") ?? "";
+  const payload = verifyLocalTransferToken(token);
+  guard(
+    payload.op === "put" || payload.op === "upload_part",
+    "STORAGE_TRANSFER_TOKEN_INVALID",
+    "Transfer token is not authorized for write operations.",
+    403,
+  );
+  const root = resolveValidatedLocalStorageRoot(undefined, { allowTempRootForTest: true });
+  guard(root, "LOCAL_STORAGE_UNCONFIGURED", "Controlled local storage directory is not configured.", 503);
+  const provider = new LocalFilesystemProvider(root, { allowTempRootForTest: true });
+  const raw = new Uint8Array(await req.arrayBuffer());
+  guard(raw.byteLength > 0, "FILE_INVALID", "Upload body must not be empty.", 422);
+
+  if (payload.op === "upload_part") {
+    guard(payload.uploadId && payload.partNumber, "STORAGE_TRANSFER_TOKEN_INVALID", "Multipart upload metadata missing.", 403);
+    const partRes = provider.putMultipartPartBytes(payload.key, payload.uploadId, payload.partNumber, raw);
+    return new Response(JSON.stringify({ ok: true, etag: partRes.etag, size_bytes: partRes.sizeBytes }), {
+      status: 200,
+      headers: {
+        "content-type": "application/json",
+        "etag": partRes.etag,
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      },
+    });
+  }
+
+  const contentType = req.headers.get("content-type") ?? payload.contentType ?? "application/octet-stream";
+  const putRes = await provider.putObject(payload.key, raw, contentType);
+  return new Response(JSON.stringify({ ok: true, etag: putRes.etag, version_id: putRes.versionId }), {
+    status: 200,
+    headers: {
+      "content-type": "application/json",
+      ...(putRes.etag ? { etag: putRes.etag } : {}),
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+export async function handleLocalTransferGet(req: Request): Promise<Response> {
+  const token = new URL(req.url).searchParams.get("token") ?? "";
+  const payload = verifyLocalTransferToken(token, "get");
+  const root = resolveValidatedLocalStorageRoot(undefined, { allowTempRootForTest: true });
+  guard(root, "LOCAL_STORAGE_UNCONFIGURED", "Controlled local storage directory is not configured.", 503);
+  const provider = new LocalFilesystemProvider(root, { allowTempRootForTest: true });
+  const rangeHeader = req.headers.get("range");
+  const streamRes = await provider.getObjectStream(payload.key, rangeHeader ?? undefined);
+  const headers = new Headers({
+    "content-type": streamRes.contentType ?? "application/octet-stream",
+    "accept-ranges": "bytes",
+    "cache-control": "private, no-store",
+    "x-content-type-options": "nosniff",
+  });
+  if (streamRes.contentLength !== null) headers.set("content-length", String(streamRes.contentLength));
+  if (streamRes.contentRange) headers.set("content-range", streamRes.contentRange);
+  if (streamRes.etag) headers.set("etag", streamRes.etag);
+  return new Response(streamRes.body, { status: streamRes.status, headers });
 }

@@ -14,6 +14,14 @@ const LIFECYCLE_TONE: Record<string, { label_zh: string; label_en: string; tone:
   disabled: { label_zh: "已停用", label_en: "Disabled", tone: "gray" },
 };
 
+const WATERMARK_TONE: Record<string, { label_zh: string; label_en: string; tone: "green" | "yellow" | "red" | "gray" }> = {
+  ok: { label_zh: "磁盘空间正常", label_en: "Disk Healthy", tone: "green" },
+  warning: { label_zh: "低水位预警", label_en: "Low Disk Warning", tone: "yellow" },
+  critical: { label_zh: "磁盘严重告急", label_en: "Disk Critical", tone: "red" },
+  unavailable: { label_zh: "目录不可用", label_en: "Directory Unavailable", tone: "red" },
+  unconfigured: { label_zh: "未配置目录", label_en: "Not Configured", tone: "gray" },
+};
+
 const HEALTH_TONE: Record<string, { label_zh: string; label_en: string; tone: "green" | "yellow" | "red" | "gray" }> = {
   verified: { label_zh: "真实读写与CORS通过", label_en: "RW + CORS verified", tone: "green" },
   unconfigured: { label_zh: "缺加密密钥", label_en: "Missing keys", tone: "yellow" },
@@ -47,6 +55,10 @@ export function AdminStorageDesk({ actor }: { actor: Actor }) {
   const instances: Row[] = data?.instances ?? [];
   const presets: Row[] = data?.presets ?? [];
   const usage: Row | undefined = data?.usage;
+  const runtimeSettings: Row | undefined = data?.runtime_settings;
+  const localStorageInfo: Row | undefined = data?.local_storage;
+  const effectiveMode: string = data?.effective_mode ?? "unconfigured";
+  const watermarkBadge = WATERMARK_TONE[String(localStorageInfo?.watermark_status ?? "unconfigured")];
   const migrationJobs: Row[] = migrationsLoad.data?.jobs ?? [];
   const selected: Row | undefined = instances.find((i) => i.id === selectedId) ?? instances[0];
 
@@ -69,6 +81,197 @@ export function AdminStorageDesk({ actor }: { actor: Actor }) {
       )}
       {actionError && <StatusBanner tone="error" title={copy("操作受阻", "Action Blocked")}>{actionError}</StatusBanner>}
       {error && <StatusBanner tone="error" title={copy("加载失败", "Load Failed")}>{error}</StatusBanner>}
+
+      <Panel
+        title={copy("存储模式与受控私有本地目录控制", "Storage Mode & Controlled Private Local Persistence")}
+        subtitle={copy(
+          "单实例部署默认采用受控私有本地目录持久化（代码/构建/public 目录之外），Cloudflare R2 / S3 为可选开启项；启用外部对象存储后严禁失败静默回退本地盘",
+          "Single-instance deployments default to controlled private local persistence outside code/build/public directories; Cloudflare R2 / S3 is optional and never silently falls back to local disk once enabled",
+        )}
+      >
+        <div className="metric-grid" style={{ marginBottom: 14 }}>
+          <div className="metric-card">
+            <span className="muted small">{copy("当前生效存储模式", "Effective Storage Mode")}</span>
+            <strong>
+              {effectiveMode === "external_object_storage"
+                ? copy("外部对象存储 (R2 / S3)", "External Object Storage (R2 / S3)")
+                : effectiveMode === "local_filesystem"
+                  ? copy("受控私有本地目录（单实例）", "Controlled Local Persistence (Single-Instance)")
+                  : copy("未配置有效持久化存储", "Unconfigured")}
+            </strong>
+            <span className="small muted">
+              {data?.multi_instance_enabled
+                ? (data?.multi_instance_ready
+                    ? copy("多实例横向扩展已就绪（外部存储已启用）", "Multi-instance scaling ready (external storage active)")
+                    : copy("警告：多实例模式需先启用已验证的 R2/S3", "Warning: Multi-instance requires verified R2/S3"))
+                : copy("单实例模式（横向扩展前须开启 R2/S3）", "Single-instance mode (enable R2/S3 before horizontal scaling)")}
+            </span>
+          </div>
+
+          <div className="metric-card">
+            <span className="muted small">{copy("外部对象存储总开关 (R2 / S3)", "External Object Storage Switch")}</span>
+            <strong>
+              {runtimeSettings?.external_storage_enabled
+                ? copy("已开启（严禁回退本地盘）", "Enabled (No Local Fallback)")
+                : copy("默认关闭（使用本地私有目录）", "Off by Default (Local Mode)")}
+            </strong>
+            <span className="small muted">
+              {copy("开启前须先完成至少 1 个活跃且通过探针的 R2/S3 实例验证", "Requires >= 1 active, probe-verified private R2/S3 instance before enabling")}
+            </span>
+          </div>
+
+          <div className="metric-card">
+            <span className="muted small">{copy("本地私有目录与磁盘水位", "Local Directory & Disk Watermark")}</span>
+            <strong>
+              {localStorageInfo?.configured
+                ? `${localStorageInfo?.free_mb ?? 0} MiB (${localStorageInfo?.free_pct ?? 0}%)`
+                : copy("未配置 QCW_LOCAL_STORAGE_DIR", "QCW_LOCAL_STORAGE_DIR Unset")}
+            </strong>
+            <div className="actions" style={{ marginTop: 2 }}>
+              <Tag tone={watermarkBadge?.tone ?? "gray"}>
+                {watermarkBadge ? (isZh ? watermarkBadge.label_zh : watermarkBadge.label_en) : "unconfigured"}
+              </Tag>
+              <span className="small muted">
+                {copy("本地就绪对象", "Local ready")}: {localStorageInfo?.ready_count ?? 0} ({formatBytes(localStorageInfo?.ready_bytes)})
+              </span>
+            </div>
+          </div>
+
+          <div className="metric-card">
+            <span className="muted small">{copy("待迁往外部对象存储数", "Pending Local -> R2/S3 Migration")}</span>
+            <strong>{localStorageInfo?.pending_migration_count ?? 0} {copy("个对象", "object(s)")}</strong>
+            <span className="small muted">
+              {localStorageInfo?.root_dir ? <code className="code">{String(localStorageInfo.root_dir)}</code> : copy("请配置代码库外绝对路径", "Set absolute path outside repo")}
+            </span>
+          </div>
+        </div>
+
+        <StatusBanner tone="info" title={copy("数据边界与不可逆安全红线", "Data Safety & Anti-Split-Brain Guardrails")}>
+          {isZh
+            ? String(localStorageInfo?.backup_notice_zh ?? "严禁新生产大文件写入 PostgreSQL private_files BYTEA；启用外部存储后若故障拒绝写入且绝不静默回退本地盘。")
+            : String(localStorageInfo?.backup_notice_en ?? "Large production files never write to PostgreSQL private_files BYTEA; once external storage is enabled, failures refuse writes without silent local fallback.")}
+        </StatusBanner>
+
+        {isSuperAdmin && (
+          <div className="stack" style={{ marginTop: 12 }}>
+            <div className="button-row" style={{ flexWrap: "wrap" }}>
+              <Action
+                run={async () => {
+                  setActionError(undefined);
+                  try {
+                    const res = await request("/staff/admin/storage/local/probe", "POST", {});
+                    setNotice({
+                      tone: res.ok ? "success" : "error",
+                      text: copy(
+                        `[本地目录探针 · ${res.latency_ms ?? 0}ms] 原子写入/防覆盖/Range206/SHA-256 校验通过，可用磁盘 ${res.disk?.free_mb ?? 0} MiB (${res.disk?.free_pct ?? 0}%)。`,
+                        `[Local Probe · ${res.latency_ms ?? 0}ms] Atomic write/ifAbsent/Range 206/SHA-256 passed; disk free ${res.disk?.free_mb ?? 0} MiB (${res.disk?.free_pct ?? 0}%).`,
+                      ),
+                    });
+                    reload();
+                  } catch (e) {
+                    handleError(e);
+                  }
+                }}
+              >
+                {copy("运行本地私有目录读写/防覆盖/水位探针", "Run Local Storage RW / Anti-Overwrite / Disk Probe")}
+              </Action>
+
+              {!runtimeSettings?.external_storage_enabled ? (
+                <Action
+                  run={async () => {
+                    setActionError(undefined);
+                    try {
+                      await request("/staff/admin/storage/runtime-settings", "PATCH", {
+                        external_storage_enabled: true,
+                        reason: "Enable verified external R2/S3 object storage via Storage Center",
+                      });
+                      setNotice({
+                        tone: "success",
+                        text: copy(
+                          "已开启外部对象存储模式：新写入路由至已验证的 R2/S3，严禁静默回退本地盘；历史本地对象保持可读并可一键零停机迁移。",
+                          "External object storage enabled: new writes route to verified R2/S3 with no local fallback; existing local objects remain readable and can migrate with zero downtime.",
+                        ),
+                      });
+                      reload();
+                    } catch (e) {
+                      handleError(e);
+                    }
+                  }}
+                >
+                  {copy("开启外部对象存储 (R2 / S3)", "Enable External Object Storage (R2 / S3)")}
+                </Action>
+              ) : (
+                <Action
+                  run={async () => {
+                    setActionError(undefined);
+                    try {
+                      await request("/staff/admin/storage/runtime-settings", "PATCH", {
+                        external_storage_enabled: false,
+                        reason: "Operator auditably switched storage mode back to single-instance local directory",
+                      });
+                      setNotice({
+                        tone: "warning",
+                        text: copy(
+                          "已审计切换回单实例受控本地持久化模式（已写入审计台账）。",
+                          "Auditably switched back to single-instance controlled local persistence mode.",
+                        ),
+                      });
+                      reload();
+                    } catch (e) {
+                      handleError(e);
+                    }
+                  }}
+                >
+                  {copy("关闭外部对象存储（切回单实例本地目录）", "Switch Off External Storage (Return to Single-Instance Local Mode)")}
+                </Action>
+              )}
+            </div>
+
+            <Form
+              label={copy("更新磁盘低水位监控与告警阈值（需要 MFA）", "Update Disk Low-Watermark Monitoring Thresholds (MFA)")}
+              run={async (f) => {
+                try {
+                  await request("/staff/admin/storage/runtime-settings", "PATCH", {
+                    local_warning_free_pct: Number(text(f, "local_warning_free_pct")),
+                    local_critical_free_pct: Number(text(f, "local_critical_free_pct")),
+                    local_warning_free_mb: Number(text(f, "local_warning_free_mb")),
+                    local_critical_free_mb: Number(text(f, "local_critical_free_mb")),
+                    reason: "Update local storage disk watermark thresholds",
+                  });
+                  setActionError(undefined);
+                  setNotice({
+                    tone: "success",
+                    text: copy("磁盘低水位监控与告警阈值已更新。", "Local disk watermark alert thresholds updated."),
+                  });
+                  reload();
+                } catch (e) {
+                  handleError(e);
+                  throw e;
+                }
+              }}
+            >
+              <div className="filters-grid">
+                <label>
+                  {copy("低水位预警比例 (%)", "Warning Free (%)")}
+                  <input type="number" step="0.5" name="local_warning_free_pct" defaultValue={String(runtimeSettings?.local_warning_free_pct ?? 20)} required />
+                </label>
+                <label>
+                  {copy("严重告警比例 (%)", "Critical Free (%)")}
+                  <input type="number" step="0.5" name="local_critical_free_pct" defaultValue={String(runtimeSettings?.local_critical_free_pct ?? 10)} required />
+                </label>
+                <label>
+                  {copy("预警剩余空间 (MiB)", "Warning Free (MiB)")}
+                  <input type="number" name="local_warning_free_mb" defaultValue={String(runtimeSettings?.local_warning_free_mb ?? 2048)} required />
+                </label>
+                <label>
+                  {copy("严重剩余空间 (MiB)", "Critical Free (MiB)")}
+                  <input type="number" name="local_critical_free_mb" defaultValue={String(runtimeSettings?.local_critical_free_mb ?? 512)} required />
+                </label>
+              </div>
+            </Form>
+          </div>
+        )}
+      </Panel>
 
       <Panel
         title={copy("对象存储多实例中心", "Multi-Instance Object Storage Center")}
@@ -214,7 +417,7 @@ export function AdminStorageDesk({ actor }: { actor: Actor }) {
               <code key="m" className="code">{s.masked_hint}</code>,
               `v${s.key_version}`,
               <Tag key="st" tone={s.status === "active" ? "green" : s.status === "rotated" ? "blue" : "red"}>{s.status}</Tag>,
-              <span key="t" className="small">{stamp(s.created_at, true)}</span>,
+              <span key="t" className="small">{stamp(s.created_at, isZh)}</span>,
               isSuperAdmin ? (
                 s.status === "active" ? (
                   <Action
@@ -413,28 +616,29 @@ export function AdminStorageDesk({ actor }: { actor: Actor }) {
       )}
 
       <Panel
-        title={copy("历史 private_files 迁移准备与可控执行", "Legacy private_files Migration Preparation & Execution")}
+        title={copy("受控私有本地目录 / 历史 private_files 零停机迁移向导", "Zero-Downtime Migration Wizard (Local Persistence & Legacy private_files)")}
         subtitle={copy(
-          "采用 expand -> migrate -> verify 非破坏模式，保留原始 private_files 副本，支持逐条 SHA-256 校验、暂停/恢复、失败重试与回滚",
-          "Non-destructive expand -> migrate -> verify workflow retaining source private_files copies, per-object SHA-256 verification, pause/resume, retries, and rollback",
+          "采用 expand -> migrate -> verify 非破坏模式，保留原始文件并保持报告 SHA-256 不变，支持逐条 SHA-256 校验、暂停/恢复、失败重试与回滚",
+          "Non-destructive expand -> migrate -> verify workflow preserving source files and report SHA-256 hashes, with per-object checksum verification, pause/resume, retries, and rollback",
         )}
       >
         {isSuperAdmin && selected && selected.visibility_scope === "private_evidence" && selected.allow_new_writes && (
-          <div style={{ marginBottom: 12 }}>
+          <div className="button-row" style={{ marginBottom: 12, flexWrap: "wrap" }}>
             <Action
               run={async () => {
                 setActionError(undefined);
                 try {
                   const res = await request("/staff/admin/storage/migrations", "POST", {
                     target_instance_id: selected.id,
+                    source_kind: "local_filesystem",
                     batch_size: 20,
                   });
                   setSelectedJobId(res.job.id);
                   setNotice({
                     tone: "success",
                     text: copy(
-                      `已生成迁移作业 ${res.job.job_key}（共 ${res.job.total_objects} 个对象 / 引用 ${res.job.source_reference_count} 次）。`,
-                      `Created migration job ${res.job.job_key} (${res.job.total_objects} object(s) / ${res.job.source_reference_count} reference(s)).`,
+                      `已生成本地目录 → ${selected.instance_key} 零停机迁移清单 ${res.job.job_key}（共 ${res.job.total_objects} 个本地对象）。`,
+                      `Staged zero-downtime local-to-${selected.instance_key} migration job ${res.job.job_key} (${res.job.total_objects} object(s)).`,
                     ),
                   });
                   migrationsLoad.reload();
@@ -443,36 +647,128 @@ export function AdminStorageDesk({ actor }: { actor: Actor }) {
                 }
               }}
             >
-              {copy(`为当前选中实例 (${selected.instance_key}) 建立历史迁移清单`, `Stage Legacy Migration Manifest for ${selected.instance_key}`)}
+              {copy(`生成本地目录 → (${selected.instance_key}) 零停机迁移清单`, `Stage Local -> ${selected.instance_key} Zero-Downtime Migration`)}
+            </Action>
+            <Action
+              run={async () => {
+                setActionError(undefined);
+                try {
+                  const res = await request("/staff/admin/storage/migrations", "POST", {
+                    target_instance_id: selected.id,
+                    source_kind: "legacy_private_files",
+                    batch_size: 20,
+                  });
+                  setSelectedJobId(res.job.id);
+                  setNotice({
+                    tone: "success",
+                    text: copy(
+                      `已生成历史 private_files 迁移作业 ${res.job.job_key}（共 ${res.job.total_objects} 个对象 / 引用 ${res.job.source_reference_count} 次）。`,
+                      `Created legacy migration job ${res.job.job_key} (${res.job.total_objects} object(s) / ${res.job.source_reference_count} reference(s)).`,
+                    ),
+                  });
+                  migrationsLoad.reload();
+                } catch (e) {
+                  handleError(e);
+                }
+              }}
+            >
+              {copy(`生成历史 private_files → (${selected.instance_key}) 迁移清单`, `Stage Legacy private_files Migration for ${selected.instance_key}`)}
             </Action>
           </div>
         )}
         <Table
-          headers={[copy("作业编号", "Job Key"), copy("目标实例", "Target Instance"), copy("阶段/状态", "Phase / Status"), copy("对象进度", "Objects"), copy("引用核验", "References"), copy("创建时间", "Created"), copy("控制", "Controls")]}
+          headers={[copy("作业编号", "Job Key"), copy("来源 / 目标实例", "Source / Target"), copy("阶段/状态", "Phase / Status"), copy("对象进度", "Objects"), copy("引用核验", "References"), copy("创建时间", "Created"), copy("控制", "Controls")]}
           rows={migrationJobs.map((j) => [
             <CopyId key="k" value={j.job_key} />,
-            <code key="t" className="code">{j.target_instance_key} ({j.target_bucket})</code>,
+            <div key="t" className="cell-stack">
+              <code className="code">{j.target_instance_key} ({j.target_bucket})</code>
+              <small className="muted">{j.source_kind === "local_filesystem" ? copy("来源：受控本地目录", "Source: Local persistence dir") : copy("来源：历史 private_files", "Source: Legacy private_files")}</small>
+            </div>,
             <Tag key="s" tone={j.status === "completed" ? "green" : j.status === "failed" || j.status === "completed_with_errors" ? "red" : "blue"}>
               {j.phase} · {j.status}
             </Tag>,
             `${j.verified_objects}/${j.total_objects} (${copy("失败", "failed")} ${j.failed_objects})`,
             `${j.verified_reference_count}/${j.source_reference_count}`,
-            <span key="c" className="small">{stamp(j.created_at, true)}</span>,
-            <div key="act" className="button-row">
+            <span key="c" className="small">{stamp(j.created_at, isZh)}</span>,
+            <div key="act" className="button-row" style={{ flexWrap: "wrap" }}>
               <Action sm run={async () => setSelectedJobId(j.id)}>
                 {copy("详情", "Details")}
               </Action>
-              {isSuperAdmin && (
+              {isSuperAdmin && ["planned", "running", "completed_with_errors"].includes(j.status) && (
                 <Action
                   sm
                   run={async () => {
-                    await request(`/staff/admin/storage/migrations/${j.id}/run`, "POST", {});
-                    setSelectedJobId(j.id);
-                    migrationsLoad.reload();
-                    jobDetailLoad.reload();
+                    try {
+                      await request(`/staff/admin/storage/migrations/${j.id}/run`, "POST", {});
+                      setSelectedJobId(j.id);
+                      migrationsLoad.reload();
+                      jobDetailLoad.reload();
+                    } catch (e) {
+                      handleError(e);
+                    }
                   }}
                 >
                   {copy("执行批次", "Run Batch")}
+                </Action>
+              )}
+              {isSuperAdmin && ["planned", "running"].includes(j.status) && (
+                <Action
+                  sm
+                  run={async () => {
+                    try {
+                      await request(`/staff/admin/storage/migrations/${j.id}/pause`, "POST", {});
+                      migrationsLoad.reload();
+                    } catch (e) {
+                      handleError(e);
+                    }
+                  }}
+                >
+                  {copy("暂停", "Pause")}
+                </Action>
+              )}
+              {isSuperAdmin && j.status === "paused" && (
+                <Action
+                  sm
+                  run={async () => {
+                    try {
+                      await request(`/staff/admin/storage/migrations/${j.id}/resume`, "POST", {});
+                      migrationsLoad.reload();
+                    } catch (e) {
+                      handleError(e);
+                    }
+                  }}
+                >
+                  {copy("恢复", "Resume")}
+                </Action>
+              )}
+              {isSuperAdmin && Number(j.failed_objects ?? 0) > 0 && j.status !== "rolled_back" && (
+                <Action
+                  sm
+                  run={async () => {
+                    try {
+                      await request(`/staff/admin/storage/migrations/${j.id}/retry`, "POST", {});
+                      migrationsLoad.reload();
+                    } catch (e) {
+                      handleError(e);
+                    }
+                  }}
+                >
+                  {copy("重试失败项", "Retry Failed")}
+                </Action>
+              )}
+              {isSuperAdmin && j.status !== "rolled_back" && (
+                <Action
+                  sm
+                  run={async () => {
+                    try {
+                      await request(`/staff/admin/storage/migrations/${j.id}/rollback`, "POST", {});
+                      migrationsLoad.reload();
+                    } catch (e) {
+                      handleError(e);
+                    }
+                  }}
+                >
+                  {copy("回滚", "Rollback")}
                 </Action>
               )}
             </div>,

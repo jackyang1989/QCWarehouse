@@ -201,9 +201,9 @@ export async function verifyControlledBackup(runId: string, expectedManifestSha2
     const resolved = await resolveConfiguredReadProvider(source, {
       storage_instance_id: run.independent_copy_storage_instance_id, storage_provider_key: "",
     });
-    guard(resolved?.instance.storage_role === "independent_backup" && resolved.instance.lifecycle_state === "active",
+    guard(resolved?.instance && resolved.instance.storage_role === "independent_backup" && resolved.instance.lifecycle_state === "active",
       "BACKUP_INDEPENDENT_STORAGE_REQUIRED", "The selected storage must be an active independent backup target.", 422);
-    const storage = resolved.instance;
+    const storage = resolved!.instance!;
     const storageFingerprint = createHash("sha256").update(
       [storage.endpoint_url, storage.region, storage.bucket, storage.key_prefix, storage.environment].filter((value) => value != null).join("\n"),
     ).digest("hex");

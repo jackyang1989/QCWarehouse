@@ -7,6 +7,8 @@ import { requireStaffMfa } from "./auth";
 import { audit, guard, isDemo, lock, one, role, uuid, type Actor } from "./common";
 import { seal, unseal } from "./crypto";
 import { assertSafeStorageEndpoint, assertSafeStorageEndpointDns } from "./object-storage";
+import { inspectLocalStorageDisk, LOCAL_STORAGE_PROVIDER_KEY, resolveValidatedLocalStorageRoot } from "./local-object-storage";
+import { getStorageRuntimeSettings } from "./storage-hub";
 
 export const MONITORING_DOMAINS = [
   { key: "database", label_en: "PostgreSQL & Locks", label_zh: "数据库与锁健康", critical: true },
@@ -237,7 +239,15 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
   }
 
   if (domainKey === "object_storage") {
-    const res = await db.query<{ unverified: number; active_primary: number; ready_cnt: number; failed_or_quarantined: number; ready_bytes: string }>(
+    const runtimeSettings = await getStorageRuntimeSettings(db);
+    const res = await db.query<{
+      unverified: number;
+      active_primary: number;
+      ready_cnt: number;
+      local_ready_cnt: number;
+      failed_or_quarantined: number;
+      ready_bytes: string;
+    }>(
       `SELECT
          (SELECT COUNT(*)::int FROM storage_instances WHERE storage_role = 'primary' AND lifecycle_state = 'active') AS active_primary,
          (SELECT COUNT(*)::int FROM storage_instances s WHERE storage_role = 'primary' AND lifecycle_state = 'active'
@@ -248,12 +258,106 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
                 AND bad.probe_kind = 'full_rw' AND NOT bad.ok AND bad.created_at >= p.created_at)
           ))) AS unverified,
          (SELECT COUNT(*)::int FROM storage_objects WHERE status = 'ready') AS ready_cnt,
+         (SELECT COUNT(*)::int FROM storage_objects WHERE status = 'ready' AND storage_provider_key = $2) AS local_ready_cnt,
          (SELECT COUNT(*)::int FROM storage_objects WHERE status IN ('failed', 'quarantined')) AS failed_or_quarantined,
-         COALESCE((SELECT SUM(size_bytes) FROM storage_objects WHERE status = 'ready'), 0)::bigint::text AS ready_bytes`, [ttl],
+         COALESCE((SELECT SUM(size_bytes) FROM storage_objects WHERE status = 'ready'), 0)::bigint::text AS ready_bytes`,
+      [ttl, LOCAL_STORAGE_PROVIDER_KEY],
     );
     const r = res.rows[0];
     const latency = Math.max(1, Date.now() - t0);
     if (r.active_primary === 0) {
+      if (runtimeSettings.external_storage_enabled) {
+        return {
+          domain_key: domainKey,
+          probe_kind: "passive_metrics",
+          status: "unavailable",
+          latency_ms: latency,
+          summary_en: "External object storage is enabled without an active primary instance (silent local fallback prohibited).",
+          summary_zh: "已开启外部对象存储但缺少活跃主实例（严禁静默回退本地盘）。",
+          error_code: "EXTERNAL_STORAGE_PRIMARY_MISSING",
+          alert_code: "EXTERNAL_STORAGE_PRIMARY_MISSING",
+          alert_severity: "critical",
+          runbook_hint: "Restore or activate a verified R2/S3 primary instance on /admin/integrations/storage, or auditably switch back to controlled local mode.",
+          metrics: { ...r, external_storage_enabled: true },
+        };
+      }
+
+      const localRoot = resolveValidatedLocalStorageRoot(undefined, { allowTempRootForTest: true });
+      const disk = inspectLocalStorageDisk(localRoot, {
+        warningFreePct: runtimeSettings.local_warning_free_pct,
+        criticalFreePct: runtimeSettings.local_critical_free_pct,
+        warningFreeMb: runtimeSettings.local_warning_free_mb,
+        criticalFreeMb: runtimeSettings.local_critical_free_mb,
+      });
+
+      if (disk.configured) {
+        const metrics = {
+          ...r,
+          external_storage_enabled: false,
+          storage_mode: "local_filesystem",
+          local_root_dir: disk.root_dir,
+          local_writable: disk.writable,
+          local_free_mb: disk.free_mb,
+          local_total_mb: disk.total_mb,
+          local_free_pct: disk.free_pct,
+          local_watermark_status: disk.watermark_status,
+        };
+        if (!disk.writable || disk.watermark_status === "unavailable" || disk.watermark_status === "critical") {
+          return {
+            domain_key: domainKey,
+            probe_kind: "passive_metrics",
+            status: "unavailable",
+            latency_ms: latency,
+            summary_en: !disk.writable
+              ? `Controlled local storage directory unavailable: ${disk.error ?? "unwritable"}.`
+              : `Controlled local storage disk critically low (${disk.free_mb} MiB / ${disk.free_pct}% free).`,
+            summary_zh: !disk.writable
+              ? `受控私有本地目录不可用：${disk.error ?? "不可写"}。`
+              : `受控私有本地存储磁盘空间严重不足（剩余 ${disk.free_mb} MiB / ${disk.free_pct}%）。`,
+            error_code: "LOCAL_STORAGE_DISK_CRITICAL",
+            alert_code: "LOCAL_STORAGE_DISK_CRITICAL",
+            alert_severity: "critical",
+            runbook_hint: "Expand server storage or enable Cloudflare R2/S3 and execute local-to-external zero-downtime migration on /admin/integrations/storage.",
+            metrics,
+          };
+        }
+        if (disk.watermark_status === "warning" || r.failed_or_quarantined > 0) {
+          const isDiskLow = disk.watermark_status === "warning";
+          return {
+            domain_key: domainKey,
+            probe_kind: "passive_metrics",
+            status: "degraded",
+            latency_ms: latency,
+            summary_en: isDiskLow
+              ? `Controlled local storage disk low watermark warning (${disk.free_mb} MiB / ${disk.free_pct}% free).`
+              : `${r.failed_or_quarantined} failed or quarantined storage objects in controlled local mode.`,
+            summary_zh: isDiskLow
+              ? `受控私有本地存储磁盘触发低水位告警（剩余 ${disk.free_mb} MiB / ${disk.free_pct}%）。`
+              : `受控私有本地模式下存在 ${r.failed_or_quarantined} 个失败或隔离对象。`,
+            error_code: isDiskLow ? "LOCAL_STORAGE_DISK_LOW" : "STORAGE_OBJECT_ERRORS",
+            alert_code: isDiskLow ? "LOCAL_STORAGE_DISK_LOW" : "STORAGE_OBJECT_ERRORS",
+            alert_severity: "warning",
+            runbook_hint: isDiskLow
+              ? "Monitor disk growth or migrate to Cloudflare R2/S3 via /admin/integrations/storage."
+              : "Inspect quarantined storage_objects on /admin/integrations/storage.",
+            metrics,
+          };
+        }
+        return {
+          domain_key: domainKey,
+          probe_kind: "passive_metrics",
+          status: "operational",
+          latency_ms: latency,
+          summary_en: `Controlled local private storage operational (${r.ready_cnt} objects; ${disk.free_mb} MiB / ${disk.free_pct}% disk free).`,
+          summary_zh: `受控私有本地目录运行正常（已就绪 ${r.ready_cnt} 个对象；磁盘可用 ${disk.free_mb} MiB / ${disk.free_pct}%）。`,
+          error_code: null,
+          alert_code: null,
+          alert_severity: null,
+          runbook_hint: "Ensure single-instance persistent directory is included in server backups; enable R2/S3 before multi-instance scaling.",
+          metrics,
+        };
+      }
+
       return {
         domain_key: domainKey,
         probe_kind: "passive_metrics",

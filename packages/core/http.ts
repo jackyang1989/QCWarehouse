@@ -39,8 +39,8 @@ import {
   recordRouteDecisionInputSchema,
   recordVerificationRunInputSchema,
 } from "./capture-tech-verification";
-import { abortStorageUpload, authorizePrivateObjectRead, authorizePublicAssetUpload, authorizeStorageUpload, authorizeStorageUploadSchema, completeStorageUpload, completeStorageUploadSchema, deleteStorageObjectControlled, deleteStorageObjectSchema, issueMultipartPartUrl, listProviderCapabilities, multipartPartUrlSchema, recordBlockedDeletionAudit, streamPrivateObjectResponse, streamPublicAssetResponse } from "./storage-service";
-import { createStorageInstance, createStorageMigrationJob, deleteStorageInstance, getStorageInstanceDetail, getStorageMigrationJob, getStorageUsageMetrics, listStorageInstances, listStorageMigrationJobs, pauseStorageMigrationJob, probeStorageInstance, resumeStorageMigrationJob, retryFailedMigrationItems, revokeStorageInstanceSecret, rollbackStorageInstanceSecret, rollbackStorageMigrationJob, runStorageMigrationBatch, saveStorageInstanceSecret, saveStorageSecretSchema, revokeStorageSecretSchema, rollbackStorageSecretSchema, switchPrimaryStorageInstance, transitionStorageInstanceState, updateStorageInstance } from "./storage-hub";
+import { abortStorageUpload, authorizePrivateObjectRead, authorizePublicAssetUpload, authorizeStorageUpload, authorizeStorageUploadSchema, completeStorageUpload, completeStorageUploadSchema, deleteStorageObjectControlled, deleteStorageObjectSchema, handleLocalTransferGet, handleLocalTransferPut, issueMultipartPartUrl, listProviderCapabilities, multipartPartUrlSchema, recordBlockedDeletionAudit, streamPrivateObjectResponse, streamPublicAssetResponse } from "./storage-service";
+import { createStorageInstance, createStorageMigrationJob, deleteStorageInstance, getStorageInstanceDetail, getStorageMigrationJob, getStorageRuntimeSettingsWithLocalStatus, getStorageUsageMetrics, listStorageInstances, listStorageMigrationJobs, pauseStorageMigrationJob, probeLocalStorageEndpoint, probeStorageInstance, resumeStorageMigrationJob, retryFailedMigrationItems, revokeStorageInstanceSecret, rollbackStorageInstanceSecret, rollbackStorageMigrationJob, runStorageMigrationBatch, saveStorageInstanceSecret, saveStorageSecretSchema, revokeStorageSecretSchema, rollbackStorageSecretSchema, switchPrimaryStorageInstance, transitionStorageInstanceState, updateStorageInstance, updateStorageRuntimeSettings } from "./storage-hub";
 import { authorizeEvidenceUpload, authorizeEvidenceUploadSchema, cancelCaptureCommand, cancelCaptureCommandSchema, cleanupExpiredUnfinishedUploads, completeEvidenceUpload, getEvidenceDetail, issueCaptureCommand, issueCaptureCommandSchema, linkEvidenceSchema, linkEvidenceToEntity, listEvidenceSyncQueue, resolveQuarantinedEvidenceRecord, resolveQuarantineEvidenceSchema, retryMediaProcessingJob } from "./capture-evidence";
 import { cancelMediaExportJob, createCostRateCardSchema, createExportJobSchema, createMediaExportJob, createMediaRetentionRequest, createRetentionRequestSchema, createStorageCostRateCard, decideMediaRetentionRequest, decideRetentionRequestSchema, getAdminMediaDetail, getAdminMediaStats, getDeviceMediaHistory, getEmployeeMediaHistory, getMediaExportJob, listAdminMediaCenter, listMediaExportJobs, listMediaReconciliationAnomalies, listMediaRetentionRequests, listRevocationTombstones, replayRevocationTombstones, resolveMediaReconciliationAnomaly, rollbackLegacyMigrationPointers, runMediaReconciliation, streamAdminMediaObject, switchVerifiedLegacyMigrationPointers } from "./media-center";
 import { createImmutableLocaleSnapshot, createLocaleSnapshotSchema, decideDynamicTranslation, decideDynamicTranslationSchema, getAdminI18nOverview, getLocalePreferencesForActor, listDynamicTranslations, listRegisteredLocales, markEntityTranslationsStale, markTranslationsStaleSchema, publicLocaleSelectionSchema, setPublicLocalePreference, toggleLocaleStatusSchema, toggleRegisteredLocale, updateActorLocalePreferences, updateLocalePreferencesSchema, upsertDynamicTranslation, upsertDynamicTranslationSchema } from "./i18n-service";
@@ -788,6 +788,169 @@ async function handleDispatchRequest(req:Request,path:string,actor:Actor|null) {
     const search=new URL(req.url).searchParams;
     const page=search.get("tab")==="pickup"?z.coerce.number().int().min(1).max(1000000).parse(search.get("page")??"1"):undefined;
     return privateJson(await transaction(db=>listCustomerOutboundShipments(db,actorRequired(actor),page)));
+  }
+  return null;
+}
+async function handleStorageRoutes(req: Request, path: string, actor: Actor | null): Promise<Response | null> {
+  const method = req.method;
+  // ---------- TASK-185 / Batch 3O Controlled Local Storage Transfers ----------
+  if (method === "PUT" && path === "/storage/local-transfer") {
+    return await handleLocalTransferPut(req);
+  }
+  if (method === "GET" && path === "/storage/local-transfer") {
+    return await handleLocalTransferGet(req);
+  }
+
+  // ---------- TASK-185 Object Storage Adapter & Private File Access ----------
+  if (method === "GET" && path === "/staff/storage/providers/capabilities") {
+    return json(listProviderCapabilities(actorRequired(actor)));
+  }
+  if (method === "POST" && path === "/storage/objects/authorize") {
+    return extraWrite(req, path, actor, authorizeStorageUploadSchema, (db, a, b) => authorizeStorageUpload(db, a, b), 201);
+  }
+  const stPart = path.match(/^\/storage\/objects\/([a-f0-9-]{36})\/multipart\/part-url$/i);
+  if (method === "POST" && stPart) {
+    return extraWrite(req, path, actor, multipartPartUrlSchema, (db, a, b) => issueMultipartPartUrl(db, a, idSchema.parse(stPart[1]), b.part_number));
+  }
+  const stComplete = path.match(/^\/storage\/objects\/([a-f0-9-]{36})\/complete$/i);
+  if (method === "POST" && stComplete) {
+    csrf(req);
+    const a = actorRequired(actor), key = idSchema.parse(req.headers.get("idempotency-key")), data = completeStorageUploadSchema.parse(await input(req));
+    const oid = idSchema.parse(stComplete[1]);
+    const result = await transaction(db => idempotent(db, a.id + ":" + path, key, data, () => completeStorageUpload(db, a, oid, data))) as { quarantined?: boolean };
+    return json(result, result.quarantined ? 422 : 200);
+  }
+  const stAbort = path.match(/^\/storage\/objects\/([a-f0-9-]{36})\/abort$/i);
+  if (method === "POST" && stAbort) {
+    return extraWrite(req, path, actor, z.object({}), (db, a) => abortStorageUpload(db, a, idSchema.parse(stAbort[1])));
+  }
+  const stAccess = path.match(/^\/storage\/objects\/([a-f0-9-]{36})\/access$/i);
+  if (method === "GET" && stAccess) {
+    const a = actorRequired(actor);
+    const oid = idSchema.parse(stAccess[1]);
+    const exp = z.coerce.number().int().min(30).max(300).optional().parse(new URL(req.url).searchParams.get("expires") ?? undefined);
+    return json(await transaction(db => authorizePrivateObjectRead(db, a, oid, exp)));
+  }
+  const stStream = path.match(/^\/storage\/objects\/([a-f0-9-]{36})\/stream$/i);
+  if (method === "GET" && stStream) {
+    const a = actorRequired(actor);
+    const oid = idSchema.parse(stStream[1]);
+    return streamPrivateObjectResponse(a, oid, req.headers.get("range"));
+  }
+  const stDelete = path.match(/^\/staff\/storage\/objects\/([a-f0-9-]{36})$/i);
+  if (method === "DELETE" && stDelete) {
+    const oid = idSchema.parse(stDelete[1]);
+    try {
+      return await extraWrite(req, path, actor, deleteStorageObjectSchema, (db, a, b) => deleteStorageObjectControlled(db, a, oid, b.reason));
+    } catch (err) {
+      if (err instanceof Problem && err.code === "DELETION_PROTECTED" && actor) {
+        await recordBlockedDeletionAudit(oid, actor, err.message);
+      }
+      throw err;
+    }
+  }
+
+  // ---------- TASK-186 Configurable Object Storage Hub (PAGE-M21) ----------
+  if (method === "GET" && path === "/staff/admin/storage/runtime-settings") {
+    return json(await transaction(db => getStorageRuntimeSettingsWithLocalStatus(db, actorRequired(actor))));
+  }
+  if (method === "PATCH" && path === "/staff/admin/storage/runtime-settings") {
+    return extraWrite(req, path, actor, z.record(z.string(), z.unknown()),
+      (db, a, b) => updateStorageRuntimeSettings(db, a, hash(getCookie(req, "session")), b));
+  }
+  if (method === "POST" && path === "/staff/admin/storage/local/probe") {
+    return extraWrite(req, path, actor, z.object({}),
+      (db, a) => probeLocalStorageEndpoint(db, a, hash(getCookie(req, "session"))));
+  }
+  if (method === "GET" && path === "/staff/admin/storage/instances") {
+    return json(await transaction(db => listStorageInstances(db, actorRequired(actor))));
+  }
+  if (method === "POST" && path === "/staff/admin/storage/instances") {
+    return extraWrite(req, path, actor, z.record(z.string(), z.unknown()),
+      (db, a, b) => createStorageInstance(db, a, hash(getCookie(req, "session")), b), 201);
+  }
+  const stInstDetail = path.match(/^\/staff\/admin\/storage\/instances\/([a-f0-9-]{36})$/i);
+  if (stInstDetail && method === "GET") {
+    return json(await transaction(db => getStorageInstanceDetail(db, actorRequired(actor), idSchema.parse(stInstDetail[1]))));
+  }
+  if (stInstDetail && method === "PATCH") {
+    return extraWrite(req, path, actor, z.record(z.string(), z.unknown()),
+      (db, a, b) => updateStorageInstance(db, a, hash(getCookie(req, "session")), idSchema.parse(stInstDetail[1]), b));
+  }
+  if (stInstDetail && method === "DELETE") {
+    return extraWrite(req, path, actor, z.object({}),
+      (db, a) => deleteStorageInstance(db, a, hash(getCookie(req, "session")), idSchema.parse(stInstDetail[1])));
+  }
+  const stInstSecret = path.match(/^\/staff\/admin\/storage\/instances\/([a-f0-9-]{36})\/secrets$/i);
+  if (stInstSecret && method === "POST") {
+    return extraWrite(req, path, actor, saveStorageSecretSchema,
+      (db, a, b) => saveStorageInstanceSecret(db, a, hash(getCookie(req, "session")), idSchema.parse(stInstSecret[1]), b));
+  }
+  const stInstRollback = path.match(/^\/staff\/admin\/storage\/instances\/([a-f0-9-]{36})\/secrets\/rollback$/i);
+  if (stInstRollback && method === "POST") {
+    return extraWrite(req, path, actor, rollbackStorageSecretSchema,
+      (db, a, b) => rollbackStorageInstanceSecret(db, a, hash(getCookie(req, "session")), idSchema.parse(stInstRollback[1]), b));
+  }
+  const stInstRevoke = path.match(/^\/staff\/admin\/storage\/instances\/([a-f0-9-]{36})\/secrets\/revoke$/i);
+  if (stInstRevoke && method === "POST") {
+    return extraWrite(req, path, actor, revokeStorageSecretSchema,
+      (db, a, b) => revokeStorageInstanceSecret(db, a, hash(getCookie(req, "session")), idSchema.parse(stInstRevoke[1]), b));
+  }
+  const stInstProbe = path.match(/^\/staff\/admin\/storage\/instances\/([a-f0-9-]{36})\/probe$/i);
+  if (stInstProbe && method === "POST") {
+    return extraWrite(req, path, actor, z.object({}),
+      (db, a) => probeStorageInstance(db, a, hash(getCookie(req, "session")), idSchema.parse(stInstProbe[1])));
+  }
+  const stInstState = path.match(/^\/staff\/admin\/storage\/instances\/([a-f0-9-]{36})\/state$/i);
+  if (stInstState && method === "POST") {
+    return extraWrite(req, path, actor, z.record(z.string(), z.unknown()),
+      (db, a, b) => transitionStorageInstanceState(db, a, hash(getCookie(req, "session")), idSchema.parse(stInstState[1]), b));
+  }
+  if (method === "POST" && path === "/staff/admin/storage/switch-primary") {
+    return extraWrite(req, path, actor, z.record(z.string(), z.unknown()),
+      (db, a, b) => switchPrimaryStorageInstance(db, a, hash(getCookie(req, "session")), b));
+  }
+  if (method === "GET" && path === "/staff/admin/storage/usage") {
+    return json(await transaction(db => getStorageUsageMetrics(db, actorRequired(actor))));
+  }
+  if (method === "GET" && path === "/staff/admin/storage/migrations") {
+    return json(await transaction(db => listStorageMigrationJobs(db, actorRequired(actor))));
+  }
+  if (method === "POST" && path === "/staff/admin/storage/migrations") {
+    return extraWrite(req, path, actor, z.record(z.string(), z.unknown()),
+      (db, a, b) => createStorageMigrationJob(db, a, hash(getCookie(req, "session")), b), 201);
+  }
+  const stMigDetail = path.match(/^\/staff\/admin\/storage\/migrations\/([a-f0-9-]{36})$/i);
+  if (stMigDetail && method === "GET") {
+    return json(await transaction(db => getStorageMigrationJob(db, actorRequired(actor), idSchema.parse(stMigDetail[1]))));
+  }
+  const stMigRun = path.match(/^\/staff\/admin\/storage\/migrations\/([a-f0-9-]{36})\/run$/i);
+  if (stMigRun && method === "POST") {
+    return extraWrite(req, path, actor, z.record(z.string(), z.unknown()),
+      (db, a, b) => runStorageMigrationBatch(db, a, hash(getCookie(req, "session")), idSchema.parse(stMigRun[1]), b));
+  }
+  const stMigPause = path.match(/^\/staff\/admin\/storage\/migrations\/([a-f0-9-]{36})\/pause$/i);
+  if (stMigPause && method === "POST") {
+    return extraWrite(req, path, actor, z.object({}),
+      (db, a) => pauseStorageMigrationJob(db, a, hash(getCookie(req, "session")), idSchema.parse(stMigPause[1])));
+  }
+  const stMigResume = path.match(/^\/staff\/admin\/storage\/migrations\/([a-f0-9-]{36})\/resume$/i);
+  if (stMigResume && method === "POST") {
+    return extraWrite(req, path, actor, z.object({}),
+      (db, a) => resumeStorageMigrationJob(db, a, hash(getCookie(req, "session")), idSchema.parse(stMigResume[1])));
+  }
+  const stMigRetry = path.match(/^\/staff\/admin\/storage\/migrations\/([a-f0-9-]{36})\/retry$/i);
+  if (stMigRetry && method === "POST") {
+    return extraWrite(req, path, actor, z.object({}),
+      (db, a) => retryFailedMigrationItems(db, a, hash(getCookie(req, "session")), idSchema.parse(stMigRetry[1])));
+  }
+  const stMigRollback = path.match(/^\/staff\/admin\/storage\/migrations\/([a-f0-9-]{36})\/rollback$/i);
+  if (stMigRollback && method === "POST") {
+    return extraWrite(req, path, actor, z.object({}),
+      (db, a) => rollbackStorageMigrationJob(db, a, hash(getCookie(req, "session")), idSchema.parse(stMigRollback[1])));
+  }
+  if (method === "POST" && path === "/staff/admin/storage/public-assets/authorize") {
+    return extraWrite(req, path, actor, authorizeStorageUploadSchema, (db, a, b) => authorizePublicAssetUpload(db, a, b), 201);
   }
   return null;
 }
@@ -3388,146 +3551,8 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     return extraWrite(req,path,actor,quarantineResolveSchema,(db,a,b)=>resolveQuarantinedEvidence(db,a,idSchema.parse(qResolve[1]),b));
   }
 
-  // ---------- TASK-185 Object Storage Adapter & Private File Access ----------
-  if(method==="GET" && path==="/staff/storage/providers/capabilities") {
-    return json(listProviderCapabilities(actorRequired(actor)));
-  }
-  if(method==="POST" && path==="/storage/objects/authorize") {
-    return extraWrite(req,path,actor,authorizeStorageUploadSchema,(db,a,b)=>authorizeStorageUpload(db,a,b),201);
-  }
-  const stPart=path.match(/^\/storage\/objects\/([a-f0-9-]{36})\/multipart\/part-url$/i);
-  if(method==="POST" && stPart) {
-    return extraWrite(req,path,actor,multipartPartUrlSchema,(db,a,b)=>issueMultipartPartUrl(db,a,idSchema.parse(stPart[1]),b.part_number));
-  }
-  const stComplete=path.match(/^\/storage\/objects\/([a-f0-9-]{36})\/complete$/i);
-  if(method==="POST" && stComplete) {
-    csrf(req);
-    const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=completeStorageUploadSchema.parse(await input(req));
-    const oid=idSchema.parse(stComplete[1]);
-    const result=await transaction(db=>idempotent(db,a.id+":"+path,key,data,()=>completeStorageUpload(db,a,oid,data))) as {quarantined?:boolean};
-    return json(result,result.quarantined?422:200);
-  }
-  const stAbort=path.match(/^\/storage\/objects\/([a-f0-9-]{36})\/abort$/i);
-  if(method==="POST" && stAbort) {
-    return extraWrite(req,path,actor,z.object({}),(db,a)=>abortStorageUpload(db,a,idSchema.parse(stAbort[1])));
-  }
-  const stAccess=path.match(/^\/storage\/objects\/([a-f0-9-]{36})\/access$/i);
-  if(method==="GET" && stAccess) {
-    const a=actorRequired(actor);
-    const oid=idSchema.parse(stAccess[1]);
-    const exp=z.coerce.number().int().min(30).max(300).optional().parse(new URL(req.url).searchParams.get("expires")??undefined);
-    return json(await transaction(db=>authorizePrivateObjectRead(db,a,oid,exp)));
-  }
-  const stStream=path.match(/^\/storage\/objects\/([a-f0-9-]{36})\/stream$/i);
-  if(method==="GET" && stStream) {
-    const a=actorRequired(actor);
-    const oid=idSchema.parse(stStream[1]);
-    return streamPrivateObjectResponse(a,oid,req.headers.get("range"));
-  }
-  const stDelete=path.match(/^\/staff\/storage\/objects\/([a-f0-9-]{36})$/i);
-  if(method==="DELETE" && stDelete) {
-    const oid=idSchema.parse(stDelete[1]);
-    try {
-      return await extraWrite(req,path,actor,deleteStorageObjectSchema,(db,a,b)=>deleteStorageObjectControlled(db,a,oid,b.reason));
-    } catch(err) {
-      if(err instanceof Problem && err.code==="DELETION_PROTECTED" && actor) {
-        await recordBlockedDeletionAudit(oid,actor,err.message);
-      }
-      throw err;
-    }
-  }
-
-  // ---------- TASK-186 Configurable Object Storage Hub (PAGE-M21) ----------
-  if(method==="GET" && path==="/staff/admin/storage/instances") {
-    return json(await transaction(db=>listStorageInstances(db,actorRequired(actor))));
-  }
-  if(method==="POST" && path==="/staff/admin/storage/instances") {
-    return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),
-      (db,a,b)=>createStorageInstance(db,a,hash(getCookie(req,"session")),b),201);
-  }
-  const stInstDetail=path.match(/^\/staff\/admin\/storage\/instances\/([a-f0-9-]{36})$/i);
-  if(stInstDetail && method==="GET") {
-    return json(await transaction(db=>getStorageInstanceDetail(db,actorRequired(actor),idSchema.parse(stInstDetail[1]))));
-  }
-  if(stInstDetail && method==="PATCH") {
-    return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),
-      (db,a,b)=>updateStorageInstance(db,a,hash(getCookie(req,"session")),idSchema.parse(stInstDetail[1]),b));
-  }
-  if(stInstDetail && method==="DELETE") {
-    return extraWrite(req,path,actor,z.object({}),
-      (db,a)=>deleteStorageInstance(db,a,hash(getCookie(req,"session")),idSchema.parse(stInstDetail[1])));
-  }
-  const stInstSecret=path.match(/^\/staff\/admin\/storage\/instances\/([a-f0-9-]{36})\/secrets$/i);
-  if(stInstSecret && method==="POST") {
-    return extraWrite(req,path,actor,saveStorageSecretSchema,
-      (db,a,b)=>saveStorageInstanceSecret(db,a,hash(getCookie(req,"session")),idSchema.parse(stInstSecret[1]),b));
-  }
-  const stInstRollback=path.match(/^\/staff\/admin\/storage\/instances\/([a-f0-9-]{36})\/secrets\/rollback$/i);
-  if(stInstRollback && method==="POST") {
-    return extraWrite(req,path,actor,rollbackStorageSecretSchema,
-      (db,a,b)=>rollbackStorageInstanceSecret(db,a,hash(getCookie(req,"session")),idSchema.parse(stInstRollback[1]),b));
-  }
-  const stInstRevoke=path.match(/^\/staff\/admin\/storage\/instances\/([a-f0-9-]{36})\/secrets\/revoke$/i);
-  if(stInstRevoke && method==="POST") {
-    return extraWrite(req,path,actor,revokeStorageSecretSchema,
-      (db,a,b)=>revokeStorageInstanceSecret(db,a,hash(getCookie(req,"session")),idSchema.parse(stInstRevoke[1]),b));
-  }
-  const stInstProbe=path.match(/^\/staff\/admin\/storage\/instances\/([a-f0-9-]{36})\/probe$/i);
-  if(stInstProbe && method==="POST") {
-    return extraWrite(req,path,actor,z.object({}),
-      (db,a)=>probeStorageInstance(db,a,hash(getCookie(req,"session")),idSchema.parse(stInstProbe[1])));
-  }
-  const stInstState=path.match(/^\/staff\/admin\/storage\/instances\/([a-f0-9-]{36})\/state$/i);
-  if(stInstState && method==="POST") {
-    return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),
-      (db,a,b)=>transitionStorageInstanceState(db,a,hash(getCookie(req,"session")),idSchema.parse(stInstState[1]),b));
-  }
-  if(method==="POST" && path==="/staff/admin/storage/switch-primary") {
-    return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),
-      (db,a,b)=>switchPrimaryStorageInstance(db,a,hash(getCookie(req,"session")),b));
-  }
-  if(method==="GET" && path==="/staff/admin/storage/usage") {
-    return json(await transaction(db=>getStorageUsageMetrics(db,actorRequired(actor))));
-  }
-  if(method==="GET" && path==="/staff/admin/storage/migrations") {
-    return json(await transaction(db=>listStorageMigrationJobs(db,actorRequired(actor))));
-  }
-  if(method==="POST" && path==="/staff/admin/storage/migrations") {
-    return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),
-      (db,a,b)=>createStorageMigrationJob(db,a,hash(getCookie(req,"session")),b),201);
-  }
-  const stMigDetail=path.match(/^\/staff\/admin\/storage\/migrations\/([a-f0-9-]{36})$/i);
-  if(stMigDetail && method==="GET") {
-    return json(await transaction(db=>getStorageMigrationJob(db,actorRequired(actor),idSchema.parse(stMigDetail[1]))));
-  }
-  const stMigRun=path.match(/^\/staff\/admin\/storage\/migrations\/([a-f0-9-]{36})\/run$/i);
-  if(stMigRun && method==="POST") {
-    return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),
-      (db,a,b)=>runStorageMigrationBatch(db,a,hash(getCookie(req,"session")),idSchema.parse(stMigRun[1]),b));
-  }
-  const stMigPause=path.match(/^\/staff\/admin\/storage\/migrations\/([a-f0-9-]{36})\/pause$/i);
-  if(stMigPause && method==="POST") {
-    return extraWrite(req,path,actor,z.object({}),
-      (db,a)=>pauseStorageMigrationJob(db,a,hash(getCookie(req,"session")),idSchema.parse(stMigPause[1])));
-  }
-  const stMigResume=path.match(/^\/staff\/admin\/storage\/migrations\/([a-f0-9-]{36})\/resume$/i);
-  if(stMigResume && method==="POST") {
-    return extraWrite(req,path,actor,z.object({}),
-      (db,a)=>resumeStorageMigrationJob(db,a,hash(getCookie(req,"session")),idSchema.parse(stMigResume[1])));
-  }
-  const stMigRetry=path.match(/^\/staff\/admin\/storage\/migrations\/([a-f0-9-]{36})\/retry$/i);
-  if(stMigRetry && method==="POST") {
-    return extraWrite(req,path,actor,z.object({}),
-      (db,a)=>retryFailedMigrationItems(db,a,hash(getCookie(req,"session")),idSchema.parse(stMigRetry[1])));
-  }
-  const stMigRollback=path.match(/^\/staff\/admin\/storage\/migrations\/([a-f0-9-]{36})\/rollback$/i);
-  if(stMigRollback && method==="POST") {
-    return extraWrite(req,path,actor,z.object({}),
-      (db,a)=>rollbackStorageMigrationJob(db,a,hash(getCookie(req,"session")),idSchema.parse(stMigRollback[1])));
-  }
-  if(method==="POST" && path==="/staff/admin/storage/public-assets/authorize") {
-    return extraWrite(req,path,actor,authorizeStorageUploadSchema,(db,a,b)=>authorizePublicAssetUpload(db,a,b),201);
-  }
+  const storageHandled = await handleStorageRoutes(req, path, actor);
+  if (storageHandled) return storageHandled;
 
   // ---------- TASK-187 Capture Evidence & Media Contract ----------
   if(method==="POST" && path==="/staff/capture/commands") {

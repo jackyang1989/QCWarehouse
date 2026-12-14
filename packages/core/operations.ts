@@ -12,6 +12,8 @@ import { activatePaidOrder, catalog, orderItemReadiness, priceSchema, readyOrder
 import { scopeSupplementState } from "./scope-payment";
 import { assertItemNotFrozen, assertZonePurpose, requestedReferenceDisposition, requireSpace } from "./storage";
 import { newQuoteValidity } from "./quote-policy";
+import { inspectLocalStorageDisk, resolveValidatedLocalStorageRoot } from "./local-object-storage";
+import { getStorageRuntimeSettings } from "./storage-hub";
 import { orderAttributedParcelItems } from "./fulfillment-reads";
 import { openMismatchSql, receiptDecisionSql } from "./customer-order-actions";
 import { invalidatePaymentLinksAndRemindersForStatement } from "./unified-receivables";
@@ -1524,6 +1526,67 @@ export async function systemHealthAndBackupCheck(db:DB,actor:Actor) {
   )).rows;
   const latestRealRestore=await recoveryObjective(db,true);
   const manualRegistrationsCount=recoveryRuns.filter(r=>r.reconciliation?.evidence_mode==="manual_registration_unverified").length;
+  const storageRuntime = await getStorageRuntimeSettings(db);
+  const storageStats = await one<{
+    active_external: number;
+    ready_objects: number;
+    ready_bytes: number;
+  }>(
+    db,
+    `select
+       (select count(*)::int from storage_instances where visibility_scope='private_evidence' and lifecycle_state='active' and allow_new_writes=true and health_status='verified') active_external,
+       (select count(*)::int from storage_objects where status='ready') ready_objects,
+       (select coalesce(sum(size_bytes),0)::bigint from storage_objects where status='ready')::double precision ready_bytes`,
+  );
+  const localRoot = resolveValidatedLocalStorageRoot(undefined, { allowTempRootForTest: true });
+  const localDisk = localRoot
+    ? inspectLocalStorageDisk(localRoot, {
+        warningFreePct: storageRuntime.local_warning_free_pct,
+        criticalFreePct: storageRuntime.local_critical_free_pct,
+        warningFreeMb: storageRuntime.local_warning_free_mb,
+        criticalFreeMb: storageRuntime.local_critical_free_mb,
+      })
+    : null;
+  const mediaStorageSummary =
+    storageStats.active_external > 0
+      ? {
+          status: "operational" as const,
+          backend: "external_object_storage" as const,
+          object_count: storageStats.ready_objects,
+          total_bytes: storageStats.ready_bytes,
+          legacy_bytea_count: counts.private_files_count,
+          note: "Verified active external object storage (R2/S3) enabled.",
+        }
+      : storageRuntime.external_storage_enabled
+        ? {
+            status: "unavailable" as const,
+            backend: "external_object_storage" as const,
+            object_count: storageStats.ready_objects,
+            total_bytes: storageStats.ready_bytes,
+            legacy_bytea_count: counts.private_files_count,
+            note: "External object storage is enabled without a verified active primary instance; silent local fallback is disabled.",
+          }
+        : localDisk && localDisk.configured
+          ? {
+              status: (!localDisk.writable || localDisk.watermark_status === "critical")
+                ? ("unavailable" as const)
+                : localDisk.watermark_status === "warning"
+                  ? ("degraded" as const)
+                  : ("operational" as const),
+              backend: "local_filesystem_private" as const,
+              object_count: storageStats.ready_objects,
+              total_bytes: storageStats.ready_bytes,
+              legacy_bytea_count: counts.private_files_count,
+              disk: localDisk,
+              note: "Controlled single-instance private local persistence directory active (external R2/S3 optional).",
+            }
+          : {
+              status: "degraded" as const,
+              backend: "postgres_private_files_legacy" as const,
+              object_count: counts.private_files_count,
+              total_bytes: counts.private_files_bytes,
+              note: "Transitional PostgreSQL BYTEA storage; configure QCW_LOCAL_STORAGE_DIR or external R2/S3 on /admin/integrations/storage.",
+            };
   const checks={
     database:{
       status:"operational" as const,
@@ -1548,13 +1611,7 @@ export async function systemHealthAndBackupCheck(db:DB,actor:Actor) {
       retrying_count:counts.failed_jobs_count,
       exhausted_count:counts.exhausted_jobs_count,
     },
-    media_storage:{
-      status:"degraded" as const,
-      backend:"postgres_private_files_legacy" as const,
-      object_count:counts.private_files_count,
-      total_bytes:counts.private_files_bytes,
-      note:"Transitional PostgreSQL BYTEA storage; external private object storage pending TASK-185/186.",
-    },
+    media_storage: mediaStorageSummary,
     backup_restore:{
       status:!latestRealRestore?"unknown" as const:latestRealRestore.meets_target?"operational" as const:"degraded" as const,
       last_verified_at:latestRealRestore?.finished_at??null,
