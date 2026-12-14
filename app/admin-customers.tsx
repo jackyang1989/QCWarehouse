@@ -79,6 +79,8 @@ export function AdminCustomersDirectory({ actor }: { actor: Row }) {
   const [searchInput, setSearchInput] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [page, setPage] = useState(1);
+  const [resolveResult, setResolveResult] = useState<Row | null>(null);
+  const [resolveErr, setResolveErr] = useState("");
 
   const params = new URLSearchParams({ status: statusFilter, page: String(page), limit: "30" });
   if (q) params.set("q", q);
@@ -136,6 +138,49 @@ export function AdminCustomersDirectory({ actor }: { actor: Row }) {
           <button type="button" className="button sm" onClick={() => { setSearchInput(""); setQ(""); setStatusFilter("all"); setPage(1); }}>{copy("重置", "Reset")}</button>
         </div>
       </form>
+
+      <Panel
+        title={copy("专属收件码归属与宽限期核查", "Receiving Code Attribution & Grace Lookup")}
+        subtitle={copy("核查在途包裹或旧收件码是否仍在归属宽限期内（收件码仅用于物流归属识别，不构成客户登录凭证）。", "Check whether a receiving code is active or within its rotated in-transit grace window (physical attribution only; never grants sign-in access).")}
+      >
+        <Form
+          inline
+          label={copy("核查收件码", "Resolve Code")}
+          run={async (f) => {
+            setResolveErr("");
+            try {
+              const res = await request(`/staff/admin/receiving-codes/resolve?code=${encodeURIComponent(text(f, "code"))}`);
+              setResolveResult(res);
+            } catch (e) {
+              setResolveErr(e instanceof Error ? e.message : copy("查询失败", "Lookup failed"));
+              setResolveResult(null);
+            }
+          }}
+        >
+          <label>{copy("客户收件码", "Receiving Code")}<input name="code" required minLength={4} maxLength={64} placeholder="QCW56084" /></label>
+        </Form>
+        {resolveErr && <ErrorBlock error={resolveErr} />}
+        {resolveResult && (
+          <div className="row wrap small" style={{ marginTop: 8, gap: 8 }}>
+            <Tag tone={resolveResult.matched ? (resolveResult.accepts_in_transit_parcel ? "green" : "yellow") : "gray"}>
+              {resolveResult.matched
+                ? copy(`已匹配 · 状态: ${String(resolveResult.status ?? "active")}`, `Matched · Status: ${String(resolveResult.status ?? "active")}`)
+                : copy("未匹配到该收件码", "No matching receiving code")}
+            </Tag>
+            {resolveResult.matched && (
+              <>
+                <Tag tone={resolveResult.accepts_in_transit_parcel ? "green" : "red"}>
+                  {resolveResult.accepts_in_transit_parcel ? copy("允许签收在途件", "Accepts in-transit parcels") : copy("拒收在途件", "In-transit grace closed")}
+                </Tag>
+                <span className="code">{copy("组织", "Org")}: {String(resolveResult.org_id ?? "—")}</span>
+                {resolveResult.in_transit_grace_until && (
+                  <span>{copy("宽限截止", "Grace until")}: {stamp(String(resolveResult.in_transit_grace_until))}</span>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </Panel>
 
       <Panel title={copy("注册客户台账", "Registered Customers")} subtitle={copy(`共匹配 ${data?.total ?? 0} 位客户`, `Matched ${data?.total ?? 0} customer(s)`)}>
         {!data && !error && <p role="status">{copy("正在读取客户档案…", "Loading customer records…")}</p>}

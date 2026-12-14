@@ -39,6 +39,7 @@ export function AdminTranslationsDesk({ actor }: { actor: Actor }) {
   const [previewInfo, setPreviewInfo] = useState<Record<string, any> | null>(null);
   const [diffInfo, setDiffInfo] = useState<Record<string, any> | null>(null);
   const [batchDetail, setBatchDetail] = useState<Record<string, any> | null>(null);
+  const [publishCheckResult, setPublishCheckResult] = useState<Record<string, any> | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
   const [err, setErr] = useState<unknown>(null);
 
@@ -399,6 +400,111 @@ export function AdminTranslationsDesk({ actor }: { actor: Actor }) {
         </div>
       )}
 
+      {(canReview || canBatch) && (
+        <Panel
+          title={copy("Translation integrity, readiness check & locale snapshots", "译文完整性治理、发布校验与不可变快照")}
+          subtitle={copy("Mark updated source text as stale, verify required publish locales, and freeze immutable translation snapshots.", "对变更原文标旧待复审、执行发布前多语完整度校验，并生成不可变历史版本快照。")}
+        >
+          <div className="ops-columns">
+            <details>
+              <summary className="button sm">{copy("Mark entity translations stale", "标旧待复审原文")}</summary>
+              <Form
+                label={copy("Mark translations stale", "标记待更新译文")}
+                run={async (f) => {
+                  const fk = text(f, "field_key").trim();
+                  const res = (await request("/staff/admin/i18n/translations/mark-stale", "POST", {
+                    entity_type: text(f, "entity_type"),
+                    entity_id: text(f, "entity_id"),
+                    ...(fk ? { field_key: fk } : {}),
+                    new_source_text: text(f, "new_source_text"),
+                  })) as Row;
+                  setBanner(copy(
+                    `Marked ${String(res.marked_stale ?? 0)} translation(s) stale for review.`,
+                    `已标记 ${String(res.marked_stale ?? 0)} 条关联译文为待更新重审。`,
+                  ));
+                  reloadAll();
+                }}
+              >
+                <label>{copy("Entity type", "实体类型")}<input name="entity_type" required placeholder="knowledge_article" /></label>
+                <label>{copy("Entity UUID", "实体 UUID")}<input name="entity_id" required /></label>
+                <label>{copy("Field key (optional)", "字段键（选填）")}<input name="field_key" placeholder="title" /></label>
+                <label>{copy("New source text", "更新后源文本")}<textarea name="new_source_text" rows={2} required /></label>
+              </Form>
+            </details>
+
+            <details>
+              <summary className="button sm">{copy("Pre-publish translation check", "发布前多语就绪校验")}</summary>
+              <Form
+                label={copy("Run publish readiness check", "执行发布就绪校验")}
+                run={async (f) => {
+                  const res = (await request("/staff/admin/translations/publish-check", "POST", {
+                    entity_type: text(f, "entity_type"),
+                    entity_id: text(f, "entity_id"),
+                    required_fields: text(f, "required_fields").split(",").map((s) => s.trim()).filter(Boolean),
+                    required_locales: text(f, "required_locales").split(",").map((s) => s.trim()).filter(Boolean),
+                  })) as Row;
+                  setPublishCheckResult(res);
+                  setBanner(copy("Publish readiness check finished.", "多语发布就绪校验已完成。"));
+                }}
+              >
+                <label>{copy("Entity type", "实体类型")}<input name="entity_type" required placeholder="knowledge_article" /></label>
+                <label>{copy("Entity UUID", "实体 UUID")}<input name="entity_id" required /></label>
+                <label>{copy("Required fields (comma separated)", "必填字段（逗号分隔）")}<input name="required_fields" required defaultValue="title,body" /></label>
+                <label>{copy("Required locales (comma separated)", "要求语言（逗号分隔）")}<input name="required_locales" required defaultValue="zh-CN,en-US" /></label>
+              </Form>
+              {publishCheckResult && (
+                <div className="line-note small" style={{ marginTop: 8 }}>
+                  <strong>{publishCheckResult.ready ? copy("Ready to publish", "已通过多语校验") : copy("Missing translations", "存在缺失或未审批译文")}</strong>
+                  {Array.isArray(publishCheckResult.missing) && publishCheckResult.missing.length > 0 && (
+                    <span> · {copy("Missing count", "缺失项数")}: {publishCheckResult.missing.length}</span>
+                  )}
+                </div>
+              )}
+            </details>
+
+            <details>
+              <summary className="button sm">{copy("Create immutable locale snapshot", "创建不可变历史语言快照")}</summary>
+              <Form
+                label={copy("Save immutable snapshot", "保存不可变语言快照")}
+                run={async (f) => {
+                  let srcTexts: Record<string, string> = {};
+                  try {
+                    const parsed = JSON.parse(text(f, "source_texts_json"));
+                    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) srcTexts = parsed;
+                    else throw new Error();
+                  } catch {
+                    throw new Error(copy("Provide a valid JSON object for source texts.", "源文映射必须为合法 JSON 对象。"));
+                  }
+                  const res = (await request("/staff/admin/i18n/snapshots", "POST", {
+                    entity_type: text(f, "entity_type"),
+                    entity_id: text(f, "entity_id"),
+                    entity_version: Number(text(f, "entity_version")) || 1,
+                    locale: text(f, "locale"),
+                    field_keys: text(f, "field_keys").split(",").map((s) => s.trim()).filter(Boolean),
+                    source_texts: srcTexts,
+                  })) as Row;
+                  setBanner(copy(
+                    `Immutable locale snapshot saved (${String(res.snapshot?.id ?? res.id ?? "OK")}).`,
+                    `不可变历史语言快照已保存（${String(res.snapshot?.id ?? res.id ?? "OK")}）。`,
+                  ));
+                }}
+              >
+                <label>{copy("Entity type", "实体类型")}<input name="entity_type" required placeholder="knowledge_article" /></label>
+                <label>{copy("Entity UUID", "实体 UUID")}<input name="entity_id" required /></label>
+                <label>{copy("Entity version", "版本号")}<input name="entity_version" type="number" min={1} required defaultValue={1} /></label>
+                <label>{copy("Locale", "快照语言")}
+                  <select name="locale" defaultValue="en-US">
+                    <option value="en-US">en-US</option>
+                    <option value="zh-CN">zh-CN</option>
+                  </select>
+                </label>
+                <label>{copy("Field keys (comma separated)", "字段清单（逗号分隔）")}<input name="field_keys" required defaultValue="title,body" /></label>
+                <label>{copy("Source texts JSON", "源文本 JSON 对象")}<textarea name="source_texts_json" rows={2} required defaultValue='{"title":"","body":""}' /></label>
+              </Form>
+            </details>
+          </div>
+        </Panel>
+      )}
     </div>
   );
 }

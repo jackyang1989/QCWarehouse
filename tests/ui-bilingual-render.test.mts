@@ -69,6 +69,8 @@ const cssProxy: Record<string, string> = new Proxy({} as Record<string, string>,
 };
 const { AdminDesk, LogisticsConfiguration, TaskView, WarehouseDispatchBatch, WarehouseItemView, WarehousePackageView, WarehouseScan } = await import("../app/staff");
 const { WarehouseShiftHandover } = await import("../app/warehouse-shift-handover");
+const { WarehouseMobileDesk } = await import("../app/warehouse-mobile");
+const { AdminPrivacyDesk } = await import("../app/admin-privacy-desk");
 
 const TEST_ACTOR = {
   id: "00000000-0000-0000-0000-000000000001",
@@ -203,6 +205,8 @@ const CASES: Array<{ name: string; build: (locale: "en-US" | "zh-CN") => ReactEl
   { name: "WarehouseItemView (staff)", build: () => createElement(WarehouseItemView, { code: "S000001", actor: TEST_ACTOR }) },
   { name: "AdminPaymentsMerchantsHub (admin-payments-hub)", build: () => createElement(AdminPaymentsMerchantsHub, { actor: TEST_ACTOR }) },
   { name: "WarehouseShiftHandover (warehouse-shift-handover)", build: () => createElement(WarehouseShiftHandover) },
+  { name: "WarehouseMobileDesk (warehouse-mobile)", build: () => createElement(WarehouseMobileDesk, { actor: TEST_ACTOR }) },
+  { name: "AdminPrivacyDesk (admin-privacy-desk)", build: () => createElement(AdminPrivacyDesk, { actor: TEST_ACTOR }) },
 ];
 
 for (const entry of CASES) {

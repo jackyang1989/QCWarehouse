@@ -505,6 +505,27 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
                   {l("运行证据守恒对账", "Run Evidence Conservation Recon")}
                 </Action>
               )}
+              {isWarehouseAdmin && (
+                <Action
+                  run={async () => {
+                    try {
+                      const res = await request("/staff/evidence/cleanup-expired", "POST", { min_age_minutes: 60 });
+                      setNotice({
+                        tone: "info",
+                        text: l(
+                          `已清理 ${res.cleaned ?? 0} 条超过 60 分钟未完成的过期上传记录（已保护所有有效引用与法定保全文件）。`,
+                          `Cleaned up ${res.cleaned ?? 0} expired unfinished upload(s) older than 60 minutes (legal-hold and referenced objects protected).`,
+                        ),
+                      });
+                      reloadAll();
+                    } catch (e) {
+                      onErr(e);
+                    }
+                  }}
+                >
+                  {l("清理过期未完成上传", "Clean Up Expired Unfinished Uploads")}
+                </Action>
+              )}
               {isSuperAdmin && (
                 <Action
                   run={async () => {

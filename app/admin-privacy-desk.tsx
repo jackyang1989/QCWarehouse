@@ -49,11 +49,13 @@ export function AdminPrivacyDesk({ actor }: { actor: Row }) {
   const [selected, select] = useState<Row>();
   const queue = useLoad("/staff/privacy/requests?" + new URLSearchParams({ ...filter, page: String(filter.page) }));
   const detail = useLoad(selected ? "/staff/privacy/requests/" + selected.id : null);
+  const policiesLoad = useLoad("/staff/privacy/policies");
   const rows: Row[] = queue.data?.rows ?? [];
+  const policies: Row[] = policiesLoad.data?.policies ?? [];
   const total = Number(queue.data?.total ?? 0);
   const policy = (r: Row) => !finished.includes(r.status) && Date.parse(r.reply_due_at) < Date.now()
     ? <Tag tone="red">{l("已逾期", "Overdue")}</Tag> : null;
-  const reload = () => { queue.reload(); detail.reload(); };
+  const reload = () => { queue.reload(); detail.reload(); policiesLoad.reload(); };
   return <>
     <div className="page-head row">
       <div><h1>{l("隐私请求与关户", "Privacy requests and closure")}</h1>
@@ -91,6 +93,34 @@ export function AdminPrivacyDesk({ actor }: { actor: Row }) {
         <span>{filter.page} / {Math.max(1,Math.ceil(total/25))}</span>
         <button className="button sm" disabled={filter.page*25>=total} onClick={()=>setFilter({...filter,page:filter.page+1})}>{l("下一页","Next")}</button>
       </div>}
+    </Panel>
+    <Panel
+      title={l("数据保留与法定保全策略矩阵", "Data retention & legal-hold policy matrix")}
+      subtitle={l("展示各类业务数据导出/擦除模式及最短法定留存天数。", "Read-only catalog of exportability, erasure modes, and statutory retention periods.")}
+    >
+      {policiesLoad.error ? <ErrorBlock error={policiesLoad.error} /> : !policiesLoad.data ? (
+        <p role="status">{l("正在读取保留策略…", "Loading retention policies…")}</p>
+      ) : (
+        <Table
+          headers={[
+            l("分类编码", "Category"),
+            l("数据范围", "Scope"),
+            l("可导出", "Exportable"),
+            l("擦除模式", "Erasure Mode"),
+            l("保留天数", "Retention Days"),
+            l("法律批准", "Legal Approval"),
+          ]}
+          empty={l("暂无保留策略目录。", "No retention policies registered.")}
+          rows={policies.map((p: Row) => [
+            <span key="c" className="code">{String(p.category_code ?? "")}</span>,
+            String(locale.startsWith("zh") ? (p.title_zh ?? p.title_en ?? "") : (p.title_en ?? p.title_zh ?? "")),
+            p.exportable ? <Tag key="ex" tone="green">{l("是", "Yes")}</Tag> : <Tag key="ex" tone="gray">{l("否", "No")}</Tag>,
+            <Tag key="em" tone={p.erasable_mode === "legal_retain" ? "yellow" : "blue"}>{String(p.erasable_mode ?? "")}</Tag>,
+            p.default_retention_days != null ? `${p.default_retention_days}d` : l("永久/业务驱动", "Indefinite"),
+            p.requires_legal_approval ? l("需审批", "Required") : l("标准流程", "Standard"),
+          ])}
+        />
+      )}
     </Panel>
     <ModalDrawer open={!!selected} onClose={()=>select(undefined)} wide title={selected?.public_no}
       subtitle={selected && nameOf(selected.request_kind,l)}>

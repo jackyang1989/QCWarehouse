@@ -670,6 +670,37 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
             </div>
           </Form>
         </details>
+        <details style={{ marginTop: 10 }}>
+          <summary className="button sm">{say("批量导入物流/包材实付成本 (JSON)", "Batch Import Carrier & Packing Costs (JSON)")}</summary>
+          <Form
+            label={say("导入物流与包材成本", "Import Cost Rows")}
+            run={async (f) => {
+              let parsed: unknown;
+              try {
+                parsed = JSON.parse(text(f, "rows_json"));
+              } catch {
+                throw new Error(say("请输入合法的 JSON 数组。", "Provide a valid JSON array."));
+              }
+              if (!Array.isArray(parsed) || parsed.length === 0) {
+                throw new Error(say("JSON 必须为非空数组。", "JSON must be a non-empty array."));
+              }
+              const res = await request("/staff/billing/costs/import", "POST", { rows: parsed });
+              setFeedback({
+                source: "refunds",
+                status: say(
+                  `批量导入完成：成功 ${res.imported_count ?? 0} 条，拒绝 ${res.rejected_count ?? 0} 条。`,
+                  `Cost batch import finished: ${res.imported_count ?? 0} imported, ${res.rejected_count ?? 0} rejected.`,
+                ),
+              });
+              refreshReconciliation();
+            }}
+          >
+            <label>
+              {say("成本明细 JSON 数组（每项含 external_channel、external_ref、amount_cny_cents 等）", "Cost entries JSON array (external_channel, external_ref, amount_cny_cents, ...)")}
+              <textarea name="rows_json" rows={4} required placeholder='[{"cost_kind":"carrier_shipping","external_channel":"cainiao_manual","external_ref":"SF-001","currency":"CNY","amount_cents":1200,"note":"Express batch"}]' />
+            </label>
+          </Form>
+        </details>
       </Panel>
     </div>
   );

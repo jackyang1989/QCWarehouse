@@ -18,6 +18,7 @@ export function AdminStoragePolicyDesk({ actor }: { actor: Row }) {
   const clockData = clockErr || refreshing ? undefined : data;
   const [busy, setBusy] = useState(false);
   const [bilingualVerId, setBilingualVerId] = useState("");
+  const [actionNotice, setActionNotice] = useState("");
 
   const versions: Row[] = policyData?.versions ?? [];
   const clocks: Row[] = clockData?.items ?? [];
@@ -59,7 +60,11 @@ export function AdminStoragePolicyDesk({ actor }: { actor: Row }) {
             run={async () => {
               setBusy(true);
               try {
-                await request("/staff/storage/run-accrual-cycle", "POST", {}, crypto.randomUUID());
+                const res = await request("/staff/storage/run-accrual-cycle", "POST", {}, crypto.randomUUID());
+                setActionNotice(copy(
+                  `已完成仓储周期计费（处理 ${res.accrued_count ?? 0} 项）。`,
+                  `Storage accrual cycle completed (${res.accrued_count ?? 0} processed).`,
+                ));
                 reloadClocks();
               } finally {
                 setBusy(false);
@@ -68,7 +73,26 @@ export function AdminStoragePolicyDesk({ actor }: { actor: Row }) {
           >
             {busy ? copy("正在执行计费与提醒…", "Running…") : copy("立即执行计费与提醒周期", "Run Accrual & Reminder Cycle Now")}
           </Action>
+          <Action
+            sm
+            run={async () => {
+              setBusy(true);
+              try {
+                const res = await request("/staff/admin/storage/check-reminders", "POST", {}, crypto.randomUUID());
+                setActionNotice(copy(
+                  `已检查到期与逾期仓储物品并入队 ${res.reminded ?? res.sent_count ?? 0} 条提醒通知。`,
+                  `Checked expiring storage items and queued ${res.reminded ?? res.sent_count ?? 0} reminder notification(s).`,
+                ));
+                reloadClocks();
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            {copy("检查并排队仓储到期提醒", "Check & Queue Storage Reminders")}
+          </Action>
         </div>
+        {actionNotice && <p className="notice ok" role="status">{actionNotice}</p>}
         {policyErr && <ErrorBlock error={policyErr} />}
         <Table
           headers={[

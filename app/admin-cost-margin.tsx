@@ -82,6 +82,28 @@ export function AdminCostMarginPanel({ actor }: { actor: Actor }) {
               >
                 {copy("幂等初始化成本与工时暂估基线", "Initialize Cost & Labor Baselines")}
               </Action>
+              <Action
+                sm
+                run={async () => {
+                  setActionError("");
+                  try {
+                    const res = (await request("/staff/labor/events/mark-stale-calibration", "POST", {
+                      max_age_minutes: 240,
+                    })) as Row;
+                    setBanner(
+                      copy(
+                        `超期未闭合工时巡检完成：已标记 ${String(res.flagged_count ?? 0)} 条事件为待离线校准。`,
+                        `Stale labor calibration sweep completed: flagged ${String(res.flagged_count ?? 0)} open event(s) for calibration.`,
+                      ),
+                    );
+                    reloadAll();
+                  } catch (e) {
+                    setActionError(e instanceof Error ? e.message : copy("操作失败", "Operation failed"));
+                  }
+                }}
+              >
+                {copy("标记超期工时校准 (MFA)", "Mark Stale Labor Calibrations (MFA)")}
+              </Action>
             </div>
           ) : null
         }
