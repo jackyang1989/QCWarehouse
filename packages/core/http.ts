@@ -6076,7 +6076,7 @@ async function handleWirelessCaptureRoutes(req:Request,path:string,url:URL,actor
   if(method==="GET" && path==="/staff/capture/browser-session") {
     const challengeId = url.searchParams.get("challenge_id");
     return json(await transaction(db=>getBrowserCaptureSession(db,actorRequired(actor),
-      idSchema.parse(url.searchParams.get("device_id")),challengeId ? idSchema.parse(challengeId) : undefined)));
+      idSchema.parse(url.searchParams.get("device_id")),challengeId ? idSchema.parse(challengeId) : undefined,url.searchParams.get("with_meta") === "1")));
   }
   if(method==="GET" && path==="/staff/capture/browser-devices") {
     return json(await transaction(db=>listBrowserCaptureDevices(db,actorRequired(actor))));

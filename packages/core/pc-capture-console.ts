@@ -504,7 +504,7 @@ export async function getPcCaptureConsoleContext(
     ? (
         await db.query(
           `select m.id, m.capture_key, m.media_kind, m.source_type, m.processing_state, m.original_ready,
-                  m.pixel_width, m.pixel_height, m.actual_captured_at, m.device_id, m.camera_role
+                  m.original_object_id, m.pixel_width, m.pixel_height, m.actual_captured_at, m.device_id, m.camera_role
            from media_evidence_records m
            join capture_commands c on c.id = m.command_id
            where c.inspection_task_id = $1
@@ -514,6 +514,48 @@ export async function getPcCaptureConsoleContext(
         )
       ).rows
     : [];
+
+  const taskContext = query.inspection_task_id
+    ? (
+        await db.query<{
+          order_public_no: string | null;
+          item_code: string | null;
+          workstation_code: string | null;
+          warehouse_code: string | null;
+          warehouse_id: string | null;
+        }>(
+          `select o.public_no as order_public_no,
+                  wi.code as item_code,
+                  ws.station_code as workstation_code,
+                  wh.warehouse_code as warehouse_code,
+                  coalesce(t.warehouse_id, ws.warehouse_id) as warehouse_id
+           from inspection_tasks t
+           join order_lines l on l.id = t.order_line_id
+           join orders o on o.id = l.order_id
+           left join order_line_item_links a on a.id = t.assignment_id
+           left join warehouse_items wi on wi.id = a.item_id
+           left join workstations ws on ws.id = coalesce(t.workstation_id, $2::uuid)
+           left join warehouses wh on wh.id = coalesce(t.warehouse_id, ws.warehouse_id, $3::uuid)
+           where t.id = $1`,
+          [query.inspection_task_id, effectiveWorkstationId, effectiveWarehouseId],
+        )
+      ).rows[0] ?? null
+    : null;
+
+  const availableWorkstations = (
+    await db.query(
+      `select w.id, w.warehouse_id, w.station_code, w.station_type, w.name_zh, w.name_en,
+              wh.warehouse_code, wh.name_zh as warehouse_name_zh, wh.name_en as warehouse_name_en
+       from workstations w
+       join warehouses wh on wh.id = w.warehouse_id
+       where w.status = 'active' and wh.status = 'active'
+         and ($1::uuid[] is null or w.warehouse_id = any($1::uuid[]))
+         and ($2::uuid is null or w.warehouse_id = $2::uuid)
+       order by wh.warehouse_code asc, w.station_code asc
+       limit 100`,
+      [scoped, effectiveWarehouseId],
+    )
+  ).rows;
 
   const videoTask = query.inspection_task_id ? (await db.query(`select t.compiled_modules,t.assignee_id,t.order_line_id,l.attributes line_attributes,o.commerce_cart_id,o.commercial_snapshot,o.paid_at
     from inspection_tasks t join order_lines l on l.id=t.order_line_id join orders o on o.id=l.order_id where t.id=$1`,
@@ -526,6 +568,9 @@ export async function getPcCaptureConsoleContext(
   return {
     preferences,
     workstation_id: effectiveWorkstationId,
+    warehouse_id: effectiveWarehouseId,
+    task_context: taskContext,
+    available_workstations: availableWorkstations,
     sessions,
     pending_commands: pendingCommands,
     active_recordings: activeRecordings,

@@ -3,7 +3,41 @@
   grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   min-width: 0;
+}
+.captureSplit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+  align-items: start;
+}
+.captureMainArea {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
   container: inspection / inline-size;
+}
+.captureTopAside {
+  order: -1;
+  min-width: 0;
+}
+.captureDockAside {
+  order: -1;
+  min-width: 0;
+}
+@media (min-width: 1200px) {
+  .captureSplitDocked {
+    grid-template-columns: minmax(0, 1fr) var(--capture-dock-w, 420px);
+    gap: 14px;
+  }
+  .captureDockAside {
+    order: 0;
+    position: sticky;
+    top: 76px;
+    max-height: calc(100vh - 92px);
+    overflow-y: auto;
+  }
 }
 .columns {
   display: grid;

@@ -1290,12 +1290,26 @@ export async function pollCaptureSessionEvents(
     )
   ).rows;
 
+  const pendingGalleryImports = (
+    await db.query(
+      `select g.*, c.checkpoint_code, c.evidence_purpose, c.inspection_task_id
+       from capture_gallery_import_requests g
+       left join capture_commands c on c.id = g.command_id
+       where g.device_id = $1
+         and g.request_status in ('requested', 'picker_opened', 'selected')
+         and g.expires_at > now()
+       order by g.created_at asc`,
+      [session.device_id],
+    )
+  ).rows;
+
   return {
     session,
     command_events: commandEvents,
     webrtc_signals: webrtcSignals,
     camera_control_events: cameraControlEvents,
     active_commands: activeCommands,
+    pending_gallery_imports: pendingGalleryImports,
     max_seq: Math.max(afterSeq, ...commandEvents.map((e: any) => Number(e.seq))),
     max_signal_seq: Math.max(afterSignalSeq, ...webrtcSignals.map((s: any) => Number(s.seq))),
     max_control_seq: Math.max(
@@ -1466,11 +1480,24 @@ export async function postWebRtcSignal(
   );
 }
 
-export async function getBrowserCaptureSession(db: DB, actor: Actor, deviceId: string, challengeId?: string) {
+export async function getBrowserCaptureSession(db: DB, actor: Actor, deviceId: string, challengeId?: string, includeMeta = false) {
   await requireStaffPermission(db, actor, "capture_channel.control");
-  const result = await db.query<{ id: string }>(
-    `select s.id from capture_control_sessions s
+  const result = await db.query<{
+    id: string;
+    camera_role: string;
+    workstation_id: string;
+    warehouse_id: string;
+    device_code: string;
+    station_code: string;
+    warehouse_code: string;
+  }>(
+    `select s.id, s.camera_role, s.workstation_id, s.warehouse_id,
+            d.device_code, w.station_code, wh.warehouse_code
+     from capture_control_sessions s
      join device_control_leases l on l.id = s.control_lease_id
+     join warehouse_devices d on d.id = s.device_id
+     join workstations w on w.id = s.workstation_id
+     join warehouses wh on wh.id = s.warehouse_id
      where s.device_id = $1 and s.operator_user_id = $2 and s.session_status in ('active', 'reconnecting')
        and l.status = 'active' and l.holder_user_id = $2 and l.expires_at > now()
        and ($3::uuid is null or exists (
@@ -1482,7 +1509,16 @@ export async function getBrowserCaptureSession(db: DB, actor: Actor, deviceId: s
   const current = result.rows[0];
   if (!current) return { session_id: null };
   await assertSessionLiveAndAuthorized(db, actor, current.id);
-  return { session_id: current.id };
+  if (!includeMeta) return { session_id: current.id };
+  return {
+    session_id: current.id,
+    camera_role: current.camera_role,
+    device_code: current.device_code,
+    workstation_id: current.workstation_id,
+    workstation_code: current.station_code,
+    warehouse_id: current.warehouse_id,
+    warehouse_code: current.warehouse_code,
+  };
 }
 
 export async function listBrowserCaptureDevices(db: DB, actor: Actor) {

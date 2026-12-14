@@ -32,7 +32,10 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
   const sign=useSignatureUpload();
   const d = home.data;
   const isFixedStation = d?.active_session?.mode === "fixed_capture_station";
-  const canLoadInbox = Boolean(d && !isFixedStation && d.capabilities?.inbox_notifications?.enabled);
+  const hasActiveCaptureLease = (d?.active_device_leases?.length ?? 0) > 0;
+  const canLoadInbox = Boolean(
+    d && !isFixedStation && !hasActiveCaptureLease && d.capabilities?.inbox_notifications?.enabled,
+  );
   const storageKey = actor?.id ? `qcw_mobile_offline_drafts_v1:${actor.id}` : null;
 
   const [notice, setNotice] = useState<string>();
@@ -40,6 +43,9 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
   const [scanResult, setScanResult] = useState<Row | null>(null);
   const [offlineDrafts, setOfflineDrafts] = useState<OfflineDraft[]>([]);
   const [inboxRows, setInboxRows] = useState<Row[]>([]);
+  const [activeTab, setActiveTab] = useState<
+    "scan" | "receiving" | "move" | "stocktake" | "pick" | "handover" | "exceptions" | "mode" | "all"
+  >("scan");
 
   useEffect(() => {
     if (!storageKey) return;
@@ -95,6 +101,7 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
       d?.capabilities?.outbound_handover?.enabled,
   );
   const currentModeCode = String(d?.active_session?.mode ?? "handheld_mobile");
+  const showSection = (tab: typeof activeTab) => activeTab === "all" || activeTab === tab;
   const currentModeLabel =
     currentModeCode === "fixed_capture_station"
       ? copy("固定摄影机位", "Fixed photo station")
@@ -159,17 +166,6 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
             `Active roles: ${roleDisplay} · Fixed photo stations and personal handheld sessions stay isolated; floor actions and warehouse scopes are enforced live by the server.`,
           )}
         </p>
-        <div className="actions" style={{ marginTop: 8 }}>
-          {(
-            d?.pc_handoff_links ?? [
-              { code: "capture", label_zh: "PC 质检与摄影台", label_en: "PC QC & Photo Desk", href: "/wh/execute" },
-            ]
-          ).map((lnk: Row) => (
-            <Link key={lnk.code} className="button sm" href={lnk.href}>
-              {isZh ? lnk.label_zh : (lnk.label_en ?? lnk.label_zh)}
-            </Link>
-          ))}
-        </div>
       </div>
 
       {home.error && <ErrorBlock error={home.error} />}
@@ -186,11 +182,79 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
 
       {d && (
         <>
+          {/* Dual Entry Cards (§114.4) above the fold: Wireless Camera Pairing vs Mobile Floor Operations */}
+          <div className="mobile-hero-grid" style={{ marginBottom: 12 }}>
+            {d.capabilities?.fixed_capture_station?.enabled ? (
+              <div className="panel stack-xs" style={{ margin: 0 }}>
+                <strong>{copy("📷 连接 PC 摄影工位", "📷 Pair PC Camera Station")}</strong>
+                <span className="small muted">
+                  {copy("加入无线拍照、延时倒计时、录像与授权相册导入。", "Join PC console for remote live framing, timer, video & gallery import.")}
+                </span>
+                <div>
+                  <Link className="button sm primary" href="/wh/camera">
+                    {copy("进入无线摄影配对 →", "Open Wireless Camera →")}
+                  </Link>
+                </div>
+              </div>
+            ) : (
+              <div className="panel stack-xs" style={{ margin: 0 }}>
+                <strong>{copy("📷 无线摄影工位", "📷 Wireless Camera Station")}</strong>
+                <span className="small muted">{copy("当前角色未授权固定机位控制。", "Not enabled for your role.")}</span>
+              </div>
+            )}
+
+            <div className="panel stack-xs" style={{ margin: 0 }}>
+              <strong>{copy("📦 现场移动作业", "📦 Floor Operations")}</strong>
+              <span className="small muted">
+                {isFixedStation || hasActiveCaptureLease
+                  ? copy("当前账号正占用固定机位租约，请进入摄影端或先释放机位再切回手持作业。", "You hold an active camera station lease. Continue on Wireless Camera or release the lease to run floor jobs.")
+                  : copy("扫码、收货、上架移库、盘点、拣货交接、异常与待办。", "Scan, receiving, putaway, stocktake, pick/handover & inbox.")}
+              </span>
+              <div className="actions">
+                {!isFixedStation && !hasActiveCaptureLease ? (
+                  <>
+                    <button type="button" className="button sm" onClick={() => setActiveTab("scan")}>
+                      {copy("扫码与收货", "Scan & Intake")}
+                    </button>
+                    <button type="button" className="button sm ghost" onClick={() => setActiveTab(activeTab === "all" ? "scan" : "all")}>
+                      {activeTab === "all" ? copy("收起为单场景视图", "Single scenario view") : copy("查看全部面板", "Show all")}
+                    </button>
+                  </>
+                ) : (
+                  <button type="button" className="button sm" onClick={() => setActiveTab("mode")}>
+                    {copy("切换模式 / 释放机位", "Release Lease / Mode")}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {hasActiveCaptureLease && !isFixedStation && (
+            <div className="notice" role="status" style={{ marginBottom: 12 }}>
+              <div className="stack-xs">
+                <span>
+                  {copy(
+                    `当前账号持有 ${(d.active_device_leases ?? []).length} 个固定摄影机位租约。手持端收件箱与库内写操作已按安全规范隔离。`,
+                    `You currently hold ${(d.active_device_leases ?? []).length} active camera station lease(s). Handheld inbox & floor mutations stay paused until you release the lease.`,
+                  )}
+                </span>
+                <div className="actions">
+                  <Link className="button sm primary" href="/wh/camera">
+                    {copy("继续摄影取景", "Continue on Camera")}
+                  </Link>
+                  <button type="button" className="button sm" onClick={() => setActiveTab("mode")}>
+                    {copy("前往释放机位并切回手持", "Release Lease & Switch Mode")}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           <div className="metric-strip" aria-label={copy("移动终端当前状态", "Live mobile terminal status")}>
             <div className="metric">
               <span>{copy("当前终端模式", "Current terminal mode")}</span>
               <strong>
-                <Tag tone={isFixedStation ? "blue" : "green"}>{currentModeLabel}</Tag>
+                <Tag tone={isFixedStation ? "blue" : hasActiveCaptureLease ? "yellow" : "green"}>{currentModeLabel}</Tag>
               </strong>
               <small>
                 {copy(
@@ -219,18 +283,59 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
             {!isFixedStation && (
               <div className="metric">
                 <span>{copy("未读消息 / 离线草稿", "Unread inbox / offline drafts")}</span>
-                <strong>{d.unread_inbox_count ?? 0} / {offlineDrafts.length}</strong>
+                <strong>{hasActiveCaptureLease ? "—" : (d.unread_inbox_count ?? 0)} / {offlineDrafts.length}</strong>
                 <small>{copy("离线草稿须重连复验后生效", "Offline drafts sync only after reconnect check")}</small>
               </div>
             )}
           </div>
 
-          {d.capabilities?.fixed_capture_station?.enabled && (
-            <div className="actions" style={{ marginTop: 0 }}>
-              <Link className="button" href="/wh/camera">{copy("打开手机摄影配对", "Open mobile camera pairing")}</Link>
+          <details className="panel" style={{ marginBottom: 12 }}>
+            <summary className="small muted" style={{ cursor: "pointer", fontWeight: 600 }}>
+              {copy("PC 端工作台直达入口", "PC Workbench Quick Links")}
+            </summary>
+            <div className="actions" style={{ marginTop: 8 }}>
+              {(
+                d?.pc_handoff_links ?? [
+                  { code: "capture", label_zh: copy("PC 质检与摄影台", "PC QC & Photo Desk"), label_en: "PC QC & Photo Desk", href: "/wh/execute" },
+                ]
+              ).map((lnk: Row) => (
+                <Link key={lnk.code} className="button sm" href={lnk.href}>
+                  {isZh ? lnk.label_zh : (lnk.label_en ?? lnk.label_zh)}
+                </Link>
+              ))}
+            </div>
+          </details>
+
+          {!isFixedStation && (
+            <div className="mobile-scenario-tabs" role="tablist" aria-label={copy("移动作业场景切换", "Mobile scenario switcher")} style={{ marginBottom: 12 }}>
+              {[
+                ["scan", copy("扫码查验", "Scan"), Boolean(d.capabilities?.scan_lookup?.enabled || hasAnyHandheldCap)],
+                ["receiving", copy("收货拆包", "Receiving"), Boolean(d.capabilities?.receiving_intake?.enabled)],
+                ["move", copy("上架移库", "Putaway / Move"), Boolean(d.capabilities?.inventory_putaway_move?.enabled)],
+                ["stocktake", copy("库存盘点", "Stocktake"), Boolean(d.capabilities?.stocktake?.enabled)],
+                ["pick", copy("拣货打包", "Pick / Pack"), Boolean(d.capabilities?.picking_packing?.enabled)],
+                ["handover", copy("寄件交接", "Handover"), Boolean(d.capabilities?.outbound_handover?.enabled)],
+                ["exceptions", copy("异常与待办", "Issues & Inbox"), Boolean(d.capabilities?.exception_report?.enabled || d.capabilities?.inbox_notifications?.enabled)],
+                ["mode", copy("终端模式 / 权限", "Mode & Access"), true],
+                ["all", copy("全部展开", "All"), true],
+              ]
+                .filter(([, , enabled]) => enabled)
+                .map(([key, lbl]) => (
+                  <button
+                    key={String(key)}
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === key}
+                    className={`button sm ${activeTab === key ? "primary" : "ghost"}`}
+                    onClick={() => setActiveTab(key as typeof activeTab)}
+                  >
+                    {lbl}
+                  </button>
+                ))}
             </div>
           )}
 
+          {(isFixedStation || showSection("mode")) && (
           <Panel title={copy("终端工作模式与控制权交接", "Terminal Work Mode & Control Handover")}>
             <Form
               label={copy("切换手机作业模式", "Switch mobile mode")}
@@ -297,6 +402,7 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
               </label>
             </Form>
           </Panel>
+          )}
 
           {isFixedStation ? (
             <Panel title={copy("固定机位摄影隔离模式", "Fixed Capture Station Isolation Mode")}>
@@ -310,6 +416,7 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
             </Panel>
           ) : (
             <>
+              {showSection("mode") && (
               <Panel title={copy("当前角色可用移动功能", "Authorized Mobile Capabilities")}>
                 <Table
                   headers={[copy("功能模块", "Capability"), copy("状态", "Status"), copy("权限说明", "Access Details")]}
@@ -325,9 +432,10 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                   ]}
                 />
               </Panel>
+              )}
 
               <div className="ops-columns balanced">
-                {d.capabilities?.scan_lookup?.enabled && (
+                {showSection("scan") && d.capabilities?.scan_lookup?.enabled && (
                   <Panel title={copy("移动端扫码查验", "Mobile Barcode Lookup")}>
                     <MobileBarcodeCamera onResult={result => {
                       setErr(undefined);
@@ -361,7 +469,7 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                   </Panel>
                 )}
 
-                {d.capabilities?.receiving_intake?.enabled && (
+                {showSection("receiving") && d.capabilities?.receiving_intake?.enabled && (
                   <Panel title={copy("连续扫码收货", "Continuous Receiving Check-In")}>
                     <Form
                       label={copy("确认收货入库", "Confirm Check-In")}
@@ -406,7 +514,7 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                   </Panel>
                 )}
 
-                {d.capabilities?.inventory_putaway_move?.enabled && (
+                {showSection("move") && d.capabilities?.inventory_putaway_move?.enabled && (
                   <Panel
                     title={copy("移动端上架与移库", "Mobile Putaway & Bin Move")}
                     badge={<Link className="button sm" href="/wh/putaway">{copy("打开 PC 上架台 →", "Open PC Putaway Desk →")}</Link>}
@@ -448,7 +556,7 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                   </Panel>
                 )}
 
-                {d.capabilities?.picking_packing?.enabled && (
+                {showSection("pick") && d.capabilities?.picking_packing?.enabled && (
                   <Panel
                     title={copy("移动端拣货扫码", "Mobile Pick Scan")}
                     badge={<Link className="button sm" href="/wh/packing">{copy("打开 PC 打包台 →", "Open PC Packing Desk →")}</Link>}
@@ -483,7 +591,7 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                   </Panel>
                 )}
 
-                {d.capabilities?.exception_report?.enabled && (
+                {showSection("exceptions") && d.capabilities?.exception_report?.enabled && (
                   <Panel title={copy("异常登记与取证", "Exception & Incident Intake")}>
                     <Form
                       label={copy("登记异常", "Report Exception")}
@@ -532,7 +640,7 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                   </Panel>
                 )}
 
-                {hasAnyHandheldCap && (
+                {(showSection("scan") || showSection("exceptions")) && hasAnyHandheldCap && (
                   <Panel
                     title={copy("离线草稿暂存", "Offline Draft Staging")}
                     subtitle={copy("未联网时仅作本地暂存，重连后经服务端复验生效。", "Saved locally while offline; verified by server upon sync.")}
@@ -616,7 +724,7 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                 )}
               </div>
 
-              {d.capabilities?.stocktake?.enabled && (
+              {showSection("stocktake") && d.capabilities?.stocktake?.enabled && (
                 <Panel
                   title={copy("移动端盘点扫描与提交", "Mobile Stocktake Scan & Submit")}
                   subtitle={copy("盘点差异调整须提交至 PC 端由独立复核人审批。", "Variance adjustments require independent review on the PC desk.")}
@@ -694,7 +802,7 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                 </Panel>
               )}
 
-              {d.capabilities?.outbound_handover?.enabled && (
+              {showSection("handover") && d.capabilities?.outbound_handover?.enabled && (
                 <Panel
                   title={copy("出库运单登记与扫描交接", "Outbound Waybill & Scan Handover")}
                   subtitle={copy("交接前自动校验付款与冻结状态。", "Verifies payment and hold release guards prior to handover.")}
@@ -797,7 +905,7 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                 </Panel>
               )}
 
-              {d.capabilities?.inbox_notifications?.enabled && (
+              {showSection("exceptions") && d.capabilities?.inbox_notifications?.enabled && (
                 <Panel title={copy("个人收件箱与待办提醒", "Personal Inbox & Tasks")}>
                   <Table
                     headers={[copy("主题", "Subject"), copy("状态", "Status"), copy("时间", "Time"), copy("操作", "Action")]}

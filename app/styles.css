@@ -2660,9 +2660,8 @@ button.option-card.disabled, .option-card.disabled {
     transform: none;
     width: min(340px, 100% - 24px);
   }
-  .workspace-top .locale-select { grid-area: language; }
-  .workspace-top .workspace-signout { grid-area: signout; justify-self: end; }
-  .workspace-top .locale-select, .workspace-top .workspace-signout { max-width: 6.5rem; }
+  .workspace-top .locale-select { grid-area: language; max-width: 7.75rem; }
+  .workspace-top .workspace-signout { grid-area: signout; justify-self: end; max-width: 6.5rem; }
   .workspace-top .locale-select select { min-width: 0; max-width: 100%; }
   .workspace-top .workspace-account {
     grid-area: account;
@@ -3935,5 +3934,246 @@ button.admin-tab.active .admin-tab-count {
   .m28-backup .m28-run-summary .code {
     flex-basis: 100%;
     min-inline-size: 0;
+  }
+}
+
+/* Batch 3L: Production PC & Mobile Wireless Linked Capture Console & Mobile Workbench */
+.capture-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  background: var(--white);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.capture-bar.is-enlarged {
+  border-color: #2563eb;
+  box-shadow: 0 2px 10px rgba(37, 99, 235, 0.12);
+}
+.capture-dock-panel {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  background: var(--white);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.capture-context-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 8px 10px;
+  background: #f5f8fd;
+  border: 1px solid #dbe5f3;
+  border-radius: 8px;
+  font-size: 12px;
+  color: #324a64;
+}
+.capture-role-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+.capture-role-card,
+button.capture-role-card {
+  display: grid;
+  gap: 6px;
+  width: 100%;
+  height: auto;
+  min-height: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #ffffff;
+  color: var(--text);
+  font-weight: 400;
+  text-align: left;
+  white-space: normal;
+  align-content: start;
+  align-items: stretch;
+  justify-content: stretch;
+  cursor: pointer;
+}
+.capture-role-card.is-selected {
+  border-color: #2563eb;
+  background: #eff5ff;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.12);
+}
+.capture-stage {
+  position: relative;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #0b1220;
+  color: #f8fafc;
+  border: 1px solid #1e293b;
+}
+.capture-video-box {
+  position: relative;
+  width: 100%;
+  min-height: 240px;
+  max-height: 52vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: #060b14;
+}
+.capture-stage.is-enlarged .capture-video-box {
+  min-height: 400px;
+  max-height: 66vh;
+}
+.capture-video-box video {
+  display: block;
+  width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  transition: transform 0.18s ease;
+}
+.capture-grid-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.22) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.22) 1px, transparent 1px);
+  background-size: 33.333% 33.333%;
+}
+.capture-hud-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 10px;
+  background: rgba(15, 23, 42, 0.92);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+  font-size: 12px;
+}
+.capture-focus-reticle {
+  position: absolute;
+  width: 44px;
+  height: 44px;
+  margin-left: -22px;
+  margin-top: -22px;
+  border: 2px solid #fbbf24;
+  border-radius: 6px;
+  pointer-events: none;
+  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.35);
+}
+.capture-shutter-bar {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  background: #f8fafd;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.capture-thumb-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px;
+}
+.capture-thumb-card {
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #ffffff;
+}
+.capture-thumb-img {
+  width: 100%;
+  height: 96px;
+  object-fit: cover;
+  border-radius: 6px;
+  background: #0f172a;
+}
+.capture-lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: rgba(15, 23, 42, 0.78);
+  display: grid;
+  place-items: center;
+  padding: 20px;
+}
+.capture-lightbox-dialog {
+  width: min(920px, 100%);
+  max-height: 92vh;
+  overflow: auto;
+  background: #ffffff;
+  border-radius: 12px;
+  padding: 16px;
+  display: grid;
+  gap: 12px;
+}
+.mobile-capture-fullscreen {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 12px;
+  background: #0b1220;
+  color: #f8fafc;
+  border: 1px solid #1e293b;
+}
+.mobile-capture-hud {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  font-size: 12px;
+}
+.mobile-capture-viewfinder {
+  position: relative;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #020617;
+  min-height: 46vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.mobile-capture-viewfinder video {
+  display: block;
+  width: 100%;
+  max-height: 58vh;
+  object-fit: contain;
+}
+.mobile-capture-countdown {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: rgba(2, 6, 23, 0.56);
+  pointer-events: none;
+}
+.mobile-capture-countdown strong {
+  font-size: 72px;
+  line-height: 1;
+  color: #ffffff;
+  text-shadow: 0 4px 18px rgba(0, 0, 0, 0.6);
+}
+.mobile-hero-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.mobile-scenario-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+@media (max-width: 640px) {
+  .mobile-hero-grid {
+    grid-template-columns: 1fr;
   }
 }

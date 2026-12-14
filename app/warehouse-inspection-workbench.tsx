@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { normalizeLocaleTag, toLegacyDbLocale } from "../packages/core/locale-contract";
 import { sanitizeSvgPure } from "../packages/core/svg-sanitizer-pure";
 import { EvidencePhotoEditorModal } from "./evidence-photo-editor";
@@ -17,7 +17,7 @@ import {
   type InspectionWatermark, type OfflineQueueItem, type OfflineQueueStore, type SaveReceipt, type UnverifiedQueueWrite,
 } from "./warehouse-inspection-queue";
 import { OperationNotes } from "./operation-notes";
-import { PcCaptureConsole } from "./pc-capture-console";
+import { PcCaptureConsole, type CaptureConsoleLayoutMode } from "./pc-capture-console";
 import { useLocale } from "./locale-context";
 import layout from "./warehouse-inspection.module.css";
 import {
@@ -161,6 +161,8 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
   const storageKey = `qcw_wb_queue_${actor?.id ?? "staff"}_${id}`;
 
   const [selectedPoint, setSelectedPoint] = useState<InspectionTarget | null>(null);
+  const [captureLayoutMode, setCaptureLayoutMode] = useState<CaptureConsoleLayoutMode>("collapsed");
+  const [captureDockWidthPx, setCaptureDockWidthPx] = useState<number>(420);
   const [focusRequest, setFocusRequest] = useState<typeof selectedPoint>(null);
   const [editingEvidenceId, setEditingEvidenceId] = useState<string | null>(null);
   const [editorMediaList, setEditorMediaList] = useState<Row[]>([]);
@@ -840,7 +842,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
               : say("本件无按变体分配的加项", "No variant-specific add-ons for this item")}
           </div>}
         </div>
-        <div className={`actions ${layout.summaryActions}`}>
+        <div className={`actions ${layout.summaryActions}`} style={{ alignItems: "center" }}>
           <Tag tone={data.state === "IN_PROGRESS" ? "blue" : data.state === "SUBMITTED" ? "green" : "yellow"}>
             {paidScopeBlocked && data.state==="READY"
               ? videoCompilationPending ? say("待编译","Awaiting compilation") : say("待补证","Scope on hold")
@@ -923,33 +925,6 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
       {statusMessage && <div className="notice">{statusMessage}</div>}
       {saveError && <div role="alert" className="panel" style={{ borderColor: "#dc2626", color: "#991b1b" }}>{saveError}</div>}
 
-      <PcCaptureConsole
-        inspectionTaskId={id}
-        workstationId={data.workstation_id ?? null}
-        checkpointCode={selectedPointId ?? null}
-        presetCode={data.active_camera_preset_code ?? null}
-        onSelectEvidence={async (evId) => {
-          setSaveError(null);
-          try {
-            await request(`/staff/evidence/${evId}/links`, "POST", {
-              entity_type: "inspection_task",
-              entity_id: id,
-              link_role: "qa_selected",
-              reason: selectedPointId ? `workbench_checkpoint:${selectedPointId}` : "workbench_selected",
-            });
-            setStatusMessage(
-              say(`已将服务端核验原件 ${evId} 通过媒体链路正式绑定到质检任务${selectedPointId ? ` (${selectedPointId})` : ""}。`, `Linked verified original ${evId} to this task${selectedPointId ? ` (${selectedPointId})` : ""}.`),
-            );
-          } catch (err) {
-            setSaveError(err instanceof Error ? err.message : say("无法将证据关联到本检查任务", "Failed to link evidence to inspection task"));
-          }
-        }}
-        onOpenEditor={(evId, list) => {
-          setEditorMediaList(list);
-          setEditingEvidenceId(evId);
-        }}
-      />
-
       {editingEvidenceId && (
         <EvidencePhotoEditorModal
           key={editingEvidenceId}
@@ -964,12 +939,25 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
         />
       )}
 
-      <nav className={layout.jumps} aria-label={locale === "zh-CN" ? "质检工作区" : "Inspection sections"}>
-        <a className="button sm" href="#inspection-samples">{locale === "zh-CN" ? "样品与扫码" : "Samples"}</a>
-        <a className="button sm" href="#inspection-reference">{locale === "zh-CN" ? "点位与参考" : "Reference"}</a>
-        <a className="button sm" href="#inspection-results">{locale === "zh-CN" ? "实测与证据" : "Results"}</a>
-      </nav>
-      <div className={`workbench-three-col ${layout.columns}`}>
+      <div
+        className={
+          captureLayoutMode === "docked"
+            ? `${layout.captureSplit} ${layout.captureSplitDocked}`
+            : layout.captureSplit
+        }
+        style={
+          captureLayoutMode === "docked"
+            ? ({ "--capture-dock-w": `${captureDockWidthPx}px` } as CSSProperties)
+            : undefined
+        }
+      >
+        <div className={layout.captureMainArea}>
+          <nav className={layout.jumps} aria-label={locale === "zh-CN" ? "质检工作区" : "Inspection sections"}>
+            <a className="button sm" href="#inspection-samples">{locale === "zh-CN" ? "样品与扫码" : "Samples"}</a>
+            <a className="button sm" href="#inspection-reference">{locale === "zh-CN" ? "点位与参考" : "Reference"}</a>
+            <a className="button sm" href="#inspection-results">{locale === "zh-CN" ? "实测与证据" : "Results"}</a>
+          </nav>
+          <div className={`workbench-three-col ${layout.columns}`}>
         {/* LEFT COLUMN: Navigation, Scan-Switch, Sibling Samples & Instructions */}
         <div id="inspection-samples" className="wb-left-col" style={{ display: "grid", gap: 12 }}>
           <Panel title={say("1. 同单样品与扫码切换", "1. Scan and switch samples")} subtitle={say("支持扫码实时切换同单其他件号 / 尺码任务。", "Scan a sample on this order to open its inspection task.")}>
@@ -1981,6 +1969,44 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
             </Action>
           </Panel>
         </div>
+      </div>
+        </div>
+        <aside className={captureLayoutMode === "docked" ? layout.captureDockAside : layout.captureTopAside}>
+          <PcCaptureConsole
+            inspectionTaskId={id}
+            workstationId={data.workstation_id ?? null}
+            warehouseId={data.warehouse_id ?? null}
+            orderPublicNo={data.order_public_no ?? null}
+            itemCode={data.item_code ?? null}
+            checkpointCode={selectedPointId ?? null}
+            checkpointLabel={allChecks.find((c) => c.key === selectedPointId)?.[zh ? "zh" : "label"] ?? selectedPointId ?? null}
+            presetCode={data.active_camera_preset_code ?? null}
+            onLayoutChange={(mode, widthPx) => {
+              setCaptureLayoutMode(mode);
+              setCaptureDockWidthPx(widthPx);
+            }}
+            onSelectEvidence={async (evId) => {
+              setSaveError(null);
+              try {
+                await request(`/staff/evidence/${evId}/links`, "POST", {
+                  entity_type: "inspection_task",
+                  entity_id: id,
+                  link_role: "qa_selected",
+                  reason: selectedPointId ? `workbench_checkpoint:${selectedPointId}` : "workbench_selected",
+                });
+                setStatusMessage(
+                  say(`已将服务端核验原件 ${evId} 通过媒体链路正式绑定到质检任务${selectedPointId ? ` (${selectedPointId})` : ""}。`, `Linked verified original ${evId} to this task${selectedPointId ? ` (${selectedPointId})` : ""}.`),
+                );
+              } catch (err) {
+                setSaveError(err instanceof Error ? err.message : say("无法将证据关联到本检查任务", "Failed to link evidence to inspection task"));
+              }
+            }}
+            onOpenEditor={(evId, list) => {
+              setEditorMediaList(list);
+              setEditingEvidenceId(evId);
+            }}
+          />
+        </aside>
       </div>
     </section>
   );
