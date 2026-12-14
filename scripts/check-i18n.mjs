@@ -20,6 +20,12 @@ const GUARDED_BILINGUAL_PAGES = [
   { path: "app/admin-device-history.tsx", contract: "ctxProp" },
   { path: "app/mobile-capture-pairing.tsx", contract: "useLocale" },
   { path: "app/ai-reservation-evidence-actions.tsx", contract: "copyProp" },
+  { path: "app/admin-customers.tsx", contract: "useLocale" },
+  { path: "app/admin-integrations.tsx", contract: "useLocale" },
+  { path: "app/admin-capture-verification.tsx", contract: "useLocale" },
+  { path: "app/admin-capacity-sla.tsx", contract: "useLocale" },
+  { path: "app/admin-config-inventory.tsx", contract: "useLocale" },
+  { path: "app/admin-storage.tsx", contract: "useLocale" },
 ];
 
 function stripCommentsPreserveLines(source) {
