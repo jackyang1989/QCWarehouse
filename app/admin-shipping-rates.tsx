@@ -69,7 +69,8 @@ function useMunicipalitySafeRegions() {
 
 export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
   const { locale } = useLocale();
-  const copy = (zh: string, en: string) => locale === "zh-CN" ? zh : en;
+  const isZh = locale === "zh-CN";
+  const copy = (zh: string, en: string) => (isZh ? zh : en);
   const overview = useLoad("/staff/admin/freight/overview");
   const [tab, setTab] = useState<"templates" | "fx" | "zones" | "preview">("templates");
   const [bilingualTplId, setBilingualTplId] = useState("");
@@ -148,7 +149,7 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
   function buildVersionPayload() {
     const baseRule: DraftRegionRule = {
       match_scope: "default",
-      target_label: "全区兜底默认规则",
+      target_label: copy("全区兜底默认规则", "Default fallback rule"),
       rule_kind: billingMode === "manual_quote" ? "restricted_manual" : "rate",
       is_explicit_exception: false,
       first_unit: firstUnit,
@@ -236,7 +237,7 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
               {!targetTemplateId && (
                 <>
                   <label>{copy("模板编码", "Template code")}<input value={tplCode} onChange={(e) => setTplCode(e.target.value.toUpperCase())} placeholder="DOM_ACTUAL_KG" /></label>
-                  <label>{copy("中文名称", "Chinese name")}<input value={tplNameZh} onChange={(e) => setTplNameZh(e.target.value)} placeholder="国内标准实重运费" /></label>
+                  <label>{copy("中文名称", "Chinese name")}<input value={tplNameZh} onChange={(e) => setTplNameZh(e.target.value)} placeholder={copy("国内标准实重运费", "Chinese display name")} /></label>
                 </>
               )}
             </div>
@@ -334,7 +335,7 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
                   {copy("选择区域组", "Choose regional group")}
                   <select value={ruleZoneId} onChange={(e) => setRuleZoneId(e.target.value)}>
                     <option value="">{copy("请选择区域组", "Choose a group")}</option>
-                    {zones.map((z) => <option key={z.id} value={z.id}>{z.code} — {z.name_zh}</option>)}
+                    {zones.map((z) => <option key={z.id} value={z.id}>{z.code} — {isZh ? z.name_zh : (z.name_en ?? z.name_zh)}</option>)}
                   </select>
                 </label>
               )}
@@ -352,21 +353,21 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
                   {copy("省份", "Province")}
                   <select value={ruleRegions.provId} onChange={(e) => { ruleRegions.setProvId(e.target.value); ruleRegions.setCityId(""); ruleRegions.setCntyId(""); }}>
                     <option value="">{copy("选择省份", "Choose province")}</option>
-                    {ruleRegions.provinces.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
+                    {ruleRegions.provinces.map((r) => <option key={r.id} value={r.id}>{isZh ? r.name_zh : (r.name_en ?? r.name_zh)}</option>)}
                   </select>
                 </label>
                 <label>
-                  目标城市
+                  {copy("目标城市", "Target city")}
                   <select value={ruleRegions.cityId} disabled={!ruleRegions.provId || ruleRegions.prefectures.length === 0} onChange={(e) => { ruleRegions.setCityId(e.target.value); ruleRegions.setCntyId(""); }}>
-                    <option value="">{ruleRegions.prefectures.length === 0 && ruleRegions.provId ? "— 直辖市 —" : "选择城市"}</option>
-                    {ruleRegions.prefectures.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
+                    <option value="">{ruleRegions.prefectures.length === 0 && ruleRegions.provId ? copy("— 直辖市 —", "— Municipality —") : copy("选择城市", "Choose city")}</option>
+                    {ruleRegions.prefectures.map((r) => <option key={r.id} value={r.id}>{isZh ? r.name_zh : (r.name_en ?? r.name_zh)}</option>)}
                   </select>
                 </label>
                 <label>
                   {copy("区县", "District")}
                   <select value={ruleRegions.cntyId} disabled={!ruleRegions.provId || (ruleRegions.prefectures.length > 0 && !ruleRegions.cityId)} onChange={(e) => ruleRegions.setCntyId(e.target.value)}>
                     <option value="">{copy("选择区县", "Choose district")}</option>
-                    {ruleRegions.counties.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
+                    {ruleRegions.counties.map((r) => <option key={r.id} value={r.id}>{isZh ? r.name_zh : (r.name_en ?? r.name_zh)}</option>)}
                   </select>
                 </label>
               </div>
@@ -391,20 +392,20 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
                 onClick={() => {
                   setErr(null);
                   let targetRegionId: string | undefined;
-                  let targetLabel = "全区默认";
+                  let targetLabel = copy("全区默认", "Default zone");
                   if (ruleScope === "province") targetRegionId = ruleRegions.provId || undefined;
                   if (ruleScope === "prefecture") targetRegionId = ruleRegions.cityId || undefined;
                   if (ruleScope === "county") targetRegionId = ruleRegions.cntyId || undefined;
                   if (["province", "prefecture", "county"].includes(ruleScope)) {
                     if (!targetRegionId) {
-                      setErr("请先选择对应层级的目标行政区。");
+                      setErr(copy("请先选择对应层级的目标行政区。", "Select a target region at the chosen level first."));
                       return;
                     }
                     const found = [...ruleRegions.provinces, ...ruleRegions.prefectures, ...ruleRegions.counties].find((x) => x.id === targetRegionId);
-                    targetLabel = found?.name_zh ?? targetRegionId;
+                    targetLabel = (isZh ? found?.name_zh : (found?.name_en ?? found?.name_zh)) ?? targetRegionId;
                   } else if (ruleScope === "delivery_zone") {
                     if (!ruleZoneId) {
-                      setErr("请选择区域组。");
+                      setErr(copy("请选择区域组。", "Select a regional group."));
                       return;
                     }
                     targetLabel = zones.find((z) => z.id === ruleZoneId)?.code ?? ruleZoneId;
@@ -429,11 +430,11 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
                   ]);
                 }}
               >
-                追加该条区域规则到草稿列表 ({extraRules.length})
+                {copy(`追加该条区域规则到草稿列表 (${extraRules.length})`, `Add regional rule to draft (${extraRules.length})`)}
               </button>
 
               {extraRules.length > 0 && (
-                <button type="button" className="button" onClick={() => setExtraRules([])}>清空追加规则</button>
+                <button type="button" className="button" onClick={() => setExtraRules([])}>{copy("清空追加规则", "Clear extra rules")}</button>
               )}
 
               <Action
@@ -444,7 +445,12 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
                     const verPayload = buildVersionPayload();
                     if (targetTemplateId) {
                       const ver = await request(`/staff/admin/freight/templates/${targetTemplateId}/versions`, "POST", verPayload);
-                      setBanner(`已为模板追加 v${ver.version} 草稿。`);
+                      setBanner(
+                        copy(
+                          `已为模板追加 v${ver.version} 草稿。`,
+                          `Added draft v${ver.version} to template.`,
+                        ),
+                      );
                     } else {
                       const created = await request("/staff/admin/freight/templates", "POST", {
                         code: tplCode,
@@ -457,7 +463,12 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
                         is_default: isDefault,
                         initial_version: verPayload,
                       });
-                      setBanner(`已创建运费模板 ${created.template.code}（v1 草稿）。`);
+                      setBanner(
+                        copy(
+                          `已创建运费模板 ${created.template.code}（v1 草稿）。`,
+                          `Created shipping template ${created.template.code} (v1 draft).`,
+                        ),
+                      );
                     }
                     overview.reload();
                   } catch (e) {
@@ -465,32 +476,35 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
                   }
                 }}
               >
-                {targetTemplateId ? "保存为新版本草稿 (v2+)" : "创建模板与 v1 草稿"}
+                {targetTemplateId ? copy("保存为新版本草稿 (v2+)", "Save new revision draft (v2+)") : copy("创建模板与 v1 草稿", "Create template & v1 draft")}
               </Action>
             </div>
 
             {extraRules.length > 0 && (
               <Table
-                headers={["层级", "目标", "类型", "显式例外", "首阶/续阶销售"]}
+                headers={[copy("层级", "Scope"), copy("目标", "Target"), copy("类型", "Kind"), copy("显式例外", "Override"), copy("首阶/续阶销售", "First / Extra Price")]}
                 rows={extraRules.map((r) => [
                   r.match_scope,
                   r.target_label,
                   r.rule_kind,
-                  r.is_explicit_exception ? "是" : "否",
-                  r.rule_kind === "rate" ? `${r.first_sell_cny_cents}/${r.extra_sell_cny_cents} 分` : (r.reason_zh ?? "—"),
+                  r.is_explicit_exception ? copy("是", "Yes") : copy("否", "No"),
+                  r.rule_kind === "rate" ? copy(`${r.first_sell_cny_cents}/${r.extra_sell_cny_cents} 分`, `${r.first_sell_cny_cents}/${r.extra_sell_cny_cents} cents`) : (r.reason_zh ?? "—"),
                 ])}
               />
             )}
           </Panel>
 
-          <Panel title={`运费模板与不可变版本台账 (${templates.length})`}>
+          <Panel title={copy(`运费模板与不可变版本台账 (${templates.length})`, `Shipping Templates & Immutable Versions (${templates.length})`)}>
             <Table
-              headers={["编码", "名称", "计费模式 / 粒度", "开关状态", "版本列表与双人发布"]}
+              headers={[copy("编码", "Code"), copy("名称", "Name"), copy("计费模式 / 粒度", "Method / Scope"), copy("开关状态", "Flags"), copy("版本列表与双人发布", "Versions & SoD Publish")]}
               rows={templates.map((t) => [
                 t.code,
                 `${t.name_zh} / ${t.name_en}`,
                 `${t.billing_mode} · ${t.parcel_scope}${t.volumetric_divisor ? ` (/${t.volumetric_divisor})` : ""}`,
-                `取件=${t.supports_pickup ? "开" : "关"} · 自提=${t.supports_self_pickup ? "开" : "关"} · 默认=${t.is_default ? "是" : "否"}`,
+                copy(
+                  `取件=${t.supports_pickup ? "开" : "关"} · 自提=${t.supports_self_pickup ? "开" : "关"} · 默认=${t.is_default ? "是" : "否"}`,
+                  `Pickup=${t.supports_pickup ? "on" : "off"} · Self-pickup=${t.supports_self_pickup ? "on" : "off"} · Default=${t.is_default ? "yes" : "no"}`,
+                ),
                 <div key={t.id} className="actions">
                   {(t.versions ?? []).map((v: Row) => (
                     <span key={v.id} className="actions">
@@ -502,21 +516,26 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
                           <Action
                             run={async () => {
                               await request(`/staff/admin/freight/versions/${v.id}/submit`, "POST", {});
-                              setBanner(`已提交 ${t.code} v${v.version} 待独立复核发布。`);
+                              setBanner(
+                                copy(
+                                  `已提交 ${t.code} v${v.version} 待独立复核发布。`,
+                                  `Submitted ${t.code} v${v.version} for independent review.`,
+                                ),
+                              );
                               overview.reload();
                             }}
                           >
-                            提交复核
+                            {copy("提交复核", "Submit for review")}
                           </Action>
                           <Action
                             primary
                             run={async () => {
                               await request(`/staff/admin/freight/versions/${v.id}/publish`, "POST", {});
-                              setBanner(`已发布 ${t.code} v${v.version}。`);
+                              setBanner(copy(`已发布 ${t.code} v${v.version}。`, `Published ${t.code} v${v.version}.`));
                               overview.reload();
                             }}
                           >
-                            SoD 发布
+                            {copy("SoD 发布", "SoD Publish")}
                           </Action>
                         </>
                       )}
@@ -537,7 +556,7 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
                   <select value={String(activeTpl.id)} onChange={(e) => setBilingualTplId(e.target.value)}>
                     {templates.map((t) => (
                       <option key={String(t.id)} value={String(t.id)}>
-                        {t.code} · {t.name_zh}
+                        {t.code} · {isZh ? t.name_zh : (t.name_en ?? t.name_zh)}
                       </option>
                     ))}
                   </select>
@@ -546,25 +565,25 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
                   key={String(activeTpl.id)}
                   entityType="freight_rate_template"
                   entityId={String(activeTpl.id)}
-                  entityLabel={`${String(activeTpl.code)} · ${String(activeTpl.name_zh ?? "")}`}
+                  entityLabel={`${String(activeTpl.code)} · ${String(isZh ? (activeTpl.name_zh ?? "") : (activeTpl.name_en ?? activeTpl.name_zh ?? ""))}`}
                   purposeCode="KNOWLEDGE_TRANSLATION_DRAFT"
                   actor={actor}
                   fields={[
                     {
                       field_key: "name",
-                      label: "模板名称",
+                      label: copy("模板名称", "Template name"),
                       source_text: String(activeTpl.name_zh ?? ""),
                     },
                     {
                       field_key: "carrier_name",
-                      label: "承运商名称",
+                      label: copy("承运商名称", "Carrier name"),
                       source_text: String(activeTpl.carrier_name_zh ?? ""),
                     },
                     ...(activeTpl.notes_zh
                       ? [
                           {
                             field_key: "notes",
-                            label: "说明备注",
+                            label: copy("说明备注", "Notes"),
                             source_text: String(activeTpl.notes_zh),
                           },
                         ]
@@ -578,11 +597,11 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
       )}
 
       {tab === "fx" && (
-        <Panel title="CNY → USD 汇率表与有效期管理（过期禁止折算）">
+        <Panel title={copy("CNY → USD 汇率表与有效期管理（过期禁止折算）", "CNY → USD Exchange Rates & Expiry (No Expired Conversion)")}>
           <div className="grid cols3 form">
-            <label>CNY / 1 USD 汇率<input value={fxRate} onChange={(e) => setFxRate(e.target.value)} /></label>
-            <label>有效小时数<input type="number" min={1} max={8760} value={fxHours} onChange={(e) => setFxHours(e.target.value)} /></label>
-            <label>来源说明<input value={fxSource} onChange={(e) => setFxSource(e.target.value)} /></label>
+            <label>{copy("CNY / 1 USD 汇率", "CNY per 1 USD")}<input value={fxRate} onChange={(e) => setFxRate(e.target.value)} /></label>
+            <label>{copy("有效小时数", "Valid hours")}<input type="number" min={1} max={8760} value={fxHours} onChange={(e) => setFxHours(e.target.value)} /></label>
+            <label>{copy("来源说明", "Rate source")}<input value={fxSource} onChange={(e) => setFxSource(e.target.value)} /></label>
           </div>
           <div className="actions">
             <Action
@@ -596,24 +615,29 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
                     source: fxSource,
                     expires_at: expiresAt,
                   });
-                  setBanner(`已发布有效 CNY/USD 汇率：1 USD = ${fxRate} CNY`);
+                  setBanner(
+                    copy(
+                      `已发布有效 CNY/USD 汇率：1 USD = ${fxRate} CNY`,
+                      `Published active CNY/USD rate: 1 USD = ${fxRate} CNY`,
+                    ),
+                  );
                   overview.reload();
                 } catch (e) {
                   setErr(e instanceof Error ? e.message : "Failed to publish FX rate");
                 }
               }}
             >
-              发布并生效新汇率（需 MFA）
+              {copy("发布并生效新汇率（需 MFA）", "Publish Active FX Rate (MFA)")}
             </Action>
           </div>
           <Table
-            headers={["币对", "1 USD = CNY", "来源", "状态", "有效期至"]}
+            headers={[copy("币对", "Pair"), "1 USD = CNY", copy("来源", "Source"), copy("状态", "Status"), copy("有效期至", "Expires At")]}
             rows={fxRates.map((r) => [
               r.pair,
               r.cny_per_usd,
               r.source,
               <Tag key={r.id} tone={r.status === "active" ? "green" : "gray"}>{r.status}</Tag>,
-              new Date(r.expires_at).toLocaleString(),
+              new Date(r.expires_at).toLocaleString(isZh ? "zh-CN" : "en-US"),
             ])}
           />
         </Panel>
@@ -621,33 +645,33 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
 
       {tab === "zones" && (
         <div className="stack">
-          <Panel title="新建区域组（按稳定区域键绑定省/市/区县）">
+          <Panel title={copy("新建区域组（按稳定区域键绑定省/市/区县）", "Create Regional Group (Province / City / District)")}>
             <div className="grid cols4 form">
-              <label>区域组编码<input value={zoneCode} onChange={(e) => setZoneCode(e.target.value.toUpperCase())} placeholder="ZONE_JZH" /></label>
-              <label>{copy("中文名称", "Chinese name")}<input value={zoneNameZh} onChange={(e) => setZoneNameZh(e.target.value)} placeholder="江浙沪经济区" /></label>
+              <label>{copy("区域组编码", "Group code")}<input value={zoneCode} onChange={(e) => setZoneCode(e.target.value.toUpperCase())} placeholder="ZONE_JZH" /></label>
+              <label>{copy("中文名称", "Chinese name")}<input value={zoneNameZh} onChange={(e) => setZoneNameZh(e.target.value)} placeholder={copy("江浙沪经济区", "Chinese zone name")} /></label>
               <label>{copy("英文名称", "English name")}<input value={zoneNameEn} onChange={(e) => setZoneNameEn(e.target.value)} placeholder="JZH Metro Zone" /></label>
-              <label>优先级（越小越高）<input type="number" min={1} value={zonePriority} onChange={(e) => setZonePriority(e.target.value)} /></label>
+              <label>{copy("优先级（越小越高）", "Priority (lower = higher)")}<input type="number" min={1} value={zonePriority} onChange={(e) => setZonePriority(e.target.value)} /></label>
             </div>
             <div className="grid cols3 form">
               <label>
-                省份
+                {copy("省份", "Province")}
                 <select value={zoneRegions.provId} onChange={(e) => { zoneRegions.setProvId(e.target.value); zoneRegions.setCityId(""); zoneRegions.setCntyId(""); }}>
                   <option value="">{copy("选择省份", "Choose province")}</option>
-                  {zoneRegions.provinces.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
+                  {zoneRegions.provinces.map((r) => <option key={r.id} value={r.id}>{isZh ? r.name_zh : (r.name_en ?? r.name_zh)}</option>)}
                 </select>
               </label>
               <label>
-                城市
+                {copy("城市", "City")}
                 <select value={zoneRegions.cityId} disabled={!zoneRegions.provId || zoneRegions.prefectures.length === 0} onChange={(e) => { zoneRegions.setCityId(e.target.value); zoneRegions.setCntyId(""); }}>
-                  <option value="">{zoneRegions.prefectures.length === 0 && zoneRegions.provId ? "— 直辖市 —" : "选择城市"}</option>
-                  {zoneRegions.prefectures.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
+                  <option value="">{zoneRegions.prefectures.length === 0 && zoneRegions.provId ? copy("— 直辖市 —", "— Municipality —") : copy("选择城市", "Choose city")}</option>
+                  {zoneRegions.prefectures.map((r) => <option key={r.id} value={r.id}>{isZh ? r.name_zh : (r.name_en ?? r.name_zh)}</option>)}
                 </select>
               </label>
               <label>
-                区县
+                {copy("区县", "District")}
                 <select value={zoneRegions.cntyId} disabled={!zoneRegions.provId || (zoneRegions.prefectures.length > 0 && !zoneRegions.cityId)} onChange={(e) => zoneRegions.setCntyId(e.target.value)}>
                   <option value="">{copy("选择区县", "Choose district")}</option>
-                  {zoneRegions.counties.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
+                  {zoneRegions.counties.map((r) => <option key={r.id} value={r.id}>{isZh ? r.name_zh : (r.name_en ?? r.name_zh)}</option>)}
                 </select>
               </label>
             </div>
@@ -658,15 +682,18 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
                 onClick={() => {
                   const id = zoneRegions.cntyId || zoneRegions.cityId || zoneRegions.provId;
                   if (!id) return;
-                  const label = [
-                    zoneRegions.provinces.find((p) => p.id === zoneRegions.provId)?.name_zh,
-                    zoneRegions.prefectures.find((c) => c.id === zoneRegions.cityId)?.name_zh,
-                    zoneRegions.counties.find((c) => c.id === zoneRegions.cntyId)?.name_zh,
-                  ].filter(Boolean).join("/");
+                  const p = zoneRegions.provinces.find((x) => x.id === zoneRegions.provId);
+                  const c = zoneRegions.prefectures.find((x) => x.id === zoneRegions.cityId);
+                  const d = zoneRegions.counties.find((x) => x.id === zoneRegions.cntyId);
+                  const label = [p, c, d]
+                    .filter(Boolean)
+                    .map((x) => (isZh ? x?.name_zh : (x?.name_en ?? x?.name_zh)))
+                    .filter(Boolean)
+                    .join("/");
                   setZoneMembers((prev) => prev.some((m) => m.region_id === id) ? prev : [...prev, { region_id: id, label }]);
                 }}
               >
-                添加选中区划成员 ({zoneMembers.length})
+                {copy(`添加选中区划成员 (${zoneMembers.length})`, `Add selected region (${zoneMembers.length})`)}
               </button>
               <Action
                 primary
@@ -680,7 +707,12 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
                       priority: Number(zonePriority) || 100,
                       members: zoneMembers.map((m) => ({ region_id: m.region_id })),
                     });
-                    setBanner(`已创建区域组 ${created.code} (${created.members.length} 个区划)。`);
+                    setBanner(
+                      copy(
+                        `已创建区域组 ${created.code} (${created.members.length} 个区划)。`,
+                        `Created regional group ${created.code} (${created.members.length} regions).`,
+                      ),
+                    );
                     setZoneMembers([]);
                     overview.reload();
                   } catch (e) {
@@ -688,21 +720,25 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
                   }
                 }}
               >
-                创建区域组（需 MFA）
+                {copy("创建区域组（需 MFA）", "Create Group (MFA)")}
               </Action>
             </div>
-            {zoneMembers.length > 0 && <p className="muted">待绑定成员：{zoneMembers.map((m) => m.label).join("，")}</p>}
+            {zoneMembers.length > 0 && (
+              <p className="muted">
+                {copy("待绑定成员：", "Pending regions: ")}{zoneMembers.map((m) => m.label).join(isZh ? "，" : ", ")}
+              </p>
+            )}
           </Panel>
 
-          <Panel title={`区域组定义 (${zones.length})`}>
+          <Panel title={copy(`区域组定义 (${zones.length})`, `Regional Groups (${zones.length})`)}>
             <Table
-              headers={["区域组代码", "名称", "优先级", "成员区划数量"]}
+              headers={[copy("区域组代码", "Group Code"), copy("名称", "Name"), copy("优先级", "Priority"), copy("成员区划数量", "Member Count")]}
               rows={zones.map((z) => [z.code, `${z.name_zh} / ${z.name_en}`, String(z.priority), String((z.members ?? []).length)])}
             />
           </Panel>
-          <Panel title={`最近运费计算不可变快照 (${snapshots.length})`}>
+          <Panel title={copy(`最近运费计算不可变快照 (${snapshots.length})`, `Recent Immutable Rate Snapshots (${snapshots.length})`)}>
             <Table
-              headers={["类型", "模式", "销售 (CNY / USD)", ...(canReadCost ? ["成本 (CNY / USD)", "毛利 (CNY)"] : []), "锁定汇率"]}
+              headers={[copy("类型", "Kind"), copy("模式", "Method"), copy("销售 (CNY / USD)", "Sell (CNY / USD)"), ...(canReadCost ? [copy("成本 (CNY / USD)", "Cost (CNY / USD)"), copy("毛利 (CNY)", "Margin (CNY)")] : []), copy("锁定汇率", "Locked FX")]}
               rows={snapshots.map((s) => [
                 s.quote_kind,
                 s.billing_mode,
@@ -718,45 +754,45 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
       )}
 
       {tab === "preview" && (
-        <Panel title="后台内部试算检验（支持私有模板；成本/毛利仅对具备 logistics.cost_read 权限账号可见）">
+        <Panel title={copy("后台内部试算检验（支持私有模板；成本/毛利仅对具备 logistics.cost_read 权限账号可见）", "Internal Rate Preview (Private Templates Supported; Cost/Margin Requires logistics.cost_read)")}>
           <div className="grid cols4 form">
             <label>
-              模板
+              {copy("模板", "Template")}
               <select value={previewTplId || (templates[0]?.id ?? "")} onChange={(e) => setPreviewTplId(e.target.value)}>
-                {templates.map((t) => <option key={t.id} value={t.id}>{t.code} — {t.name_zh}</option>)}
+                {templates.map((t) => <option key={t.id} value={t.id}>{t.code} — {isZh ? t.name_zh : (t.name_en ?? t.name_zh)}</option>)}
               </select>
             </label>
             <label>
-              省份
+              {copy("省份", "Province")}
               <select value={previewRegions.provId} onChange={(e) => { previewRegions.setProvId(e.target.value); previewRegions.setCityId(""); previewRegions.setCntyId(""); }}>
                 <option value="">{copy("选择省份", "Choose province")}</option>
-                {previewRegions.provinces.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
+                {previewRegions.provinces.map((r) => <option key={r.id} value={r.id}>{isZh ? r.name_zh : (r.name_en ?? r.name_zh)}</option>)}
               </select>
             </label>
             <label>
-              地级市
+              {copy("地级市", "City")}
               <select value={previewRegions.cityId} disabled={!previewRegions.provId || previewRegions.prefectures.length === 0} onChange={(e) => { previewRegions.setCityId(e.target.value); previewRegions.setCntyId(""); }}>
-                <option value="">{previewRegions.prefectures.length === 0 && previewRegions.provId ? "— 直辖市 —" : "选择城市"}</option>
-                {previewRegions.prefectures.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
+                <option value="">{previewRegions.prefectures.length === 0 && previewRegions.provId ? copy("— 直辖市 —", "— Municipality —") : copy("选择城市", "Choose city")}</option>
+                {previewRegions.prefectures.map((r) => <option key={r.id} value={r.id}>{isZh ? r.name_zh : (r.name_en ?? r.name_zh)}</option>)}
               </select>
             </label>
             <label>
-              区县
+              {copy("区县", "District")}
               <select value={previewRegions.cntyId} disabled={!previewRegions.provId || (previewRegions.prefectures.length > 0 && !previewRegions.cityId)} onChange={(e) => previewRegions.setCntyId(e.target.value)}>
                 <option value="">{copy("选择区县", "Choose district")}</option>
-                {previewRegions.counties.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
+                {previewRegions.counties.map((r) => <option key={r.id} value={r.id}>{isZh ? r.name_zh : (r.name_en ?? r.name_zh)}</option>)}
               </select>
             </label>
           </div>
           <div className="grid cols4 form">
-            <label>实重 (kg)<input value={previewWeightKg} onChange={(e) => setPreviewWeightKg(e.target.value)} /></label>
-            <label>长 (cm)<input value={previewDims.l} onChange={(e) => setPreviewDims((d) => ({ ...d, l: e.target.value }))} /></label>
-            <label>宽 (cm)<input value={previewDims.w} onChange={(e) => setPreviewDims((d) => ({ ...d, w: e.target.value }))} /></label>
-            <label>高 (cm)<input value={previewDims.h} onChange={(e) => setPreviewDims((d) => ({ ...d, h: e.target.value }))} /></label>
+            <label>{copy("实重 (kg)", "Weight (kg)")}<input value={previewWeightKg} onChange={(e) => setPreviewWeightKg(e.target.value)} /></label>
+            <label>{copy("长 (cm)", "Length (cm)")}<input value={previewDims.l} onChange={(e) => setPreviewDims((d) => ({ ...d, l: e.target.value }))} /></label>
+            <label>{copy("宽 (cm)", "Width (cm)")}<input value={previewDims.w} onChange={(e) => setPreviewDims((d) => ({ ...d, w: e.target.value }))} /></label>
+            <label>{copy("高 (cm)", "Height (cm)")}<input value={previewDims.h} onChange={(e) => setPreviewDims((d) => ({ ...d, h: e.target.value }))} /></label>
           </div>
           <div className="actions">
-            <label className="check"><input type="checkbox" checked={previewPickup} onChange={(e) => { setPreviewPickup(e.target.checked); if (e.target.checked) setPreviewSelfPickup(false); }} /><span>上门取件</span></label>
-            <label className="check"><input type="checkbox" checked={previewSelfPickup} onChange={(e) => { setPreviewSelfPickup(e.target.checked); if (e.target.checked) setPreviewPickup(false); }} /><span>自提</span></label>
+            <label className="check"><input type="checkbox" checked={previewPickup} onChange={(e) => { setPreviewPickup(e.target.checked); if (e.target.checked) setPreviewSelfPickup(false); }} /><span>{copy("上门取件", "Carrier pickup")}</span></label>
+            <label className="check"><input type="checkbox" checked={previewSelfPickup} onChange={(e) => { setPreviewSelfPickup(e.target.checked); if (e.target.checked) setPreviewPickup(false); }} /><span>{copy("自提", "Self-pickup")}</span></label>
             <Action
               primary
               run={async () => {
@@ -778,15 +814,15 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
                 }
               }}
             >
-              运行试算
+              {copy("运行试算", "Run Preview")}
             </Action>
           </div>
           {previewResult && (
             <div className="panel">
               <p>
-                应收：{fmtCny(previewResult.sell_cny_cents)} / {fmtUsd(previewResult.sell_usd_cents)}
+                {copy("应收：", "Quoted charge: ")}{fmtCny(previewResult.sell_cny_cents)} / {fmtUsd(previewResult.sell_usd_cents)}
                 {typeof previewResult.cost_cny_cents === "number" && (
-                  <> · 成本：{fmtCny(previewResult.cost_cny_cents)} ({fmtUsd(previewResult.cost_usd_cents)}) · 毛利：{fmtCny(previewResult.gross_margin_cny_cents)}</>
+                  <> · {copy("成本：", "Cost: ")}{fmtCny(previewResult.cost_cny_cents)} ({fmtUsd(previewResult.cost_usd_cents)}) · {copy("毛利：", "Margin: ")}{fmtCny(previewResult.gross_margin_cny_cents)}</>
                 )}
               </p>
             </div>

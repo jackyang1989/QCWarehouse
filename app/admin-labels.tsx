@@ -4,55 +4,57 @@ import Link from "next/link";
 import { useLocale } from "./locale-context";
 import { useState, type ReactNode } from "react";
 
-export const ORDER_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "blue" | "red" | "gray" }> = {
-  draft: { label: "草稿待提交", tone: "gray" },
-  awaiting_payment: { label: "待客户付款", tone: "yellow" },
-  awaiting_samples: { label: "待样件到仓", tone: "yellow" },
-  samples_ready: { label: "已核身待开检", tone: "blue" },
-  queued: { label: "待安排质检", tone: "blue" },
-  inspecting: { label: "质检进行中", tone: "blue" },
-  qa_review: { label: "待 QA 复核", tone: "yellow" },
-  report_ready: { label: "报告已发布", tone: "green" },
-  action_pending: { label: "待客户处置", tone: "yellow" },
-  closed: { label: "已完结", tone: "green" },
-  on_hold: { label: "暂停阻塞中", tone: "red" },
-  cancelled: { label: "已取消", tone: "gray" },
+export type BizTagEntry = { label: string; labelEn?: string; tone: "green" | "yellow" | "blue" | "red" | "gray" };
+
+export const ORDER_STATE_ZH: Record<string, BizTagEntry> = {
+  draft: { label: "草稿待提交", labelEn: "Draft", tone: "gray" },
+  awaiting_payment: { label: "待客户付款", labelEn: "Awaiting payment", tone: "yellow" },
+  awaiting_samples: { label: "待样件到仓", labelEn: "Awaiting samples", tone: "yellow" },
+  samples_ready: { label: "已核身待开检", labelEn: "Samples ready", tone: "blue" },
+  queued: { label: "待安排质检", labelEn: "Queued for QC", tone: "blue" },
+  inspecting: { label: "质检进行中", labelEn: "Inspecting", tone: "blue" },
+  qa_review: { label: "待 QA 复核", labelEn: "QA review", tone: "yellow" },
+  report_ready: { label: "报告已发布", labelEn: "Report ready", tone: "green" },
+  action_pending: { label: "待客户处置", labelEn: "Disposition pending", tone: "yellow" },
+  closed: { label: "已完结", labelEn: "Closed", tone: "green" },
+  on_hold: { label: "暂停阻塞中", labelEn: "On hold", tone: "red" },
+  cancelled: { label: "已取消", labelEn: "Cancelled", tone: "gray" },
 };
 
-export const PAYMENT_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "blue" | "red" | "gray" }> = {
-  requires_payment: { label: "待付款", tone: "yellow" },
-  processing: { label: "渠道确认中", tone: "blue" },
-  succeeded: { label: "支付成功", tone: "green" },
-  partially_refunded: { label: "部分退款", tone: "blue" },
-  refunded: { label: "已全额退款", tone: "gray" },
-  failed: { label: "支付失败", tone: "red" },
-  canceled: { label: "已取消/超时", tone: "gray" },
-  open: { label: "待付款", tone: "yellow" },
-  paid: { label: "已付款", tone: "green" },
-  void: { label: "已作废", tone: "gray" },
-  reconciliation: { label: "待对账", tone: "red" },
-  expired: { label: "报价已过期", tone: "gray" },
+export const PAYMENT_STATE_ZH: Record<string, BizTagEntry> = {
+  requires_payment: { label: "待付款", labelEn: "Requires payment", tone: "yellow" },
+  processing: { label: "渠道确认中", labelEn: "Processing", tone: "blue" },
+  succeeded: { label: "支付成功", labelEn: "Paid", tone: "green" },
+  partially_refunded: { label: "部分退款", labelEn: "Partially refunded", tone: "blue" },
+  refunded: { label: "已全额退款", labelEn: "Refunded", tone: "gray" },
+  failed: { label: "支付失败", labelEn: "Failed", tone: "red" },
+  canceled: { label: "已取消/超时", labelEn: "Canceled / expired", tone: "gray" },
+  open: { label: "待付款", labelEn: "Open", tone: "yellow" },
+  paid: { label: "已付款", labelEn: "Paid", tone: "green" },
+  void: { label: "已作废", labelEn: "Void", tone: "gray" },
+  reconciliation: { label: "待对账", labelEn: "Needs reconciliation", tone: "red" },
+  expired: { label: "报价已过期", labelEn: "Quote expired", tone: "gray" },
 };
 
-export const REFUND_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "blue" | "red" | "gray" }> = {
-  requested: { label: "待独立审批", tone: "yellow" },
-  approved: { label: "已批待渠道退款", tone: "blue" },
-  succeeded: { label: "退款已成功", tone: "green" },
-  rejected: { label: "已驳回", tone: "red" },
-  failed: { label: "渠道退款失败", tone: "red" },
-  none: { label: "未退款", tone: "gray" },
-  refund_pending: { label: "退款审批/处理中", tone: "yellow" },
-  partial_refund: { label: "已部分退款", tone: "blue" },
-  full_refund: { label: "已全额退款", tone: "gray" },
-  refund_closed: { label: "退款申请已结束", tone: "gray" },
+export const REFUND_STATE_ZH: Record<string, BizTagEntry> = {
+  requested: { label: "待独立审批", labelEn: "Pending approval", tone: "yellow" },
+  approved: { label: "已批待渠道退款", labelEn: "Approved", tone: "blue" },
+  succeeded: { label: "退款已成功", labelEn: "Refunded", tone: "green" },
+  rejected: { label: "已驳回", labelEn: "Rejected", tone: "red" },
+  failed: { label: "渠道退款失败", labelEn: "Refund failed", tone: "red" },
+  none: { label: "未退款", labelEn: "None", tone: "gray" },
+  refund_pending: { label: "退款审批/处理中", labelEn: "Refund pending", tone: "yellow" },
+  partial_refund: { label: "已部分退款", labelEn: "Partially refunded", tone: "blue" },
+  full_refund: { label: "已全额退款", labelEn: "Fully refunded", tone: "gray" },
+  refund_closed: { label: "退款申请已结束", labelEn: "Refund closed", tone: "gray" },
 };
 
-export const RECON_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "blue" | "red" | "gray" }> = {
-  reconciled: { label: "账实已对平", tone: "green" },
-  pending_webhook: { label: "待回调确认", tone: "blue" },
-  issue: { label: "存在对账异常", tone: "red" },
-  disputed: { label: "渠道争议/拒付", tone: "red" },
-  not_applicable: { label: "未入账无需对账", tone: "gray" },
+export const RECON_STATE_ZH: Record<string, BizTagEntry> = {
+  reconciled: { label: "账实已对平", labelEn: "Reconciled", tone: "green" },
+  pending_webhook: { label: "待回调确认", labelEn: "Pending webhook", tone: "blue" },
+  issue: { label: "存在对账异常", labelEn: "Discrepancy", tone: "red" },
+  disputed: { label: "渠道争议/拒付", labelEn: "Disputed", tone: "red" },
+  not_applicable: { label: "未入账无需对账", labelEn: "N/A", tone: "gray" },
 };
 
 export const PURPOSE_ZH: Record<string, string> = {
@@ -68,37 +70,37 @@ export const SERVICE_CODE_ZH: Record<string, string> = {
   reference_match: "确认样一致核对",
 };
 
-export const USER_STATUS_ZH: Record<string, { label: string; tone: "green" | "yellow" | "red" | "gray" }> = {
-  active: { label: "正常启用", tone: "green" },
-  restricted: { label: "受限管控", tone: "yellow" },
-  disabled: { label: "已停用", tone: "red" },
-  closed: { label: "已注销", tone: "gray" },
+export const USER_STATUS_ZH: Record<string, BizTagEntry> = {
+  active: { label: "正常启用", labelEn: "Active", tone: "green" },
+  restricted: { label: "受限管控", labelEn: "Restricted", tone: "yellow" },
+  disabled: { label: "已停用", labelEn: "Disabled", tone: "red" },
+  closed: { label: "已注销", labelEn: "Closed", tone: "gray" },
 };
 
-export const TASK_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "blue" | "red" | "gray" }> = {
-  PENDING: { label: "待条件就绪", tone: "gray" },
-  READY: { label: "待领取开检", tone: "yellow" },
-  ASSIGNED: { label: "已指派待检", tone: "blue" },
-  IN_PROGRESS: { label: "检验执行中", tone: "blue" },
-  SUBMITTED: { label: "已提交待 QA", tone: "yellow" },
-  QA_APPROVED: { label: "QA 已通过", tone: "green" },
-  VOID: { label: "已作废", tone: "gray" },
+export const TASK_STATE_ZH: Record<string, BizTagEntry> = {
+  PENDING: { label: "待条件就绪", labelEn: "Pending", tone: "gray" },
+  READY: { label: "待领取开检", labelEn: "Ready", tone: "yellow" },
+  ASSIGNED: { label: "已指派待检", labelEn: "Assigned", tone: "blue" },
+  IN_PROGRESS: { label: "检验执行中", labelEn: "In progress", tone: "blue" },
+  SUBMITTED: { label: "已提交待 QA", labelEn: "Submitted for QA", tone: "yellow" },
+  QA_APPROVED: { label: "QA 已通过", labelEn: "QA approved", tone: "green" },
+  VOID: { label: "已作废", labelEn: "Void", tone: "gray" },
 };
 
-export const REPORT_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "blue" | "red" | "gray" }> = {
-  draft: { label: "草稿/退回修改", tone: "yellow" },
-  submitted: { label: "已提交待 QA 复核", tone: "yellow" },
-  qa_approved: { label: "QA 已批·待生成 PDF", tone: "blue" },
-  published: { label: "已正式发布", tone: "green" },
-  superseded: { label: "历史旧版本", tone: "gray" },
+export const REPORT_STATE_ZH: Record<string, BizTagEntry> = {
+  draft: { label: "草稿/退回修改", labelEn: "Draft", tone: "yellow" },
+  submitted: { label: "已提交待 QA 复核", labelEn: "QA review", tone: "yellow" },
+  qa_approved: { label: "QA 已批·待生成 PDF", labelEn: "QA approved", tone: "blue" },
+  published: { label: "已正式发布", labelEn: "Published", tone: "green" },
+  superseded: { label: "历史旧版本", labelEn: "Superseded", tone: "gray" },
 };
 
-export const TICKET_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "blue" | "red" | "gray" }> = {
-  open: { label: "待处理", tone: "red" },
-  waiting_customer: { label: "待客户回复", tone: "yellow" },
-  waiting_internal: { label: "待内部跟进", tone: "blue" },
-  resolved: { label: "已解决", tone: "green" },
-  closed: { label: "已关闭", tone: "gray" },
+export const TICKET_STATE_ZH: Record<string, BizTagEntry> = {
+  open: { label: "待处理", labelEn: "Open", tone: "red" },
+  waiting_customer: { label: "待客户回复", labelEn: "Waiting customer", tone: "yellow" },
+  waiting_internal: { label: "待内部跟进", labelEn: "Waiting staff", tone: "blue" },
+  resolved: { label: "已解决", labelEn: "Resolved", tone: "green" },
+  closed: { label: "已关闭", labelEn: "Closed", tone: "gray" },
 };
 
 export const TICKET_CATEGORY_ZH: Record<string, string> = {
@@ -116,14 +118,14 @@ export const TICKET_CATEGORY_ZH: Record<string, string> = {
   disposal: "逾期/违禁处置",
 };
 
-export const INCIDENT_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "blue" | "red" | "gray" }> = {
-  open: { label: "待调查拟方案", tone: "red" },
-  proposed: { label: "待独立财务审批", tone: "yellow" },
-  approved_awaiting_customer: { label: "已批待客户确认", tone: "blue" },
-  customer_rejected: { label: "客户驳回待重拟", tone: "red" },
-  awaiting_payout: { label: "客户已确认·待打款", tone: "yellow" },
-  resolved: { label: "已赔付结案", tone: "green" },
-  closed: { label: "已关闭", tone: "gray" },
+export const INCIDENT_STATE_ZH: Record<string, BizTagEntry> = {
+  open: { label: "待调查拟方案", labelEn: "Open", tone: "red" },
+  proposed: { label: "待独立财务审批", labelEn: "Proposed", tone: "yellow" },
+  approved_awaiting_customer: { label: "已批待客户确认", labelEn: "Awaiting customer", tone: "blue" },
+  customer_rejected: { label: "客户驳回待重拟", labelEn: "Customer rejected", tone: "red" },
+  awaiting_payout: { label: "客户已确认·待打款", labelEn: "Awaiting payout", tone: "yellow" },
+  resolved: { label: "已赔付结案", labelEn: "Resolved", tone: "green" },
+  closed: { label: "已关闭", labelEn: "Closed", tone: "gray" },
 };
 
 export const INCIDENT_KIND_ZH: Record<string, string> = {
@@ -132,27 +134,27 @@ export const INCIDENT_KIND_ZH: Record<string, string> = {
   wrong_inspection: "质检重大差错",
 };
 
-export const DISPOSAL_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "blue" | "red" | "gray" }> = {
-  pending_approval: { label: "待独立审批", tone: "yellow" },
-  approved: { label: "已审批待执行", tone: "blue" },
-  executed: { label: "已执行归档", tone: "green" },
-  cancelled: { label: "已取消", tone: "gray" },
+export const DISPOSAL_STATE_ZH: Record<string, BizTagEntry> = {
+  pending_approval: { label: "待独立审批", labelEn: "Pending approval", tone: "yellow" },
+  approved: { label: "已审批待执行", labelEn: "Approved", tone: "blue" },
+  executed: { label: "已执行归档", labelEn: "Executed", tone: "green" },
+  cancelled: { label: "已取消", labelEn: "Cancelled", tone: "gray" },
 };
 
-export const STOCKTAKE_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "blue" | "red" | "gray" }> = {
-  in_progress: { label: "盘点作业中", tone: "blue" },
-  submitted: { label: "有差异待主管复核", tone: "yellow" },
-  approved: { label: "差异已调账结案", tone: "green" },
-  recount: { label: "退回重新复盘", tone: "red" },
+export const STOCKTAKE_STATE_ZH: Record<string, BizTagEntry> = {
+  in_progress: { label: "盘点作业中", labelEn: "In progress", tone: "blue" },
+  submitted: { label: "有差异待主管复核", labelEn: "Submitted", tone: "yellow" },
+  approved: { label: "差异已调账结案", labelEn: "Approved", tone: "green" },
+  recount: { label: "退回重新复盘", labelEn: "Recount", tone: "red" },
 };
 
-export const BATCH_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "blue" | "red" | "gray" }> = {
-  draft: { label: "客户组批草稿", tone: "gray" },
-  confirmed: { label: "待称重计价", tone: "yellow" },
-  quoted: { label: "已报价待付款", tone: "yellow" },
-  paid: { label: "已付款待打包交接", tone: "blue" },
-  completed: { label: "已出库交接", tone: "green" },
-  cancelled: { label: "已取消", tone: "gray" },
+export const BATCH_STATE_ZH: Record<string, BizTagEntry> = {
+  draft: { label: "客户组批草稿", labelEn: "Draft", tone: "gray" },
+  confirmed: { label: "待称重计价", labelEn: "Confirmed", tone: "yellow" },
+  quoted: { label: "已报价待付款", labelEn: "Quoted", tone: "yellow" },
+  paid: { label: "已付款待打包交接", labelEn: "Paid", tone: "blue" },
+  completed: { label: "已出库交接", labelEn: "Completed", tone: "green" },
+  cancelled: { label: "已取消", labelEn: "Cancelled", tone: "gray" },
 };
 
 export const DISPOSITION_ACTION_ZH: Record<string, string> = {
@@ -163,27 +165,27 @@ export const DISPOSITION_ACTION_ZH: Record<string, string> = {
   reserve_reference: "留存为确认样",
 };
 
-export const TRANSPORT_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "blue" | "red" | "gray" }> = {
-  unknown: { label: "尚无可确认的承运商状态", tone: "gray" },
-  in_transit: { label: "运输在途", tone: "blue" },
-  out_for_delivery: { label: "派送中", tone: "blue" },
-  delivered: { label: "承运商已签收", tone: "green" },
-  returning: { label: "退回途中", tone: "yellow" },
-  returned: { label: "已退回", tone: "gray" },
-  exception: { label: "物流异常", tone: "red" },
+export const TRANSPORT_STATE_ZH: Record<string, BizTagEntry> = {
+  unknown: { label: "尚无可确认的承运商状态", labelEn: "Unknown", tone: "gray" },
+  in_transit: { label: "运输在途", labelEn: "In transit", tone: "blue" },
+  out_for_delivery: { label: "派送中", labelEn: "Out for delivery", tone: "blue" },
+  delivered: { label: "承运商已签收", labelEn: "Delivered", tone: "green" },
+  returning: { label: "退回途中", labelEn: "Returning", tone: "yellow" },
+  returned: { label: "已退回", labelEn: "Returned", tone: "gray" },
+  exception: { label: "物流异常", labelEn: "Exception", tone: "red" },
 };
 
-export const SYNC_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "blue" | "red" | "gray" }> = {
-  active: { label: "正常同步", tone: "green" },
-  pending: { label: "待首次同步", tone: "gray" },
-  needs_verification: { label: "待手机号核验", tone: "yellow" },
-  needs_carrier: { label: "待识别承运商", tone: "yellow" },
-  delayed: { label: "同步延迟", tone: "yellow" },
-  provider_error: { label: "接口查询异常", tone: "red" },
-  unsupported: { label: "暂不支持自动查询", tone: "gray" },
-  no_record: { label: "暂无物流记录", tone: "gray" },
-  stopped: { label: "已停止追踪", tone: "gray" },
-  superseded: { label: "已由更正运单替代", tone: "gray" },
+export const SYNC_STATE_ZH: Record<string, BizTagEntry> = {
+  active: { label: "正常同步", labelEn: "Active", tone: "green" },
+  pending: { label: "待首次同步", labelEn: "Pending", tone: "gray" },
+  needs_verification: { label: "待手机号核验", labelEn: "Phone check needed", tone: "yellow" },
+  needs_carrier: { label: "待识别承运商", labelEn: "Carrier needed", tone: "yellow" },
+  delayed: { label: "同步延迟", labelEn: "Delayed", tone: "yellow" },
+  provider_error: { label: "接口查询异常", labelEn: "Provider error", tone: "red" },
+  unsupported: { label: "暂不支持自动查询", labelEn: "Unsupported", tone: "gray" },
+  no_record: { label: "暂无物流记录", labelEn: "No record", tone: "gray" },
+  stopped: { label: "已停止追踪", labelEn: "Stopped", tone: "gray" },
+  superseded: { label: "已由更正运单替代", labelEn: "Superseded", tone: "gray" },
 };
 
 export const TRACKING_ALERT_KIND_ZH: Record<string, string> = {
@@ -376,37 +378,58 @@ export const ROLE_ZH: Record<string, string> = {
   reviewer: "独立 QA 复核员",
 };
 
-export const CUSTODY_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "blue" | "red" | "gray" }> = {
-  in_transit: { label: "在途未到仓", tone: "gray" },
-  received: { label: "已实收暂存", tone: "yellow" },
-  stored: { label: "在库保管中", tone: "green" },
-  at_warehouse: { label: "在库保管中", tone: "green" },
-  outbound: { label: "已出库交接", tone: "blue" },
-  shipped: { label: "已发运离库", tone: "blue" },
-  disposed: { label: "已特殊处置归档", tone: "gray" },
+export const ROLE_EN: Record<string, string> = {
+  super_admin: "Super admin",
+  finance: "Finance specialist",
+  support: "Support & operations",
+  template_admin: "Template & catalog config",
+  warehouse_admin: "Warehouse supervisor",
+  receiver: "Receiving & putaway",
+  inspector: "Field inspector",
+  reviewer: "Independent QA reviewer",
 };
 
-export const IDENTITY_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "blue" | "red" | "gray" }> = {
-  identified: { label: "已完成 SKU 核身", tone: "green" },
-  verified: { label: "已核验归属", tone: "green" },
-  pending: { label: "待 SKU 核身", tone: "yellow" },
-  quarantined: { label: "违禁/异常隔离", tone: "red" },
-  unmatched: { label: "无主未认领", tone: "yellow" },
+export function roleLabel(roleKey: string, locale?: string): string {
+  return locale === "en-US" ? (ROLE_EN[roleKey] ?? roleKey) : (ROLE_ZH[roleKey] ?? roleKey);
+}
+
+export function auditActionLabel(actionKey: string, locale?: string): string {
+  if (locale !== "en-US") return AUDIT_ACTION_ZH[actionKey] ?? actionKey;
+  const words = actionKey.replace(/_/g, " ").trim();
+  return words ? words.charAt(0).toUpperCase() + words.slice(1) : actionKey;
+}
+
+export const CUSTODY_STATE_ZH: Record<string, BizTagEntry> = {
+  in_transit: { label: "在途未到仓", labelEn: "In transit", tone: "gray" },
+  received: { label: "已实收暂存", labelEn: "Received", tone: "yellow" },
+  stored: { label: "在库保管中", labelEn: "Stored", tone: "green" },
+  at_warehouse: { label: "在库保管中", labelEn: "At warehouse", tone: "green" },
+  outbound: { label: "已出库交接", labelEn: "Outbound handed over", tone: "blue" },
+  shipped: { label: "已发运离库", labelEn: "Shipped", tone: "blue" },
+  disposed: { label: "已特殊处置归档", labelEn: "Disposed", tone: "gray" },
 };
 
-export const PACKAGE_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "blue" | "red" | "gray" }> = {
-  checked_in: { label: "已扫码实收·待拆包", tone: "yellow" },
-  unpacked: { label: "已拆包建档", tone: "blue" },
-  stored: { label: "已上架保管", tone: "green" },
-  unmatched: { label: "无主待认领归属", tone: "red" },
-  quarantined: { label: "违禁/破损隔离", tone: "red" },
+export const IDENTITY_STATE_ZH: Record<string, BizTagEntry> = {
+  identified: { label: "已完成 SKU 核身", labelEn: "SKU identified", tone: "green" },
+  verified: { label: "已核验归属", labelEn: "Ownership verified", tone: "green" },
+  pending: { label: "待 SKU 核身", labelEn: "SKU pending", tone: "yellow" },
+  quarantined: { label: "违禁/异常隔离", labelEn: "Quarantined", tone: "red" },
+  unmatched: { label: "无主未认领", labelEn: "Unmatched", tone: "yellow" },
 };
 
-export const CONDITION_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "red" | "gray" }> = {
-  good: { label: "外观完好", tone: "green" },
-  unchecked: { label: "待拆包初检", tone: "gray" },
-  damaged: { label: "收货有破损", tone: "red" },
-  contaminated: { label: "污损/受潮", tone: "red" },
+export const PACKAGE_STATE_ZH: Record<string, BizTagEntry> = {
+  checked_in: { label: "已扫码实收·待拆包", labelEn: "Checked in", tone: "yellow" },
+  unpacked: { label: "已拆包建档", labelEn: "Unpacked", tone: "blue" },
+  stored: { label: "已上架保管", labelEn: "Stored", tone: "green" },
+  unmatched: { label: "无主待认领归属", labelEn: "Unmatched", tone: "red" },
+  quarantined: { label: "违禁/破损隔离", labelEn: "Quarantined", tone: "red" },
+};
+
+export const CONDITION_STATE_ZH: Record<string, BizTagEntry> = {
+  good: { label: "外观完好", labelEn: "Good condition", tone: "green" },
+  unchecked: { label: "待拆包初检", labelEn: "Unchecked", tone: "gray" },
+  damaged: { label: "收货有破损", labelEn: "Damaged", tone: "red" },
+  contaminated: { label: "污损/受潮", labelEn: "Contaminated", tone: "red" },
 };
 
 export function describeWarehouseItemLifecycle(item: {
@@ -414,50 +437,63 @@ export function describeWarehouseItemLifecycle(item: {
   identity_state?: string | null;
   order_no?: string | null;
   order_number?: string | null;
-}) {
+}, locale = "zh-CN") {
+  const zh = locale === "zh-CN";
   const custody = item.custody_state ?? "received";
   const identity = item.identity_state ?? "pending";
   const hasOrder = Boolean(item.order_no || item.order_number);
 
   if (custody === "disposed") {
     return {
-      custodyLabel: "已特殊处置归档",
+      custodyLabel: zh ? "已特殊处置归档" : "Disposed & archived",
       custodyTone: "gray" as const,
-      identityLabel: identity === "identified" ? "历史已绑单后处置" : "逾期/无主直接处置（免 SKU 核身）",
+      identityLabel: identity === "identified"
+        ? (zh ? "历史已绑单后处置" : "Disposed after order binding")
+        : (zh ? "逾期/无主直接处置（免 SKU 核身）" : "Overdue/unclaimed disposal (no SKU ID)"),
       identityTone: "gray" as const,
-      note: "该实物已通过双人复核完成特殊处置销毁/变卖，生命周期已终结，无需再执行订单 SKU 核身。",
+      note: zh
+        ? "该实物已通过双人复核完成特殊处置销毁/变卖，生命周期已终结，无需再执行订单 SKU 核身。"
+        : "Physical item underwent dual-controlled disposal; lifecycle ended without further SKU identification.",
     };
   }
   if (custody === "outbound" || custody === "shipped") {
     return {
-      custodyLabel: "已出库交接",
+      custodyLabel: zh ? "已出库交接" : "Outbound handed over",
       custodyTone: "blue" as const,
-      identityLabel: identity === "identified" ? "检后正常发运出库" : "未绑单原样退回/出库（免 SKU 核身）",
+      identityLabel: identity === "identified"
+        ? (zh ? "检后正常发运出库" : "Dispatched after QC")
+        : (zh ? "未绑单原样退回/出库（免 SKU 核身）" : "Returned/released unlinked"),
       identityTone: identity === "identified" ? ("green" as const) : ("blue" as const),
       note: identity === "identified"
-        ? "已完成质检并按客户指令发运离库。"
-        : "该实物未关联正式质检单，已按原样退回或未委托件出库处理，故未经过订单行 SKU 核身。",
+        ? (zh ? "已完成质检并按客户指令发运离库。" : "Inspection complete and dispatched per customer instruction.")
+        : (zh
+            ? "该实物未关联正式质检单，已按原样退回或未委托件出库处理，故未经过订单行 SKU 核身。"
+            : "Item was not bound to an inspection order line and left as-is."),
     };
   }
   if (identity === "quarantined") {
     return {
-      custodyLabel: CUSTODY_STATE_ZH[custody]?.label ?? custody,
+      custodyLabel: zh ? (CUSTODY_STATE_ZH[custody]?.label ?? custody) : (CUSTODY_STATE_ZH[custody]?.labelEn ?? custody),
       custodyTone: "red" as const,
-      identityLabel: "违禁/异常隔离管控",
+      identityLabel: zh ? "违禁/异常隔离管控" : "Quarantined",
       identityTone: "red" as const,
-      note: "已移入隔离区锁定，禁止进入常规质检或普通发运，需走异常处置流程。",
+      note: zh
+        ? "已移入隔离区锁定，禁止进入常规质检或普通发运，需走异常处置流程。"
+        : "Locked in quarantine zone; blocked from standard QC or outbound dispatch pending exception handling.",
     };
   }
   return {
-    custodyLabel: CUSTODY_STATE_ZH[custody]?.label ?? custody,
+    custodyLabel: zh ? (CUSTODY_STATE_ZH[custody]?.label ?? custody) : (CUSTODY_STATE_ZH[custody]?.labelEn ?? custody),
     custodyTone: CUSTODY_STATE_ZH[custody]?.tone ?? ("gray" as const),
     identityLabel: identity === "identified"
-      ? "已完成 SKU 核身"
+      ? (zh ? "已完成 SKU 核身" : "SKU identified")
       : hasOrder
-        ? "已绑单·待现场核对 SKU"
-        : "在库待绑定订单并核身",
+        ? (zh ? "已绑单·待现场核对 SKU" : "Bound · awaiting SKU verify")
+        : (zh ? "在库待绑定订单并核身" : "In warehouse · awaiting binding"),
     identityTone: identity === "identified" ? ("green" as const) : ("yellow" as const),
-    note: identity === "identified" ? "实物已绑定订单预期行并通过 SKU/颜色/尺码核对。" : "需仓库人员在样品建档台核对吊牌/SKU 后完成核身。",
+    note: identity === "identified"
+      ? (zh ? "实物已绑定订单预期行并通过 SKU/颜色/尺码核对。" : "Physical unit bound to expected line and verified by SKU/color/size.")
+      : (zh ? "需仓库人员在样品建档台核对吊牌/SKU 后完成核身。" : "Warehouse staff must verify hangtag/SKU at the identification bench."),
   };
 }
 
@@ -468,7 +504,8 @@ export function WarehouseItemLifecycleTags({
   item: { custody_state?: string | null; identity_state?: string | null; order_no?: string | null; order_number?: string | null };
   compact?: boolean;
 }) {
-  const info = describeWarehouseItemLifecycle(item);
+  const { locale } = useLocale();
+  const info = describeWarehouseItemLifecycle(item, locale);
   return (
     <div className={compact ? "actions" : "cell-stack"} title={info.note}>
       <span className={`tag ${info.custodyTone}`}>{info.custodyLabel}</span>
@@ -483,41 +520,50 @@ export function describeOrderNextResponsibility(order: {
   arrived_units?: number;
   identified_units?: number;
   expected_units?: number;
-}) {
+}, locale = "zh-CN") {
+  const zh = locale === "zh-CN";
   if (Number(order.open_block_count ?? 0) > 0 || order.state === "on_hold") {
-    return { owner: "客服 / 运营专员", action: "跟进异常工单或收货差异，解除订单阻塞", tone: "red" as const };
+    return {
+      owner: zh ? "客服 / 运营专员" : "Support / Ops",
+      action: zh ? "跟进异常工单或收货差异，解除订单阻塞" : "Resolve open exceptions or receiving discrepancies to unblock",
+      tone: "red" as const,
+    };
   }
   switch (order.state) {
     case "draft":
-      return { owner: "客户", action: "确认商品明细并提交订单报价", tone: "gray" as const };
+      return { owner: zh ? "客户" : "Customer", action: zh ? "确认商品明细并提交订单报价" : "Confirm line items and submit quote", tone: "gray" as const };
     case "awaiting_payment":
-      return { owner: "客户 / 财务", action: "等待客户完成付款或人工报价确认", tone: "yellow" as const };
+      return { owner: zh ? "客户 / 财务" : "Customer / Finance", action: zh ? "等待客户完成付款或人工报价确认" : "Awaiting customer payment or quote confirmation", tone: "yellow" as const };
     case "awaiting_samples": {
       const arrived = Number(order.arrived_units ?? 0);
       const identified = Number(order.identified_units ?? 0);
       const expected = Number(order.expected_units ?? 0);
-      if (arrived === 0) return { owner: "卖家 / 仓库收货", action: "等待快递包裹到仓并扫码实收", tone: "yellow" as const };
+      if (arrived === 0) return { owner: zh ? "卖家 / 仓库收货" : "Seller / Receiving", action: zh ? "等待快递包裹到仓并扫码实收" : "Awaiting parcel arrival and check-in scan", tone: "yellow" as const };
       if (identified < arrived || identified < expected) {
-        return { owner: "仓库收货员 (receiver)", action: `已到 ${arrived} 件，待拆包完成剩余 ${Math.max(0, expected - identified)} 件 SKU 核身`, tone: "blue" as const };
+        return {
+          owner: zh ? "仓库收货员 (receiver)" : "Warehouse receiver",
+          action: zh ? `已到 ${arrived} 件，待拆包完成剩余 ${Math.max(0, expected - identified)} 件 SKU 核身` : `${arrived} arrived; identify remaining ${Math.max(0, expected - identified)} unit(s)`,
+          tone: "blue" as const,
+        };
       }
-      return { owner: "仓库收货员", action: "确认全部样件核身就绪转入待检", tone: "blue" as const };
+      return { owner: zh ? "仓库收货员" : "Warehouse receiver", action: zh ? "确认全部样件核身就绪转入待检" : "Confirm all samples ready for inspection", tone: "blue" as const };
     }
     case "samples_ready":
     case "queued":
-      return { owner: "现场质检员 (inspector)", action: "从检查队列领取任务并开始实测拍照", tone: "blue" as const };
+      return { owner: zh ? "现场质检员 (inspector)" : "Inspector", action: zh ? "从检查队列领取任务并开始实测拍照" : "Claim task from inspection queue and begin checks", tone: "blue" as const };
     case "inspecting":
-      return { owner: "现场质检员 (inspector)", action: "完成全部必检项、测量复测与机位拍照后提交", tone: "blue" as const };
+      return { owner: zh ? "现场质检员 (inspector)" : "Inspector", action: zh ? "完成全部必检项、测量复测与机位拍照后提交" : "Finish required checks, measurements and photos, then submit", tone: "blue" as const };
     case "qa_review":
-      return { owner: "独立 QA 复核员 (reviewer)", action: "校对英文表述与证据照片，批准生成正式报告 PDF", tone: "yellow" as const };
+      return { owner: zh ? "独立 QA 复核员 (reviewer)" : "QA reviewer", action: zh ? "校对英文表述与证据照片，批准生成正式报告 PDF" : "Verify English wording & photo evidence, approve report PDF", tone: "yellow" as const };
     case "report_ready":
     case "action_pending":
-      return { owner: "客户 / 仓库出库", action: "客户下达检后发运/退回/留样指令，仓库称重打包交接", tone: "green" as const };
+      return { owner: zh ? "客户 / 仓库出库" : "Customer / Dispatch", action: zh ? "客户下达检后发运/退回/留样指令，仓库称重打包交接" : "Customer issues post-report instruction; warehouse packs & hands over", tone: "green" as const };
     case "closed":
-      return { owner: "已归档完结", action: "全流程履约与账务已闭环", tone: "green" as const };
+      return { owner: zh ? "已归档完结" : "Closed", action: zh ? "全流程履约与账务已闭环" : "Fulfillment and financial settlement closed", tone: "green" as const };
     case "cancelled":
-      return { owner: "已取消", action: "订单已终止", tone: "gray" as const };
+      return { owner: zh ? "已取消" : "Cancelled", action: zh ? "订单已终止" : "Order terminated", tone: "gray" as const };
     default:
-      return { owner: "运营专员", action: "核查订单当前状态", tone: "gray" as const };
+      return { owner: zh ? "运营专员" : "Operations", action: zh ? "核查订单当前状态" : "Inspect current order state", tone: "gray" as const };
   }
 }
 
@@ -528,28 +574,33 @@ export function SlaCountdownBadge({
   dueAt?: string | null;
   active?: boolean;
 }) {
+  const zh = useLocale().locale === "zh-CN";
   if (!dueAt) return <span className="muted">—</span>;
   const ms = Date.parse(dueAt) - Date.now();
   if (!Number.isFinite(ms)) return <span className="muted">—</span>;
-  if (!active) return <span className="muted">已完结</span>;
+  if (!active) return <span className="muted">{zh ? "已完结" : "Closed"}</span>;
   const hours = Math.round(Math.abs(ms) / 3600_000);
+  const duePrefix = zh ? "截止时间：" : "Due: ";
+  const duration = hours >= 24
+    ? (zh ? `${Math.floor(hours / 24)}天${hours % 24}h` : `${Math.floor(hours / 24)}d ${hours % 24}h`)
+    : `${Math.max(1, hours)}h`;
   if (ms <= 0) {
     return (
-      <span className="tag red nowrap" title={`截止时间：${dueAt}`}>
-        已超时 {hours >= 24 ? `${Math.floor(hours / 24)}天${hours % 24}h` : `${Math.max(1, hours)}h`}
+      <span className="tag red nowrap" title={`${duePrefix}${dueAt}`}>
+        {zh ? `已超时 ${duration}` : `Overdue ${duration}`}
       </span>
     );
   }
   if (hours <= 12) {
     return (
-      <span className="tag yellow nowrap" title={`截止时间：${dueAt}`}>
-        剩 {Math.max(1, hours)}h 到期
+      <span className="tag yellow nowrap" title={`${duePrefix}${dueAt}`}>
+        {zh ? `剩 ${Math.max(1, hours)}h 到期` : `${Math.max(1, hours)}h left`}
       </span>
     );
   }
   return (
-    <span className="tag blue nowrap" title={`截止时间：${dueAt}`}>
-      剩 {hours >= 24 ? `${Math.floor(hours / 24)}天${hours % 24}h` : `${hours}h`}
+    <span className="tag blue nowrap" title={`${duePrefix}${dueAt}`}>
+      {zh ? `剩 ${duration}` : `${duration} left`}
     </span>
   );
 }
@@ -576,30 +627,38 @@ const AUDIT_FIELD_LABELS: Record<string, string> = {
   list_hash: "清单哈希",
 };
 
-export function formatAuditSnapshotSummary(values?: Record<string, unknown> | null): string {
-  if (!values || typeof values !== "object") return "已记录状态变更";
+export function formatAuditSnapshotSummary(values?: Record<string, unknown> | null, locale = "zh-CN"): string {
+  const zh = locale === "zh-CN";
+  if (!values || typeof values !== "object") return zh ? "已记录状态变更" : "State change recorded";
   const parts: string[] = [];
   for (const [k, v] of Object.entries(values)) {
     if (v === null || v === undefined || v === "") continue;
-    const label = AUDIT_FIELD_LABELS[k] ?? k;
+    const label = zh ? (AUDIT_FIELD_LABELS[k] ?? k) : k;
     if (k.endsWith("_cents") && typeof v === "number") {
       parts.push(`${label}: $${(v / 100).toFixed(2)}`);
     } else if (Array.isArray(v)) {
       parts.push(`${label}: ${v.join(", ")}`);
     } else if (typeof v === "boolean") {
-      parts.push(`${label}: ${v ? "是" : "否"}`);
+      parts.push(`${label}: ${zh ? (v ? "是" : "否") : (v ? "Yes" : "No")}`);
     } else if (typeof v === "object") {
       continue;
     } else {
       parts.push(`${label}: ${String(v)}`);
     }
   }
-  return parts.length > 0 ? parts.join(" · ") : "已完成业务动作并留痕";
+  return parts.length > 0 ? parts.join(" · ") : (zh ? "已完成业务动作并留痕" : "Action recorded");
 }
 
-export function dictLabel(dict: Record<string, { label: string; tone?: string }>, key?: string | null, fallback = "—") {
+export function dictLabel(
+  dict: Record<string, { label: string; labelEn?: string; tone?: string }>,
+  key?: string | null,
+  fallback = "—",
+  locale = "zh-CN",
+) {
   if (!key) return fallback;
-  return dict[key]?.label ?? key;
+  const hit = dict[key];
+  if (!hit) return key;
+  return locale === "zh-CN" ? hit.label : (hit.labelEn ?? hit.label);
 }
 
 export function BizTag({
@@ -607,14 +666,16 @@ export function BizTag({
   value,
   fallback = "—",
 }: {
-  dict: Record<string, { label: string; tone: "green" | "yellow" | "blue" | "red" | "gray" }>;
+  dict: Record<string, { label: string; labelEn?: string; tone: "green" | "yellow" | "blue" | "red" | "gray" }>;
   value?: string | null;
   fallback?: string;
 }) {
+  const zh = useLocale().locale === "zh-CN";
   if (!value) return <span className="tag gray">{fallback}</span>;
   const hit = dict[value];
   const cls = hit ? `tag ${hit.tone}` : "tag";
-  return <span className={cls} title={value}>{hit ? hit.label : value}</span>;
+  const text = hit ? (zh ? hit.label : (hit.labelEn ?? hit.label)) : value;
+  return <span className={cls} title={value}>{text}</span>;
 }
 
 export function Money({
